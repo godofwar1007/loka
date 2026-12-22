@@ -319,20 +319,7 @@ impl RunnerStore {
 }
 
 pub fn login_shell() -> String {
-    let from_env = std::env::var("SHELL").ok();
-    let candidates = if cfg!(target_os = "macos") { [account_shell(), from_env] } else { [from_env, account_shell()] };
-    candidates
-        .into_iter()
-        .flatten()
-        .find(|shell| usable_shell(shell))
-        .unwrap_or_else(|| if cfg!(target_os = "macos") { "/bin/zsh".to_string() } else { "/bin/bash".to_string() })
-}
-
-fn usable_shell(shell: &str) -> bool {
-    let path = std::path::Path::new(shell);
-    path.is_absolute()
-        && path.is_file()
-        && !matches!(path.file_name().and_then(|name| name.to_str()), Some("nologin" | "false" | "true" | "sh"))
+    crate::platform::login_shell()
 }
 
 pub fn shell_name(shell: &str) -> Option<String> {
@@ -343,21 +330,8 @@ pub fn shell_name(shell: &str) -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-#[cfg(unix)]
 pub fn account_shell() -> Option<String> {
-    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut found: *mut libc::passwd = std::ptr::null_mut();
-    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
-    let code = unsafe { libc::getpwuid_r(libc::getuid(), &mut entry, buffer.as_mut_ptr(), buffer.len(), &mut found) };
-    if code != 0 || found.is_null() || entry.pw_shell.is_null() {
-        return None;
-    }
-    unsafe { std::ffi::CStr::from_ptr(entry.pw_shell) }.to_str().ok().map(str::to_string)
-}
-
-#[cfg(not(unix))]
-pub fn account_shell() -> Option<String> {
-    None
+    crate::platform::account_shell()
 }
 
 #[cfg(test)]

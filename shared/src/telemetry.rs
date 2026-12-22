@@ -157,11 +157,12 @@ pub fn render() -> String {
 }
 
 pub fn host() -> String {
-    let mut buffer = [0u8; 256];
-    let found = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } == 0;
-    let end = buffer.iter().position(|byte| *byte == 0).unwrap_or(buffer.len());
-    let name = if found { String::from_utf8_lossy(&buffer[..end]).to_string() } else { String::new() };
-    name.split('.').next().filter(|part| !part.is_empty()).unwrap_or("unknown").to_string()
+    crate::platform::host_name()
+        .as_deref()
+        .and_then(|name| name.split('.').next())
+        .filter(|part| !part.is_empty())
+        .unwrap_or("unknown")
+        .to_string()
 }
 
 fn base_url(var: &str) -> Option<String> {
@@ -173,32 +174,12 @@ fn client() -> reqwest::Client {
 }
 
 fn sample_process() {
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
-        let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
-        total("process_cpu_seconds_total", &[], seconds(usage.ru_utime) + seconds(usage.ru_stime));
+    if let Some(seconds) = crate::platform::process_cpu_seconds() {
+        total("process_cpu_seconds_total", &[], seconds);
     }
-    if let Some(bytes) = resident_bytes() {
+    if let Some(bytes) = crate::platform::resident_bytes() {
         gauge("process_resident_memory_bytes", &[], bytes as f64);
     }
-}
-
-#[cfg(target_os = "macos")]
-fn resident_bytes() -> Option<u64> {
-    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
-    let read = unsafe {
-        libc::proc_pidinfo(std::process::id() as libc::c_int, libc::PROC_PIDTASKINFO, 0, (&mut info as *mut libc::proc_taskinfo).cast(), size)
-    };
-    (read == size).then_some(info.pti_resident_size)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn resident_bytes() -> Option<u64> {
-    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
-    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    Some(pages * page.max(0) as u64)
 }
 
 pub fn start(service: &str) {

@@ -108,4 +108,5 @@ pub mod quest_questions;
 pub mod transcripts;
 pub mod variety;
 pub mod persistent_reasoning;
+pub mod platform;
 pub mod contracts;
