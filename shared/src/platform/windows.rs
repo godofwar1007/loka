@@ -1,10 +1,21 @@
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use windows_sys::Win32::Foundation::FILETIME;
-use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FILETIME, GENERIC_WRITE, LocalFree};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
+};
+use windows_sys::Win32::Security::{
+    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR,
+};
+use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, WRITE_DAC};
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows_sys::Win32::System::SystemInformation::{ComputerNameDnsHostname, GetComputerNameExW};
+use windows_sys::Win32::System::SystemInformation::{
+    ComputerNameDnsHostname, GetComputerNameExW, GetSystemDirectoryW,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount, GetProcessTimes};
 
 fn encode_wide_null(value: &OsStr) -> Option<Vec<u16>> {
@@ -17,13 +28,11 @@ fn encode_wide_null(value: &OsStr) -> Option<Vec<u16>> {
 }
 
 pub fn disk_space(path: &Path) -> Option<(f64, f64)> {
-    let target = if path.is_file() {
-        match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let target = if canonical.is_file() {
+        canonical.parent()?
     } else {
-        path
+        canonical.as_path()
     };
     let wide = encode_wide_null(target.as_os_str())?;
     let mut free_available: u64 = 0;
@@ -87,6 +96,19 @@ pub fn resident_bytes() -> Option<u64> {
     (ok != 0).then_some(counters.WorkingSetSize as u64)
 }
 
+fn windows_system_dir() -> Option<PathBuf> {
+    let size = unsafe { GetSystemDirectoryW(std::ptr::null_mut(), 0) };
+    if size == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; size as usize];
+    let written = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), size) };
+    if written == 0 || written >= size {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&buffer[..written as usize])))
+}
+
 fn resolve_login_shell(path_env: Option<&OsStr>, system_root: Option<&OsStr>, comspec: Option<&OsStr>) -> String {
     if let Some(paths) = path_env {
         if let Some(pwsh) = std::env::split_paths(paths)
@@ -97,14 +119,15 @@ fn resolve_login_shell(path_env: Option<&OsStr>, system_root: Option<&OsStr>, co
             return pwsh.to_string_lossy().into_owned();
         }
     }
-    let system_root = system_root
+    let valid_root = system_root
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let powershell = system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    if powershell.is_file() {
-        return powershell.to_string_lossy().into_owned();
+        .filter(|path| path.is_absolute());
+    if let Some(root) = &valid_root {
+        let powershell = root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        if powershell.is_file() {
+            return powershell.to_string_lossy().into_owned();
+        }
     }
     if let Some(comspec) = comspec
         .filter(|value| !value.is_empty())
@@ -113,7 +136,18 @@ fn resolve_login_shell(path_env: Option<&OsStr>, system_root: Option<&OsStr>, co
     {
         return comspec.to_string_lossy().into_owned();
     }
-    system_root.join(r"System32\cmd.exe").to_string_lossy().into_owned()
+    if let Some(root) = &valid_root {
+        let cmd = root.join(r"System32\cmd.exe");
+        if cmd.is_file() {
+            return cmd.to_string_lossy().into_owned();
+        }
+    }
+    let system_dir = windows_system_dir().unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"));
+    let powershell = system_dir.join(r"WindowsPowerShell\v1.0\powershell.exe");
+    if powershell.is_file() {
+        return powershell.to_string_lossy().into_owned();
+    }
+    system_dir.join("cmd.exe").to_string_lossy().into_owned()
 }
 
 pub fn login_shell() -> String {
@@ -128,12 +162,63 @@ pub fn account_shell() -> Option<String> {
     None
 }
 
+fn restrict_to_owner(file: &std::fs::File) -> std::io::Result<()> {
+    let sddl = encode_wide_null(OsStr::new("D:P(A;;FA;;;OW)(A;;FA;;;SY)"))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid SDDL"))?;
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if converted == 0 || descriptor.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let result = (|| {
+        let mut dacl_present = 0;
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut dacl_defaulted = 0;
+        let ok = unsafe { GetSecurityDescriptorDacl(descriptor, &mut dacl_present, &mut dacl, &mut dacl_defaulted) };
+        if ok == 0 || dacl_present == 0 || dacl.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let status = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(())
+    })();
+    unsafe {
+        LocalFree(descriptor);
+    }
+    result
+}
+
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .access_mode(GENERIC_WRITE | WRITE_DAC)
+        .open(path)?;
+    restrict_to_owner(&file)?;
     file.write_all(bytes)?;
     file.sync_all()
 }
@@ -174,14 +259,16 @@ mod tests {
         let planted_pwsh = planted_dir.join("pwsh.exe");
         let win_with_ps = root.join("win-with-ps");
         let fake_ps = win_with_ps.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-        let win_without_ps = root.join("win-without-ps");
+        let win_with_cmd = root.join("win-with-cmd");
+        let fake_cmd = win_with_cmd.join(r"System32\cmd.exe");
         let custom_comspec = root.join("custom-cmd.exe");
 
         std::fs::create_dir_all(&planted_dir).unwrap();
         std::fs::write(&planted_pwsh, b"").unwrap();
         std::fs::create_dir_all(fake_ps.parent().unwrap()).unwrap();
         std::fs::write(&fake_ps, b"").unwrap();
-        std::fs::create_dir_all(&win_without_ps).unwrap();
+        std::fs::create_dir_all(fake_cmd.parent().unwrap()).unwrap();
+        std::fs::write(&fake_cmd, b"").unwrap();
         std::fs::write(&custom_comspec, b"").unwrap();
 
         let cwd = std::env::current_dir().unwrap();
@@ -217,7 +304,7 @@ mod tests {
 
         let chosen_comspec = resolve_login_shell(
             None,
-            Some(win_without_ps.as_os_str()),
+            Some(win_with_cmd.as_os_str()),
             Some(custom_comspec.as_os_str()),
         );
         assert_eq!(chosen_comspec, custom_comspec.to_string_lossy());
@@ -225,16 +312,20 @@ mod tests {
         let relative_comspec = relative_path_from(&cwd, &custom_comspec).unwrap_or_else(|| PathBuf::from(r"relative\cmd.exe"));
         let chosen_cmd_ignoring_relative_comspec = resolve_login_shell(
             None,
-            Some(win_without_ps.as_os_str()),
+            Some(win_with_cmd.as_os_str()),
             Some(relative_comspec.as_os_str()),
         );
-        assert_eq!(chosen_cmd_ignoring_relative_comspec, win_without_ps.join(r"System32\cmd.exe").to_string_lossy());
+        assert_eq!(chosen_cmd_ignoring_relative_comspec, fake_cmd.to_string_lossy());
 
-        let chosen_cmd = resolve_login_shell(None, Some(win_without_ps.as_os_str()), None);
-        assert_eq!(chosen_cmd, win_without_ps.join(r"System32\cmd.exe").to_string_lossy());
+        let chosen_cmd = resolve_login_shell(None, Some(win_with_cmd.as_os_str()), None);
+        assert_eq!(chosen_cmd, fake_cmd.to_string_lossy());
+
+        let bogus_root = root.join("nonexistent-windows");
+        let chosen_from_bogus_sysroot = resolve_login_shell(None, Some(bogus_root.as_os_str()), None);
+        assert!(Path::new(&chosen_from_bogus_sysroot).is_file(), "expected existing fallback shell: {chosen_from_bogus_sysroot}");
 
         let chosen_ignoring_relative_sysroot = resolve_login_shell(None, Some(OsStr::new(r"relative\Windows")), None);
-        assert!(chosen_ignoring_relative_sysroot.starts_with(r"C:\Windows\System32\"), "{chosen_ignoring_relative_sysroot}");
+        assert!(Path::new(&chosen_ignoring_relative_sysroot).is_file(), "expected existing fallback shell: {chosen_ignoring_relative_sysroot}");
 
         std::fs::remove_dir_all(&root).unwrap();
     }

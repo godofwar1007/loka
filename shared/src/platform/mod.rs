@@ -114,6 +114,17 @@ mod tests {
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
             assert_eq!(std::fs::metadata(&unicode_path).unwrap().permissions().mode() & 0o777, 0o600);
         }
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("icacls").arg(&path).output().unwrap();
+            assert!(output.status.success(), "icacls failed: {}", String::from_utf8_lossy(&output.stderr));
+            let acl = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+            assert!(!acl.contains(r"builtin\users"), "unexpected BUILTIN\\Users ACE: {acl}");
+            assert!(!acl.contains("authenticated users"), "unexpected Authenticated Users ACE: {acl}");
+            assert!(!acl.contains("everyone"), "unexpected Everyone ACE: {acl}");
+            assert!(acl.contains("owner rights"), "missing OWNER RIGHTS ACE: {acl}");
+            assert!(!acl.contains("(i)"), "unexpected inherited ACE: {acl}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -164,5 +175,21 @@ mod tests {
         assert_eq!(raise_open_files(), None);
         assert!(hide_process_memory());
         assert_eq!(account_shell(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn disk_space_handles_paths_longer_than_260_chars() {
+        let base = std::env::temp_dir().join(format!("loka-long-{}", Uuid::new_v4().simple()));
+        let mut long_dir = base.clone();
+        while long_dir.as_os_str().len() <= 280 {
+            long_dir.push("segment_1234567890_abcdefghij");
+        }
+        let verbatim = std::path::PathBuf::from(format!(r"\\?\{}", long_dir.display()));
+        std::fs::create_dir_all(&verbatim).unwrap();
+        let (free, total) = disk_space(&long_dir).expect("long path disk space");
+        assert!(total > 0.0 && free >= 0.0 && free <= total);
+        std::fs::remove_dir_all(&verbatim).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
