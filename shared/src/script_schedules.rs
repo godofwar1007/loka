@@ -140,7 +140,7 @@ pub fn resolve_script_cwd(requested: Option<&str>, session_working_dir: Option<&
     if path.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_))) {
         bail!("working_dir must stay inside the workspace");
     }
-    if path.is_absolute() {
+    if path.has_root() {
         return Ok(Some(raw.to_string()));
     }
     let cleaned: Vec<String> = path
