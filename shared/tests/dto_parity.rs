@@ -41,6 +41,7 @@ fn assert_fresh(path: &Path, expected: &str, label: &str) {
             path.display()
         )
     });
+    let committed = committed.replace("\r\n", "\n");
     assert_eq!(
         committed,
         expected,

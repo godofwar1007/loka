@@ -41,6 +41,20 @@ mod tests {
         let (free, total) = disk_space(&std::env::temp_dir()).expect("temp dir disk space");
         assert!(total > 0.0 && free >= 0.0 && free <= total);
 
+        assert!(disk_space(Path::new("")).is_none());
+
+        #[cfg(windows)]
+        let nul_path = Path::new("C:\\foo\0bar");
+        #[cfg(unix)]
+        let nul_path = Path::new("/tmp/foo\0bar");
+        assert!(disk_space(nul_path).is_none());
+
+        #[cfg(windows)]
+        {
+            let (root_free, root_total) = disk_space(Path::new(r"C:\")).expect("drive root disk space");
+            assert!(root_total > 0.0 && root_free >= 0.0 && root_free <= root_total);
+        }
+
         let dir = std::env::temp_dir().join(format!("loka space {}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("probe.txt");
@@ -60,10 +74,24 @@ mod tests {
         let (rel_free, rel_total) = disk_space(Path::new("Cargo.toml")).expect("relative file disk space");
         assert!(rel_total > 0.0 && rel_free >= 0.0 && rel_free <= rel_total);
 
+        let unicode_dir = std::env::temp_dir().join(format!("loka-café-テスト-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&unicode_dir).unwrap();
+        let unicode_file = unicode_dir.join("probe-データ.txt");
+        std::fs::write(&unicode_file, b"ok").unwrap();
+
+        let (udir_free, udir_total) = disk_space(&unicode_dir).expect("unicode dir disk space");
+        assert!(udir_total > 0.0 && udir_free >= 0.0 && udir_free <= udir_total);
+        let (ufile_free, ufile_total) = disk_space(&unicode_file).expect("unicode file disk space");
+        assert!(ufile_total > 0.0 && ufile_free >= 0.0 && ufile_free <= ufile_total);
+        let canonical_unicode = std::fs::canonicalize(&unicode_file).unwrap();
+        let (cu_free, cu_total) = disk_space(&canonical_unicode).expect("canonical unicode disk space");
+        assert!(cu_total > 0.0 && cu_free >= 0.0 && cu_free <= cu_total);
+
         let missing = dir.join("does-not-exist");
         assert!(disk_space(&missing).is_none());
 
         std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&unicode_dir).unwrap();
     }
 
     #[test]
@@ -73,10 +101,18 @@ mod tests {
         write_private_file(&path, b"first-longer-secret-payload").unwrap();
         write_private_file(&path, b"short").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"short");
+        write_private_file(&path, b"").unwrap();
+        assert!(std::fs::read(&path).unwrap().is_empty());
+
+        let unicode_path = dir.join("café-テスト").join("secret.key");
+        write_private_file(&unicode_path, b"unicode-secret").unwrap();
+        assert_eq!(std::fs::read(&unicode_path).unwrap(), b"unicode-secret");
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(&unicode_path).unwrap().permissions().mode() & 0o777, 0o600);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -97,6 +133,29 @@ mod tests {
         assert!(Path::new(&shell).is_file(), "shell path does not exist: {shell}");
         #[cfg(windows)]
         assert!(shell.to_ascii_lowercase().ends_with(".exe"), "expected Windows executable shell: {shell}");
+    }
+
+    #[test]
+    fn platform_calls_are_safe_under_concurrent_threads() {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let temp = std::env::temp_dir();
+                    for _ in 0..4 {
+                        let (free, total) = disk_space(&temp).expect("concurrent disk space");
+                        assert!(total > 0.0 && free >= 0.0 && free <= total);
+                        assert!(host_name().is_some_and(|name| !name.is_empty()));
+                        assert!(process_cpu_seconds().is_some_and(|seconds| seconds.is_finite() && seconds >= 0.0));
+                        assert!(resident_bytes().is_some_and(|bytes| bytes > 0));
+                        assert!(open_files().is_some_and(|count| count > 0));
+                        assert!(Path::new(&login_shell()).is_file());
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
     }
 
     #[cfg(windows)]

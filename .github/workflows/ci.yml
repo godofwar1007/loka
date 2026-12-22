@@ -71,7 +71,7 @@ jobs:
         run: cargo clippy -p loka-shared --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test -p loka-shared --lib --locked
+        run: cargo test -p loka-shared --locked
 
   frontend:
     name: Frontend (Next.js)

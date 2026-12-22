@@ -87,26 +87,41 @@ pub fn resident_bytes() -> Option<u64> {
     (ok != 0).then_some(counters.WorkingSetSize as u64)
 }
 
-pub fn login_shell() -> String {
-    if let Some(paths) = std::env::var_os("PATH") {
-        if let Some(pwsh) = std::env::split_paths(&paths).map(|dir| dir.join("pwsh.exe")).find(|path| path.is_file()) {
+fn resolve_login_shell(path_env: Option<&OsStr>, system_root: Option<&OsStr>, comspec: Option<&OsStr>) -> String {
+    if let Some(paths) = path_env {
+        if let Some(pwsh) = std::env::split_paths(paths)
+            .filter(|dir| !dir.as_os_str().is_empty() && dir.is_absolute())
+            .map(|dir| dir.join("pwsh.exe"))
+            .find(|path| path.is_file())
+        {
             return pwsh.to_string_lossy().into_owned();
         }
     }
-    let system_root = std::env::var_os("SystemRoot")
+    let system_root = system_root
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let powershell = system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     if powershell.is_file() {
         return powershell.to_string_lossy().into_owned();
     }
-    if let Some(comspec) = std::env::var_os("COMSPEC").filter(|value| !value.is_empty()).map(PathBuf::from) {
-        if comspec.is_file() {
-            return comspec.to_string_lossy().into_owned();
-        }
+    if let Some(comspec) = comspec
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_file())
+    {
+        return comspec.to_string_lossy().into_owned();
     }
-    r"C:\Windows\System32\cmd.exe".to_string()
+    system_root.join(r"System32\cmd.exe").to_string_lossy().into_owned()
+}
+
+pub fn login_shell() -> String {
+    resolve_login_shell(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("SystemRoot").as_deref(),
+        std::env::var_os("COMSPEC").as_deref(),
+    )
 }
 
 pub fn account_shell() -> Option<String> {
@@ -121,4 +136,106 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Component;
+    use uuid::Uuid;
+
+    fn relative_path_from(base: &Path, target: &Path) -> Option<PathBuf> {
+        let base_components: Vec<Component<'_>> = base.components().collect();
+        let target_components: Vec<Component<'_>> = target.components().collect();
+        if base_components.first() != target_components.first() {
+            return None;
+        }
+        let shared = base_components
+            .iter()
+            .zip(target_components.iter())
+            .take_while(|(left, right)| left == right)
+            .count();
+        let mut relative = PathBuf::new();
+        for component in &base_components[shared..] {
+            if matches!(component, Component::Normal(_)) {
+                relative.push("..");
+            }
+        }
+        for component in &target_components[shared..] {
+            relative.push(component.as_os_str());
+        }
+        (!relative.is_absolute()).then_some(relative)
+    }
+
+    #[test]
+    fn resolve_login_shell_rejects_relative_paths_and_follows_fallback_order() {
+        let root = std::env::temp_dir().join(format!("loka-shell-{}", Uuid::new_v4().simple()));
+        let planted_dir = root.join("planted");
+        let planted_pwsh = planted_dir.join("pwsh.exe");
+        let win_with_ps = root.join("win-with-ps");
+        let fake_ps = win_with_ps.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let win_without_ps = root.join("win-without-ps");
+        let custom_comspec = root.join("custom-cmd.exe");
+
+        std::fs::create_dir_all(&planted_dir).unwrap();
+        std::fs::write(&planted_pwsh, b"").unwrap();
+        std::fs::create_dir_all(fake_ps.parent().unwrap()).unwrap();
+        std::fs::write(&fake_ps, b"").unwrap();
+        std::fs::create_dir_all(&win_without_ps).unwrap();
+        std::fs::write(&custom_comspec, b"").unwrap();
+
+        let cwd = std::env::current_dir().unwrap();
+        let mut unsafe_segments = vec![PathBuf::from(""), PathBuf::from(".")];
+        if let Some(rel_planted) = relative_path_from(&cwd, &planted_dir) {
+            assert!(rel_planted.join("pwsh.exe").is_file());
+            unsafe_segments.push(rel_planted);
+        }
+        let unsafe_path = std::env::join_paths(&unsafe_segments).unwrap();
+        let chosen_ignoring_relative_path = resolve_login_shell(
+            Some(unsafe_path.as_os_str()),
+            Some(win_with_ps.as_os_str()),
+            Some(custom_comspec.as_os_str()),
+        );
+        assert_eq!(chosen_ignoring_relative_path, fake_ps.to_string_lossy());
+
+        let mut mixed_segments = unsafe_segments.clone();
+        mixed_segments.push(planted_dir.clone());
+        let mixed_path = std::env::join_paths(&mixed_segments).unwrap();
+        let chosen_pwsh = resolve_login_shell(
+            Some(mixed_path.as_os_str()),
+            Some(win_with_ps.as_os_str()),
+            Some(custom_comspec.as_os_str()),
+        );
+        assert_eq!(chosen_pwsh, planted_pwsh.to_string_lossy());
+
+        let chosen_ps = resolve_login_shell(
+            None,
+            Some(win_with_ps.as_os_str()),
+            Some(custom_comspec.as_os_str()),
+        );
+        assert_eq!(chosen_ps, fake_ps.to_string_lossy());
+
+        let chosen_comspec = resolve_login_shell(
+            None,
+            Some(win_without_ps.as_os_str()),
+            Some(custom_comspec.as_os_str()),
+        );
+        assert_eq!(chosen_comspec, custom_comspec.to_string_lossy());
+
+        let relative_comspec = relative_path_from(&cwd, &custom_comspec).unwrap_or_else(|| PathBuf::from(r"relative\cmd.exe"));
+        let chosen_cmd_ignoring_relative_comspec = resolve_login_shell(
+            None,
+            Some(win_without_ps.as_os_str()),
+            Some(relative_comspec.as_os_str()),
+        );
+        assert_eq!(chosen_cmd_ignoring_relative_comspec, win_without_ps.join(r"System32\cmd.exe").to_string_lossy());
+
+        let chosen_cmd = resolve_login_shell(None, Some(win_without_ps.as_os_str()), None);
+        assert_eq!(chosen_cmd, win_without_ps.join(r"System32\cmd.exe").to_string_lossy());
+
+        let chosen_ignoring_relative_sysroot = resolve_login_shell(None, Some(OsStr::new(r"relative\Windows")), None);
+        assert!(chosen_ignoring_relative_sysroot.starts_with(r"C:\Windows\System32\"), "{chosen_ignoring_relative_sysroot}");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
