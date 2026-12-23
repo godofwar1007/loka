@@ -116,14 +116,19 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            let output = std::process::Command::new("icacls").arg(&path).output().unwrap();
-            assert!(output.status.success(), "icacls failed: {}", String::from_utf8_lossy(&output.stderr));
-            let acl = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
-            assert!(!acl.contains(r"builtin\users"), "unexpected BUILTIN\\Users ACE: {acl}");
-            assert!(!acl.contains("authenticated users"), "unexpected Authenticated Users ACE: {acl}");
-            assert!(!acl.contains("everyone"), "unexpected Everyone ACE: {acl}");
-            assert!(acl.contains("owner rights"), "missing OWNER RIGHTS ACE: {acl}");
-            assert!(!acl.contains("(i)"), "unexpected inherited ACE: {acl}");
+            for target in [&path, &unicode_path] {
+                let sddl = windows::file_dacl_sddl(target).unwrap();
+                assert!(
+                    windows::is_exact_private_dacl_sddl(&sddl).unwrap(),
+                    "unexpected private file SDDL for {}: {sddl}",
+                    target.display()
+                );
+            }
+            let entries: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(entries, vec![std::ffi::OsString::from("secret.key")]);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -191,5 +196,61 @@ mod tests {
         assert!(total > 0.0 && free >= 0.0 && free <= total);
         std::fs::remove_dir_all(&verbatim).unwrap();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_private_file_replaces_existing_weak_acl_atomically() {
+        let dir = std::env::temp_dir().join(format!("loka-acl-replace-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secret.key");
+        std::fs::write(&path, b"old-weak-payload").unwrap();
+
+        let before_sddl = windows::file_dacl_sddl(&path).unwrap();
+        assert!(
+            !windows::is_exact_private_dacl_sddl(&before_sddl).unwrap(),
+            "expected inherited default SDDL before overwrite: {before_sddl}"
+        );
+
+        write_private_file(&path, b"new-private-payload").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new-private-payload");
+
+        let after_sddl = windows::file_dacl_sddl(&path).unwrap();
+        assert!(
+            windows::is_exact_private_dacl_sddl(&after_sddl).unwrap(),
+            "unexpected SDDL after overwrite: {after_sddl}"
+        );
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("secret.key")]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_private_file_rejects_existing_directory_and_invalid_targets_without_leaking_temp_files() {
+        let dir = std::env::temp_dir().join(format!("loka-acl-err-{}", Uuid::new_v4().simple()));
+        let existing_subdir = dir.join("target-dir");
+        std::fs::create_dir_all(&existing_subdir).unwrap();
+
+        let err = write_private_file(&existing_subdir, b"cannot-overwrite-dir").unwrap_err();
+        assert_ne!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("target-dir")]);
+
+        for invalid in [Path::new(""), Path::new(r"C:\"), Path::new("."), Path::new("..")] {
+            let err = write_private_file(invalid, b"nope").unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

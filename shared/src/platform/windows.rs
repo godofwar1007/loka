@@ -1,22 +1,29 @@
 use std::ffi::{OsStr, OsString};
+use std::io::Write;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FILETIME, GENERIC_WRITE, LocalFree};
+use uuid::Uuid;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR,
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, WRITE_DAC};
+use windows_sys::Win32::Storage::FileSystem::{
+    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, GetDiskFreeSpaceExW, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::SystemInformation::{
     ComputerNameDnsHostname, GetComputerNameExW, GetSystemDirectoryW,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount, GetProcessTimes};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessHandleCount, GetProcessTimes, OpenProcessToken,
+};
 
 fn encode_wide_null(value: &OsStr) -> Option<Vec<u16>> {
     let mut wide: Vec<u16> = value.encode_wide().collect();
@@ -162,13 +169,113 @@ pub fn account_shell() -> Option<String> {
     None
 }
 
-fn restrict_to_owner(file: &std::fs::File) -> std::io::Result<()> {
-    let sddl = encode_wide_null(OsStr::new("D:P(A;;FA;;;OW)(A;;FA;;;SY)"))
+struct WinHandle(HANDLE);
+
+impl Drop for WinHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct LocalAllocGuard(*mut core::ffi::c_void);
+
+impl Drop for LocalAllocGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+    let mut len = 0usize;
+    while *ptr.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+}
+
+fn current_user_sid() -> std::io::Result<String> {
+    let mut raw_token: HANDLE = std::ptr::null_mut();
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
+    if opened == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let token = WinHandle(raw_token);
+    let mut byte_len: u32 = 0;
+    let probe = unsafe { GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut byte_len) };
+    if probe != 0 || byte_len < std::mem::size_of::<TOKEN_USER>() as u32 {
+        return Err(std::io::Error::other("unexpected token user length"));
+    }
+    let probe_err = std::io::Error::last_os_error();
+    if probe_err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+        return Err(probe_err);
+    }
+    let word_count = (byte_len as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut buffer = vec![0usize; word_count];
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            byte_len,
+            &mut byte_len,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let token_user = unsafe { &*(buffer.as_ptr().cast::<TOKEN_USER>()) };
+    if token_user.User.Sid.is_null() {
+        return Err(std::io::Error::other("missing token user SID"));
+    }
+    let mut sid_ptr: *mut u16 = std::ptr::null_mut();
+    let converted = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_ptr) };
+    if converted == 0 || sid_ptr.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _sid_guard = LocalAllocGuard(sid_ptr.cast());
+    Ok(unsafe { wide_ptr_to_string(sid_ptr) })
+}
+
+fn private_file_aces() -> std::io::Result<String> {
+    let sid = current_user_sid()?;
+    Ok(format!("(A;;FA;;;{sid})(A;;FA;;;SY)"))
+}
+
+fn private_file_sddl() -> std::io::Result<String> {
+    Ok(format!("D:P{}", private_file_aces()?))
+}
+
+fn security_descriptor_from_sddl(sddl: &str) -> std::io::Result<LocalAllocGuard> {
+    let wide = encode_wide_null(OsStr::new(sddl))
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid SDDL"))?;
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     let converted = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
+            wide.as_ptr(),
             SDDL_REVISION_1,
             &mut descriptor,
             std::ptr::null_mut(),
@@ -177,50 +284,124 @@ fn restrict_to_owner(file: &std::fs::File) -> std::io::Result<()> {
     if converted == 0 || descriptor.is_null() {
         return Err(std::io::Error::last_os_error());
     }
-    let result = (|| {
-        let mut dacl_present = 0;
-        let mut dacl: *mut ACL = std::ptr::null_mut();
-        let mut dacl_defaulted = 0;
-        let ok = unsafe { GetSecurityDescriptorDacl(descriptor, &mut dacl_present, &mut dacl, &mut dacl_defaulted) };
-        if ok == 0 || dacl_present == 0 || dacl.is_null() {
-            return Err(std::io::Error::last_os_error());
-        }
-        let status = unsafe {
-            SetSecurityInfo(
-                file.as_raw_handle(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                dacl,
-                std::ptr::null(),
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return Err(std::io::Error::from_raw_os_error(status as i32));
-        }
-        Ok(())
-    })();
-    unsafe {
-        LocalFree(descriptor);
-    }
-    result
+    Ok(LocalAllocGuard(descriptor))
+}
+
+fn temp_sibling_path(path: &Path) -> std::io::Result<PathBuf> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name"))?;
+    let parent_dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp_name = OsString::from(".");
+    temp_name.push(file_name);
+    temp_name.push(format!(".tmp-{}", Uuid::new_v4().simple()));
+    Ok(parent_dir.join(temp_name))
 }
 
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+    let temp_path = temp_sibling_path(path)?;
+    let temp_wide = encode_wide_null(temp_path.as_os_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid temp path"))?;
+    let target_wide = encode_wide_null(path.as_os_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid target path"))?;
     if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .access_mode(GENERIC_WRITE | WRITE_DAC)
-        .open(path)?;
-    restrict_to_owner(&file)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    let sddl = private_file_sddl()?;
+    let descriptor = security_descriptor_from_sddl(&sddl)?;
+    let security_attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: 0,
+    };
+    let handle = unsafe {
+        CreateFileW(
+            temp_wide.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &security_attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut temp_guard = TempFileGuard(Some(temp_path));
+    {
+        let mut file = unsafe { std::fs::File::from_raw_handle(handle) };
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    let moved = unsafe {
+        MoveFileExW(
+            temp_wide.as_ptr(),
+            target_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    temp_guard.disarm();
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn file_dacl_sddl(path: &Path) -> std::io::Result<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+    use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+
+    let file = std::fs::OpenOptions::new().access_mode(READ_CONTROL).open(path)?;
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != ERROR_SUCCESS || descriptor.is_null() {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    let _descriptor_guard = LocalAllocGuard(descriptor);
+    let mut sddl_ptr: *mut u16 = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut sddl_ptr,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sddl_ptr.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _sddl_guard = LocalAllocGuard(sddl_ptr.cast());
+    Ok(unsafe { wide_ptr_to_string(sddl_ptr) })
+}
+
+#[cfg(test)]
+pub(crate) fn is_exact_private_dacl_sddl(actual: &str) -> std::io::Result<bool> {
+    let aces = private_file_aces()?.to_ascii_uppercase();
+    let normalized = actual.to_ascii_uppercase();
+    Ok(normalized == format!("D:P{aces}") || normalized == format!("D:PAI{aces}"))
 }
 
 #[cfg(test)]
@@ -328,5 +509,23 @@ mod tests {
         assert!(Path::new(&chosen_ignoring_relative_sysroot).is_file(), "expected existing fallback shell: {chosen_ignoring_relative_sysroot}");
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn temp_sibling_path_handles_bare_filenames_and_rejects_missing_file_names() {
+        let bare = temp_sibling_path(Path::new("secret.key")).unwrap();
+        assert_eq!(bare.parent(), Some(Path::new(".")));
+        let bare_name = bare.file_name().unwrap().to_string_lossy();
+        assert!(bare_name.starts_with(".secret.key.tmp-"), "unexpected temp name: {bare_name}");
+
+        let nested = temp_sibling_path(Path::new(r"nested\secret.key")).unwrap();
+        assert_eq!(nested.parent(), Some(Path::new("nested")));
+        let nested_name = nested.file_name().unwrap().to_string_lossy();
+        assert!(nested_name.starts_with(".secret.key.tmp-"), "unexpected temp name: {nested_name}");
+
+        for invalid in [Path::new(""), Path::new(r"C:\"), Path::new("."), Path::new("..")] {
+            let err = temp_sibling_path(invalid).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "expected InvalidInput for {:?}", invalid);
+        }
     }
 }
