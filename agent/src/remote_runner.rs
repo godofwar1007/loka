@@ -3606,10 +3606,8 @@ async fn run_verify_command(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
+    let (mut child, tree_guard) = match loka_shared::platform::process::ProcessTreeGuard::spawn_tokio(&mut cmd) {
+        Ok(spawned) => spawned,
         Err(err) => {
             return loka_shared::runners::VerifyResult {
                 passed: false,
@@ -3618,7 +3616,6 @@ async fn run_verify_command(
             };
         }
     };
-    let child_pid = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let out_task = tokio::spawn(async move {
@@ -3638,12 +3635,7 @@ async fn run_verify_command(
         Ok(Ok(status)) => (status.success(), status.code(), None),
         Ok(Err(err)) => (false, None, Some(format!("verify_command wait failed: {err}"))),
         Err(_) => {
-            #[cfg(unix)]
-            if let Some(pid) = child_pid {
-                unsafe {
-                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                }
-            }
+            tree_guard.terminate_force();
             let _ = child.kill().await;
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             (

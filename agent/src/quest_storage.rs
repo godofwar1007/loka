@@ -377,8 +377,9 @@ pub(crate) fn pids_under(listing: &str, dirs: &[String], own: u32) -> Vec<u32> {
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, 0) == 0 }
+    loka_shared::platform::process::is_process_alive(pid)
 }
 
 fn spellings(dir: &Path) -> Vec<String> {
@@ -396,13 +397,12 @@ async fn terminate(pids: Vec<u32>, reason: &str) {
     if pids.is_empty() {
         return;
     }
-    for pid in &pids {
-        unsafe { libc::kill(*pid as i32, libc::SIGTERM) };
-    }
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    for pid in pids.into_iter().filter(|pid| alive(*pid)) {
+    let targets: Vec<loka_shared::platform::process::ProcessId> = pids
+        .into_iter()
+        .map(|pid| loka_shared::platform::process::ProcessId { pid, started_at: None })
+        .collect();
+    for pid in loka_shared::platform::process::terminate_checked(&targets, Duration::from_secs(2)).await {
         warn!(pid, reason, "Stopping a process a quest left behind");
-        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     }
 }
 

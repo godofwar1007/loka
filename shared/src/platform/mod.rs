@@ -1,4 +1,6 @@
 #[cfg(unix)]
+pub mod process;
+#[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const SUBCOMMAND: &str = "stop";
 
@@ -138,23 +138,16 @@ fn listeners(port: u16) -> Vec<u32> {
 }
 
 fn alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, 0) == 0 }
+    loka_shared::platform::process::is_process_alive(pid)
 }
 
 fn signal(pids: &BTreeSet<u32>, wait: Duration) -> Vec<u32> {
-    for pid in pids {
-        unsafe { libc::kill(*pid as i32, libc::SIGTERM) };
-    }
-    let deadline = Instant::now() + wait;
-    while Instant::now() < deadline && pids.iter().any(|pid| alive(*pid)) {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let stubborn: Vec<u32> = pids.iter().copied().filter(|pid| alive(*pid)).collect();
-    for pid in &stubborn {
-        unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
-    }
-    std::thread::sleep(Duration::from_millis(200));
-    stubborn.into_iter().filter(|pid| alive(*pid)).collect()
+    let targets: Vec<loka_shared::platform::process::ProcessId> = pids
+        .iter()
+        .copied()
+        .map(|pid| loka_shared::platform::process::ProcessId { pid, started_at: None })
+        .collect();
+    loka_shared::platform::process::terminate_checked_blocking(&targets, wait)
 }
 
 pub fn gate(args: &[String]) -> i32 {

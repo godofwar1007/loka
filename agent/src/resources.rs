@@ -64,7 +64,7 @@ impl Budget {
 }
 
 fn memory_limit_mb() -> Option<u64> {
-    let physical = physical_memory_bytes();
+    let physical = loka_shared::platform::process::physical_memory_bytes();
     let limit = cgroup_limit_bytes();
     let bytes = match (physical, limit) {
         (Some(p), Some(l)) => p.min(l),
@@ -79,25 +79,6 @@ fn cgroup_limit_bytes() -> Option<u64> {
         .filter_map(|path| std::fs::read_to_string(path).ok())
         .filter_map(|text| text.trim().parse::<u64>().ok())
         .find(|bytes| *bytes > 0 && *bytes < (1 << 50))
-}
-
-#[cfg(target_os = "linux")]
-fn physical_memory_bytes() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
-    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kb * 1024)
-}
-
-#[cfg(target_os = "macos")]
-fn physical_memory_bytes() -> Option<u64> {
-    let output = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]).output().ok()?;
-    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn physical_memory_bytes() -> Option<u64> {
-    None
 }
 
 #[cfg(test)]

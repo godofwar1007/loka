@@ -1270,43 +1270,11 @@ pub async fn kill_process_trees(roots: Vec<u32>) {
     if descendants.is_empty() {
         return;
     }
-    #[cfg(unix)]
-    {
-        for &pid in &descendants {
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            }
-        }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-        while tokio::time::Instant::now() < deadline {
-            if descendants.iter().all(|&pid| unsafe { libc::kill(pid as libc::pid_t, 0) } != 0) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        for &pid in &descendants {
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGKILL);
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let pids = descendants.iter().map(u32::to_string).collect::<Vec<_>>();
-        let mut term = tokio::process::Command::new("kill");
-        term.arg("-TERM")
-            .args(&pids)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let _ = term.status().await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let mut kill = tokio::process::Command::new("kill");
-        kill.arg("-KILL")
-            .args(&pids)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let _ = kill.status().await;
-    }
+    let targets: Vec<loka_shared::platform::process::ProcessId> = descendants
+        .into_iter()
+        .map(|pid| loka_shared::platform::process::ProcessId { pid, started_at: None })
+        .collect();
+    let _ = loka_shared::platform::process::terminate_checked(&targets, Duration::from_millis(500)).await;
 }
 
 async fn descendants_of(root: u32) -> Vec<(u32, Option<u64>)> {
@@ -1370,164 +1338,11 @@ pub(crate) async fn shutdown_child_tree<T>(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ProcessLookup<T> {
-    Found(T),
-    Denied,
-    Missing,
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn parent_pid_checked(pid: u32) -> ProcessLookup<u32> {
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    let read = unsafe {
-        libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size)
-    };
-    if read == size {
-        return ProcessLookup::Found(info.pbi_ppid);
-    }
-    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
-        ProcessLookup::Denied
-    } else {
-        ProcessLookup::Missing
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn parent_pid_checked(pid: u32) -> ProcessLookup<u32> {
-    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return ProcessLookup::Denied,
-        Err(_) => return ProcessLookup::Missing,
-    };
-    match stat.rfind(')').and_then(|end| stat.get(end + 1..)).and_then(|rest| rest.split_whitespace().nth(1)).and_then(|s| s.parse().ok()) {
-        Some(ppid) => ProcessLookup::Found(ppid),
-        None => ProcessLookup::Missing,
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn parent_pid_checked(_pid: u32) -> ProcessLookup<u32> {
-    ProcessLookup::Missing
-}
-
-pub(crate) fn parent_pid(pid: u32) -> Option<u32> {
-    match parent_pid_checked(pid) {
-        ProcessLookup::Found(ppid) => Some(ppid),
-        ProcessLookup::Denied | ProcessLookup::Missing => None,
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn process_exe_checked(pid: u32) -> ProcessLookup<PathBuf> {
-    let mut buf = vec![0u8; 4096];
-    let len = unsafe { libc::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    if len > 0 {
-        buf.truncate(len as usize);
-        return ProcessLookup::Found(PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(buf)));
-    }
-    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
-        ProcessLookup::Denied
-    } else {
-        ProcessLookup::Missing
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn process_exe_checked(pid: u32) -> ProcessLookup<PathBuf> {
-    match std::fs::read_link(format!("/proc/{pid}/exe")) {
-        Ok(path) => ProcessLookup::Found(path),
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => ProcessLookup::Denied,
-        Err(_) => ProcessLookup::Missing,
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn process_exe_checked(_pid: u32) -> ProcessLookup<PathBuf> {
-    ProcessLookup::Missing
-}
-
+pub(crate) use loka_shared::platform::process::{
+    ProcessLookup, parent_pid, parent_pid_checked, process_exe_checked, process_parents, process_start,
+};
 #[cfg(test)]
-pub(crate) fn process_exe(pid: u32) -> Option<PathBuf> {
-    match process_exe_checked(pid) {
-        ProcessLookup::Found(path) => Some(path),
-        ProcessLookup::Denied | ProcessLookup::Missing => None,
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn process_start(pid: u32) -> Option<u64> {
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    let read = unsafe {
-        libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size)
-    };
-    (read == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn process_start(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.get(stat.rfind(')')? + 1..)?.split_whitespace().nth(19)?.parse().ok()
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn process_start(_pid: u32) -> Option<u64> {
-    None
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) async fn process_parents() -> Option<BTreeMap<u32, u32>> {
-    const PROC_ALL_PIDS: u32 = 1;
-    let bytes = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0) };
-    if bytes <= 0 {
-        return None;
-    }
-    let capacity = (bytes as usize / std::mem::size_of::<libc::pid_t>()).saturating_add(64);
-    let mut pids = vec![0 as libc::pid_t; capacity];
-    let filled = unsafe {
-        libc::proc_listpids(
-            PROC_ALL_PIDS,
-            0,
-            pids.as_mut_ptr().cast(),
-            (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
-        )
-    };
-    if filled <= 0 {
-        return None;
-    }
-    let count = (filled as usize) / std::mem::size_of::<libc::pid_t>();
-    let mut map = BTreeMap::new();
-    for &pid in &pids[..count] {
-        if pid <= 0 {
-            continue;
-        }
-        let pid = pid as u32;
-        if let ProcessLookup::Found(ppid) = parent_pid_checked(pid) {
-            map.insert(pid, ppid);
-        }
-    }
-    Some(map)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) async fn process_parents() -> Option<BTreeMap<u32, u32>> {
-    let output = tokio::process::Command::new("ps")
-        .args(["-axo", "pid=,ppid="])
-        .output()
-        .await
-        .ok()?;
-    Some(
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| {
-                let mut fields = line.split_whitespace();
-                Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
-            })
-            .collect(),
-    )
-}
+pub(crate) use loka_shared::platform::process::process_exe;
 
 fn elapsed_secs(etime: &str) -> Option<u64> {
     let (days, rest) = match etime.split_once('-') {

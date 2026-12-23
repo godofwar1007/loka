@@ -848,7 +848,7 @@ async fn spawn(key: String, spec: Arc<Spec>, dir: &Path, uid: Option<JobUid>) ->
     };
     let secrets = cli::Redactor::new(spec.secrets());
     let (command, args, env, dir) = (command.clone(), args.clone(), env.clone(), dir.to_path_buf());
-    let mut child = JobUid::scope(uid.clone(), async move {
+    let (mut child, tree_guard) = JobUid::scope(uid.clone(), async move {
         let mut cmd = cli::job_command(&command);
         cmd.args(&args);
         cli::configure_child_environment(&mut cmd, &BTreeMap::new())?;
@@ -862,9 +862,8 @@ async fn spawn(key: String, spec: Arc<Spec>, dir: &Path, uid: Option<JobUid>) ->
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
         cmd.kill_on_drop(true);
-        #[cfg(unix)]
-        cmd.process_group(0);
-        cmd.spawn().with_context(|| format!("could not start {command}"))
+        loka_shared::platform::process::ProcessTreeGuard::spawn_tokio(&mut cmd)
+            .with_context(|| format!("could not start {command}"))
     })
     .await?;
     let pid = child.id();
@@ -905,6 +904,7 @@ async fn spawn(key: String, spec: Arc<Spec>, dir: &Path, uid: Option<JobUid>) ->
     }
     let reader = instance.clone();
     tokio::spawn(async move {
+        let _tree_guard = tree_guard;
         let mut lines = BufReader::new(stdout);
         let mut buffer = String::new();
         loop {
