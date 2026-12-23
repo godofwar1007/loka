@@ -352,13 +352,33 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+fn dacl_sddl_from_descriptor(descriptor: PSECURITY_DESCRIPTOR) -> std::io::Result<String> {
+    use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+
+    let mut sddl_ptr: *mut u16 = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut sddl_ptr,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sddl_ptr.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _sddl_guard = LocalAllocGuard(sddl_ptr.cast());
+    Ok(unsafe { wide_ptr_to_string(sddl_ptr) })
+}
+
+#[cfg(test)]
 pub(crate) fn file_dacl_sddl(path: &Path) -> std::io::Result<String> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_FILE_OBJECT,
-    };
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
     use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
 
@@ -380,26 +400,17 @@ pub(crate) fn file_dacl_sddl(path: &Path) -> std::io::Result<String> {
         return Err(std::io::Error::from_raw_os_error(status as i32));
     }
     let _descriptor_guard = LocalAllocGuard(descriptor);
-    let mut sddl_ptr: *mut u16 = std::ptr::null_mut();
-    let ok = unsafe {
-        ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            descriptor,
-            SDDL_REVISION_1,
-            DACL_SECURITY_INFORMATION,
-            &mut sddl_ptr,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 || sddl_ptr.is_null() {
-        return Err(std::io::Error::last_os_error());
-    }
-    let _sddl_guard = LocalAllocGuard(sddl_ptr.cast());
-    Ok(unsafe { wide_ptr_to_string(sddl_ptr) })
+    dacl_sddl_from_descriptor(descriptor)
 }
 
 #[cfg(test)]
 pub(crate) fn is_exact_private_dacl_sddl(actual: &str) -> std::io::Result<bool> {
-    let aces = private_file_aces()?.to_ascii_uppercase();
+    let expected = private_file_sddl()?;
+    let descriptor = security_descriptor_from_sddl(&expected)?;
+    let canonical = dacl_sddl_from_descriptor(descriptor.0)?.to_ascii_uppercase();
+    let aces = canonical
+        .strip_prefix("D:P")
+        .ok_or_else(|| std::io::Error::other(format!("unexpected canonical SDDL: {canonical}")))?;
     let normalized = actual.to_ascii_uppercase();
     Ok(normalized == format!("D:P{aces}") || normalized == format!("D:PAI{aces}"))
 }
