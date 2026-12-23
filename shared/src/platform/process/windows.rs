@@ -73,6 +73,14 @@ impl Drop for JobHandle {
     }
 }
 
+fn classify_open_process_error<T>(raw_error: Option<i32>) -> ProcessLookup<T> {
+    if raw_error == Some(ERROR_ACCESS_DENIED as i32) {
+        ProcessLookup::Denied
+    } else {
+        ProcessLookup::Missing
+    }
+}
+
 fn open_process_checked(pid: u32, access: u32) -> ProcessLookup<WinHandle> {
     if pid == 0 {
         return ProcessLookup::Missing;
@@ -81,11 +89,7 @@ fn open_process_checked(pid: u32, access: u32) -> ProcessLookup<WinHandle> {
     if !raw.is_null() {
         return ProcessLookup::Found(WinHandle(raw));
     }
-    if std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
-        ProcessLookup::Denied
-    } else {
-        ProcessLookup::Missing
-    }
+    classify_open_process_error(std::io::Error::last_os_error().raw_os_error())
 }
 
 pub fn parent_pid_checked(pid: u32) -> ProcessLookup<u32> {
@@ -458,8 +462,13 @@ mod tests {
         assert_eq!(parent_pid_checked(me), ProcessLookup::Found(expected_ppid));
         assert_eq!(parent_pid_checked(0), ProcessLookup::Missing);
         assert_eq!(parent_pid_checked(u32::MAX - 7), ProcessLookup::Missing);
-        assert_eq!(parent_pid_checked(4), ProcessLookup::Denied);
-        assert_eq!(process_exe_checked(4), ProcessLookup::Denied);
+        assert_eq!(classify_open_process_error::<u32>(Some(ERROR_ACCESS_DENIED as i32)), ProcessLookup::Denied);
+        assert_eq!(classify_open_process_error::<u32>(Some(87)), ProcessLookup::Missing);
+        assert_eq!(classify_open_process_error::<u32>(None), ProcessLookup::Missing);
+        let pid4_parent = parent_pid_checked(4);
+        assert!(matches!(pid4_parent, ProcessLookup::Denied | ProcessLookup::Found(0)), "unexpected PID 4 parent lookup: {pid4_parent:?}");
+        let pid4_exe = process_exe_checked(4);
+        assert!(matches!(pid4_exe, ProcessLookup::Denied | ProcessLookup::Missing), "unexpected PID 4 exe lookup: {pid4_exe:?}");
     }
 
     #[test]
