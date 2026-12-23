@@ -1,4 +1,3 @@
-#[cfg(unix)]
 pub mod process;
 #[cfg(unix)]
 mod unix;
