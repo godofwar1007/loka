@@ -444,10 +444,19 @@ fn attach_and_resume(proc_handle: HANDLE) -> std::io::Result<ProcessTreeGuard> {
     Ok(ProcessTreeGuard { job })
 }
 
+fn spawn_suspended(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+    cmd.creation_flags(CREATE_SUSPENDED).spawn()
+}
+
+fn spawn_suspended_std(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+
+    cmd.creation_flags(CREATE_SUSPENDED).spawn()
+}
+
 impl ProcessTreeGuard {
     pub fn spawn_tokio(cmd: &mut tokio::process::Command) -> std::io::Result<(tokio::process::Child, Self)> {
-        cmd.creation_flags(CREATE_SUSPENDED);
-        let mut child = cmd.spawn()?;
+        let mut child = spawn_suspended(cmd)?;
         let proc_handle = child
             .raw_handle()
             .ok_or_else(|| std::io::Error::other("spawned child has no raw handle"))? as HANDLE;
@@ -464,10 +473,7 @@ impl ProcessTreeGuard {
     }
 
     pub fn spawn_std(cmd: &mut std::process::Command) -> std::io::Result<(std::process::Child, Self)> {
-        use std::os::windows::process::CommandExt;
-
-        cmd.creation_flags(CREATE_SUSPENDED);
-        let mut child = cmd.spawn()?;
+        let mut child = spawn_suspended_std(cmd)?;
         let proc_handle = child.as_raw_handle() as HANDLE;
         match attach_and_resume(proc_handle) {
             Ok(guard) => Ok((child, guard)),
@@ -826,6 +832,26 @@ mod tests {
         let trees = crate::platform::process::process_trees(&[root.into()]).await;
         assert_eq!(trees, vec![]);
         assert!(is_process_alive(running.0));
+    }
+
+    #[tokio::test]
+    async fn children_do_nothing_until_they_are_in_the_job() {
+        let quick = || {
+            let mut command = std::process::Command::new("cmd.exe");
+            command.args(["/C", "exit", "7"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            command
+        };
+        let mut std_child = spawn_suspended_std(&mut quick()).unwrap();
+        let mut child = spawn_suspended(&mut quick().into()).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let waited = (child.try_wait().unwrap(), std_child.try_wait().unwrap());
+        let _guards = (
+            attach_and_resume(child.raw_handle().expect("child handle") as HANDLE).unwrap(),
+            attach_and_resume(std_child.as_raw_handle() as HANDLE).unwrap(),
+        );
+        let ended = (child.wait().await.unwrap().code(), std_child.wait().unwrap().code());
+        assert_eq!(waited, (None, None));
+        assert_eq!(ended, (Some(7), Some(7)));
     }
 
     #[test]
