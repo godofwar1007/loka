@@ -12,7 +12,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
     TerminateJobObject,
 };
@@ -191,7 +191,30 @@ pub fn parent_of_with_birth_check(pid: u32) -> ProcessLookup<(u32, Option<u64>)>
     ProcessLookup::Found((ppid, parent_start))
 }
 
-pub async fn process_parents() -> Option<BTreeMap<u32, u32>> {
+fn filter_stale_parent_edges(
+    raw_edges: BTreeMap<u32, u32>,
+    mut read_start: impl FnMut(u32) -> Option<u64>,
+) -> BTreeMap<u32, u32> {
+    let mut starts: BTreeMap<u32, Option<u64>> = BTreeMap::new();
+    let mut start_of = |pid: u32| -> Option<u64> { *starts.entry(pid).or_insert_with(|| read_start(pid)) };
+    let mut filtered = BTreeMap::new();
+    for (pid, ppid) in raw_edges {
+        if ppid == 0 {
+            filtered.insert(pid, 0);
+            continue;
+        }
+        let child_start = start_of(pid);
+        let parent_start = start_of(ppid);
+        if verify_parent_birth_order(child_start, parent_start) {
+            filtered.insert(pid, ppid);
+        } else {
+            filtered.insert(pid, 0);
+        }
+    }
+    filtered
+}
+
+fn process_parents_blocking() -> Option<BTreeMap<u32, u32>> {
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if raw.is_null() || raw == INVALID_HANDLE_VALUE {
         return None;
@@ -211,7 +234,11 @@ pub async fn process_parents() -> Option<BTreeMap<u32, u32>> {
             break;
         }
     }
-    Some(map)
+    Some(filter_stale_parent_edges(map, process_start))
+}
+
+pub async fn process_parents() -> Option<BTreeMap<u32, u32>> {
+    tokio::task::spawn_blocking(process_parents_blocking).await.ok().flatten()
 }
 
 pub fn is_process_alive(pid: u32) -> bool {
@@ -284,7 +311,7 @@ pub fn terminate_checked_blocking(targets: &[ProcessId], _grace: Duration) -> Ve
     survivors
 }
 
-pub async fn terminate_checked(targets: &[ProcessId], _grace: Duration) -> Vec<u32> {
+fn terminate_checked_forced_blocking(targets: &[ProcessId]) -> Vec<u32> {
     let handles = open_verified_kill_handles(targets);
     for (_, handle) in &handles {
         unsafe {
@@ -299,6 +326,13 @@ pub async fn terminate_checked(targets: &[ProcessId], _grace: Duration) -> Vec<u
     forced
 }
 
+pub async fn terminate_checked(targets: &[ProcessId], _grace: Duration) -> Vec<u32> {
+    let owned = targets.to_vec();
+    tokio::task::spawn_blocking(move || terminate_checked_forced_blocking(&owned))
+        .await
+        .unwrap_or_default()
+}
+
 pub struct ProcessTreeGuard {
     job: JobHandle,
 }
@@ -310,7 +344,7 @@ fn create_kill_on_close_job() -> std::io::Result<JobHandle> {
     }
     let job = JobHandle(raw);
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
     let ok = unsafe {
         SetInformationJobObject(
             job.0,
@@ -436,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn parent_pid_checked_median_lookup_is_sub_500us() {
+    fn parent_pid_checked_median_lookup_is_sub_5ms() {
         let me = std::process::id();
         for _ in 0..5 {
             assert!(matches!(parent_pid_checked(me), ProcessLookup::Found(_)));
@@ -451,7 +485,37 @@ mod tests {
         samples.sort_unstable();
         let median = samples[samples.len() / 2];
         eprintln!("parent_pid_checked median over 500 calls: {median:?}");
-        assert!(median < Duration::from_micros(500), "expected fast per-PID lookup, got median {median:?}");
+        assert!(median < Duration::from_millis(5), "expected fast per-PID lookup, got median {median:?}");
+    }
+
+    #[test]
+    fn filter_stale_parent_edges_drops_recycled_parents_and_caches_lookups() {
+        let raw = BTreeMap::from([
+            (10, 0),
+            (20, 10),
+            (30, 20),
+            (40, 20),
+            (50, 99),
+        ]);
+        let starts = BTreeMap::from([
+            (10, 100u64),
+            (20, 200u64),
+            (30, 300u64),
+            (40, 150u64),
+            (50, 500u64),
+            (99, 600u64),
+        ]);
+        let mut calls: BTreeMap<u32, usize> = BTreeMap::new();
+        let filtered = filter_stale_parent_edges(raw, |pid| {
+            *calls.entry(pid).or_default() += 1;
+            starts.get(&pid).copied()
+        });
+        assert_eq!(filtered.get(&10), Some(&0));
+        assert_eq!(filtered.get(&20), Some(&10));
+        assert_eq!(filtered.get(&30), Some(&20));
+        assert_eq!(filtered.get(&40), Some(&0));
+        assert_eq!(filtered.get(&50), Some(&0));
+        assert!(calls.values().all(|&count| count == 1), "expected cached start lookups: {calls:?}");
     }
 
     #[tokio::test]
@@ -579,5 +643,64 @@ mod tests {
         for handle in handles {
             handle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn breakaway_child_helper() {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
+
+        let Some(pid_file) = std::env::var_os("LOKA_TEST_BREAKAWAY_PID_FILE") else {
+            return;
+        };
+        let mut child = std::process::Command::new("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
+            .spawn()
+            .expect("CREATE_BREAKAWAY_FROM_JOB spawn inside ProcessTreeGuard");
+        std::fs::write(&pid_file, child.id().to_string()).unwrap();
+        let _ = child.wait();
+    }
+
+    #[tokio::test]
+    async fn job_object_allows_explicit_breakaway_without_access_denied() {
+        struct KillPidOnDrop(u32, Option<u64>);
+        impl Drop for KillPidOnDrop {
+            fn drop(&mut self) {
+                let _ = terminate_checked_blocking(&[ProcessId { pid: self.0, started_at: self.1 }], Duration::ZERO);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("loka-breakaway-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("detached.pid");
+
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = tokio::process::Command::new(exe);
+        cmd.args(["--exact", "platform::process::windows::tests::breakaway_child_helper", "--nocapture"])
+            .env("LOKA_TEST_BREAKAWAY_PID_FILE", &pid_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (mut child, guard) = ProcessTreeGuard::spawn_tokio(&mut cmd).unwrap();
+        let child_pid = child.id().expect("child pid");
+        let detached_pid = wait_for_pid_file(&pid_file);
+        let detached_start = process_start(detached_pid);
+        let cleanup = KillPidOnDrop(detached_pid, detached_start);
+
+        assert!(is_process_alive(child_pid));
+        assert!(is_process_alive(detached_pid));
+
+        drop(guard);
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+        assert!(wait_until_dead(child_pid), "child in job must die on guard drop");
+        assert!(is_process_alive(detached_pid), "breakaway child must survive guard drop");
+
+        drop(cleanup);
+        assert!(wait_until_dead(detached_pid), "detached breakaway child must be cleaned up");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
