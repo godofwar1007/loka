@@ -110,14 +110,6 @@ pub fn process_start(_pid: u32) -> Option<u64> {
     None
 }
 
-pub fn parent_of_with_birth_check(pid: u32) -> ProcessLookup<(u32, Option<u64>)> {
-    match parent_pid_checked(pid) {
-        ProcessLookup::Found(ppid) => ProcessLookup::Found((ppid, process_start(ppid))),
-        ProcessLookup::Denied => ProcessLookup::Denied,
-        ProcessLookup::Missing => ProcessLookup::Missing,
-    }
-}
-
 #[cfg(target_os = "macos")]
 pub async fn process_parents() -> Option<BTreeMap<u32, u32>> {
     const PROC_ALL_PIDS: u32 = 1;

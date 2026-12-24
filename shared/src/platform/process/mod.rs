@@ -22,7 +22,6 @@ pub struct ProcessId {
 pub use unix::{
     ProcessTreeGuard,
     is_process_alive,
-    parent_of_with_birth_check,
     parent_pid_checked,
     physical_memory_bytes,
     process_exe_checked,
@@ -35,7 +34,6 @@ pub use unix::{
 pub use windows::{
     ProcessTreeGuard,
     is_process_alive,
-    parent_of_with_birth_check,
     parent_pid_checked,
     physical_memory_bytes,
     process_exe_checked,
@@ -100,7 +98,7 @@ mod tests {
     }
 
     #[test]
-    fn parent_pid_and_birth_check_match_current_process() {
+    fn parent_pid_matches_current_process() {
         let me = std::process::id();
         #[cfg(unix)]
         let expected_ppid = unsafe { libc::getppid() } as u32;
@@ -112,11 +110,6 @@ mod tests {
         assert_eq!(parent_pid(me), Some(expected_ppid));
         assert_eq!(parent_pid_checked(0), ProcessLookup::Missing);
         assert_eq!(parent_pid(u32::MAX - 7), None);
-
-        match parent_of_with_birth_check(me) {
-            ProcessLookup::Found((ppid, _)) => assert_eq!(ppid, expected_ppid),
-            other => panic!("expected parent lookup with birth check for self, got {other:?}"),
-        }
     }
 
     #[test]

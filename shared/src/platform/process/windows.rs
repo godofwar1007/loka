@@ -18,8 +18,8 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    CREATE_SUSPENDED, GetProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 
 use super::{ProcessId, ProcessLookup};
@@ -85,11 +85,55 @@ fn open_process_checked(pid: u32, access: u32) -> ProcessLookup<WinHandle> {
     if pid == 0 {
         return ProcessLookup::Missing;
     }
-    let raw = unsafe { OpenProcess(access, 0, pid) };
-    if !raw.is_null() {
-        return ProcessLookup::Found(WinHandle(raw));
+    let raw = unsafe { OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return classify_open_process_error(std::io::Error::last_os_error().raw_os_error());
     }
-    classify_open_process_error(std::io::Error::last_os_error().raw_os_error())
+    let handle = WinHandle(raw);
+    if unsafe { GetProcessId(handle.0) } != pid {
+        return ProcessLookup::Missing;
+    }
+    ProcessLookup::Found(handle)
+}
+
+fn recorded_parent(handle: HANDLE) -> Option<u32> {
+    let mut info: ProcessBasicInformation = unsafe { std::mem::zeroed() };
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            0,
+            (&mut info as *mut ProcessBasicInformation).cast(),
+            std::mem::size_of::<ProcessBasicInformation>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    u32::try_from(info.inherited_from_unique_process_id).ok()
+}
+
+fn verified_parent(
+    ppid: u32,
+    child_start: Option<u64>,
+    parent_start: impl FnOnce(u32) -> ProcessLookup<Option<u64>>,
+) -> ProcessLookup<u32> {
+    if ppid == 0 {
+        return ProcessLookup::Found(0);
+    }
+    match (child_start, parent_start(ppid)) {
+        (_, ProcessLookup::Denied) => ProcessLookup::Denied,
+        (Some(child), ProcessLookup::Found(Some(parent))) if parent <= child => ProcessLookup::Found(ppid),
+        _ => ProcessLookup::Missing,
+    }
+}
+
+fn process_start_checked(pid: u32) -> ProcessLookup<Option<u64>> {
+    match open_process_checked(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
+        ProcessLookup::Found(handle) => ProcessLookup::Found(process_start_from_handle(handle.0)),
+        ProcessLookup::Denied => ProcessLookup::Denied,
+        ProcessLookup::Missing => ProcessLookup::Missing,
+    }
 }
 
 pub fn parent_pid_checked(pid: u32) -> ProcessLookup<u32> {
@@ -98,22 +142,9 @@ pub fn parent_pid_checked(pid: u32) -> ProcessLookup<u32> {
         ProcessLookup::Denied => return ProcessLookup::Denied,
         ProcessLookup::Missing => return ProcessLookup::Missing,
     };
-    let mut info: ProcessBasicInformation = unsafe { std::mem::zeroed() };
-    let status = unsafe {
-        NtQueryInformationProcess(
-            handle.0,
-            0,
-            (&mut info as *mut ProcessBasicInformation).cast(),
-            std::mem::size_of::<ProcessBasicInformation>() as u32,
-            std::ptr::null_mut(),
-        )
-    };
-    if status < 0 || info.unique_process_id != pid as usize {
-        return ProcessLookup::Missing;
-    }
-    match u32::try_from(info.inherited_from_unique_process_id) {
-        Ok(ppid) => ProcessLookup::Found(ppid),
-        Err(_) => ProcessLookup::Missing,
+    match recorded_parent(handle.0) {
+        Some(ppid) => verified_parent(ppid, process_start_from_handle(handle.0), process_start_checked),
+        None => ProcessLookup::Missing,
     }
 }
 
@@ -164,10 +195,10 @@ fn process_start_from_handle(handle: HANDLE) -> Option<u64> {
 }
 
 pub fn process_start(pid: u32) -> Option<u64> {
-    let ProcessLookup::Found(handle) = open_process_checked(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
-        return None;
-    };
-    process_start_from_handle(handle.0)
+    match process_start_checked(pid) {
+        ProcessLookup::Found(started) => started,
+        ProcessLookup::Denied | ProcessLookup::Missing => None,
+    }
 }
 
 fn verify_parent_birth_order(child_start: Option<u64>, parent_start: Option<u64>) -> bool {
@@ -175,20 +206,6 @@ fn verify_parent_birth_order(child_start: Option<u64>, parent_start: Option<u64>
         (Some(child), Some(parent)) => parent <= child,
         _ => true,
     }
-}
-
-pub fn parent_of_with_birth_check(pid: u32) -> ProcessLookup<(u32, Option<u64>)> {
-    let ppid = match parent_pid_checked(pid) {
-        ProcessLookup::Found(ppid) => ppid,
-        ProcessLookup::Denied => return ProcessLookup::Denied,
-        ProcessLookup::Missing => return ProcessLookup::Missing,
-    };
-    let child_start = process_start(pid);
-    let parent_start = process_start(ppid);
-    if !verify_parent_birth_order(child_start, parent_start) {
-        return ProcessLookup::Missing;
-    }
-    ProcessLookup::Found((ppid, parent_start))
 }
 
 fn filter_stale_parent_edges(
@@ -241,11 +258,20 @@ pub async fn process_parents() -> Option<BTreeMap<u32, u32>> {
     tokio::task::spawn_blocking(process_parents_blocking).await.ok().flatten()
 }
 
+fn alive_from_wait(wait: ProcessLookup<u32>) -> bool {
+    match wait {
+        ProcessLookup::Found(status) => status == WAIT_TIMEOUT,
+        ProcessLookup::Denied => true,
+        ProcessLookup::Missing => false,
+    }
+}
+
 pub fn is_process_alive(pid: u32) -> bool {
-    let ProcessLookup::Found(handle) = open_process_checked(pid, PROCESS_SYNCHRONIZE) else {
-        return false;
-    };
-    unsafe { WaitForSingleObject(handle.0, 0) == WAIT_TIMEOUT }
+    alive_from_wait(match open_process_checked(pid, PROCESS_SYNCHRONIZE) {
+        ProcessLookup::Found(handle) => ProcessLookup::Found(unsafe { WaitForSingleObject(handle.0, 0) }),
+        ProcessLookup::Denied => ProcessLookup::Denied,
+        ProcessLookup::Missing => ProcessLookup::Missing,
+    })
 }
 
 pub fn physical_memory_bytes() -> Option<u64> {
@@ -274,14 +300,11 @@ fn unique_targets(targets: &[ProcessId]) -> Vec<ProcessId> {
 }
 
 fn open_verified_kill_handles(targets: &[ProcessId]) -> Vec<(u32, WinHandle)> {
-    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
     let mut verified = Vec::new();
     for target in unique_targets(targets) {
-        let raw = unsafe { OpenProcess(access, 0, target.pid) };
-        if raw.is_null() {
+        let ProcessLookup::Found(handle) = open_process_checked(target.pid, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE) else {
             continue;
-        }
-        let handle = WinHandle(raw);
+        };
         if let Some(expected) = target.started_at {
             if process_start_from_handle(handle.0) != Some(expected) {
                 continue;
@@ -428,6 +451,33 @@ mod tests {
     use std::time::Instant;
     use uuid::Uuid;
 
+    struct KillPidOnDrop(u32, Option<u64>);
+
+    impl Drop for KillPidOnDrop {
+        fn drop(&mut self) {
+            let _ = terminate_checked_blocking(&[ProcessId { pid: self.0, started_at: self.1 }], Duration::ZERO);
+        }
+    }
+
+    fn exited_parent_with_running_child() -> (std::process::Child, KillPidOnDrop) {
+        let mut parent = std::process::Command::new("cmd.exe")
+            .args(["/C", "start", "/B", "ping.exe", "-n", "30", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(parent.wait().unwrap().success());
+        let running = process_parents_blocking()
+            .unwrap()
+            .into_iter()
+            .filter(|(_, ppid)| *ppid == parent.id())
+            .map(|(pid, _)| pid)
+            .find(|pid| matches!(process_exe_checked(*pid), ProcessLookup::Found(exe) if exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case("ping.exe"))))
+            .expect("ping started by the exited cmd");
+        (parent, KillPidOnDrop(running, process_start(running)))
+    }
+
     fn wait_for_pid_file(path: &Path) -> u32 {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
@@ -552,6 +602,62 @@ mod tests {
     }
 
     #[test]
+    fn parent_rule_covers_every_case() {
+        use ProcessLookup::{Denied, Found, Missing};
+        assert_eq!(verified_parent(0, None, |_| panic!("PID 0 is never looked up")), Found(0));
+        assert_eq!(verified_parent(8, Some(200), |_| Found(Some(100))), Found(8));
+        assert_eq!(verified_parent(8, Some(200), |_| Found(Some(200))), Found(8));
+        assert_eq!(verified_parent(8, Some(200), |_| Found(Some(201))), Missing);
+        assert_eq!(verified_parent(8, Some(200), |_| Found(None)), Missing);
+        assert_eq!(verified_parent(8, None, |_| Found(Some(100))), Missing);
+        assert_eq!(verified_parent(8, Some(200), |_| Missing), Missing);
+        assert_eq!(verified_parent(8, Some(200), |_| Denied), Denied);
+    }
+
+    #[test]
+    fn parent_that_exited_is_found_only_while_it_can_be_opened() {
+        let (parent, running) = exited_parent_with_running_child();
+        assert!(!is_process_alive(parent.id()));
+        assert_eq!(parent_pid_checked(running.0), ProcessLookup::Found(parent.id()));
+        drop(parent);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while parent_pid_checked(running.0) != ProcessLookup::Missing && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(parent_pid_checked(running.0), ProcessLookup::Missing);
+        assert!(is_process_alive(running.0));
+    }
+
+    #[test]
+    fn rounded_pid_is_never_accepted() {
+        let mut child = std::process::Command::new("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        for pid in child.id() + 1..child.id() + 4 {
+            assert_eq!(parent_pid_checked(pid), ProcessLookup::Missing);
+            assert_eq!(process_exe_checked(pid), ProcessLookup::Missing);
+            assert_eq!(process_start(pid), None);
+            assert!(!is_process_alive(pid));
+            assert!(terminate_checked_blocking(&[ProcessId { pid, started_at: None }], Duration::ZERO).is_empty());
+        }
+        assert!(child.try_wait().unwrap().is_none(), "a rounded PID must not kill the child");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn a_process_that_cannot_be_opened_counts_as_alive() {
+        assert!(alive_from_wait(ProcessLookup::Found(WAIT_TIMEOUT)));
+        assert!(!alive_from_wait(ProcessLookup::Found(0)));
+        assert!(alive_from_wait(ProcessLookup::Denied));
+        assert!(!alive_from_wait(ProcessLookup::Missing));
+    }
+
+    #[test]
     fn birth_order_rejects_reused_parent_pid_and_accepts_real_child() {
         assert!(verify_parent_birth_order(Some(100), Some(100)));
         assert!(verify_parent_birth_order(Some(200), Some(100)));
@@ -571,7 +677,7 @@ mod tests {
         let child_pid = child.id();
         let child_start = process_start(child_pid).expect("child start");
         assert!(my_start <= child_start);
-        assert_eq!(parent_of_with_birth_check(child_pid), ProcessLookup::Found((me, Some(my_start))));
+        assert_eq!(parent_pid_checked(child_pid), ProcessLookup::Found(me));
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -633,7 +739,6 @@ mod tests {
                         assert!(matches!(parent_pid_checked(me), ProcessLookup::Found(_)));
                         assert!(matches!(process_exe_checked(me), ProcessLookup::Found(_)));
                         assert!(process_start(me).is_some_and(|t| t > 0));
-                        assert!(matches!(parent_of_with_birth_check(me), ProcessLookup::Found(_)));
                         assert!(is_process_alive(me));
                         assert!(physical_memory_bytes().is_some_and(|b| b >= 256 * 1024 * 1024));
                     }
@@ -667,13 +772,6 @@ mod tests {
 
     #[tokio::test]
     async fn job_object_allows_explicit_breakaway_without_access_denied() {
-        struct KillPidOnDrop(u32, Option<u64>);
-        impl Drop for KillPidOnDrop {
-            fn drop(&mut self) {
-                let _ = terminate_checked_blocking(&[ProcessId { pid: self.0, started_at: self.1 }], Duration::ZERO);
-            }
-        }
-
         let dir = std::env::temp_dir().join(format!("loka-breakaway-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let pid_file = dir.join("detached.pid");
