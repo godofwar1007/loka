@@ -94,7 +94,7 @@ impl Drop for WorkerSocketCleanup {
         }
     }
 }
-type SpawnedPids = Arc<Mutex<Vec<(u32, Option<u64>)>>>;
+type SpawnedPids = Arc<Mutex<Vec<cli::ProcessRoot>>>;
 
 type ActiveProgress = Arc<Mutex<BTreeMap<Uuid, Arc<Mutex<RunProgress>>>>>;
 
@@ -251,12 +251,8 @@ struct McpLease {
     delivery: crate::world::tool_catalog::Delivery,
 }
 
-fn same_process(pid: u32, started: Option<u64>) -> bool {
-    started.is_some() && cli::process_start(pid) == started
-}
-
-fn live_pids(pids: &Mutex<Vec<(u32, Option<u64>)>>) -> Vec<u32> {
-    pids.lock().unwrap().iter().filter(|(pid, started)| same_process(*pid, *started)).map(|(pid, _)| *pid).collect()
+fn live_pids(pids: &Mutex<Vec<cli::ProcessRoot>>) -> Vec<cli::ProcessRoot> {
+    pids.lock().unwrap().iter().filter(|root| root.id.still_matches()).cloned().collect()
 }
 
 static MCP_LEASES: Mutex<BTreeMap<Uuid, McpLease>> = Mutex::new(BTreeMap::new());
@@ -463,8 +459,8 @@ fn browser_grant(job: &RunnerJob, offered: bool) -> Option<crate::browser::Grant
     (offered && crate::browser::wanted(&job.kind)).then(|| crate::browser::Grant::for_run(job.agent_id, job.session_id, job.run_id, job.previous_run_id, &job.kind, job.task_id))
 }
 
-fn spawned_by(pids: &Mutex<Vec<(u32, Option<u64>)>>, pid: u32) -> bool {
-    pids.lock().unwrap().iter().any(|(spawned, started)| *spawned == pid && same_process(*spawned, *started))
+fn spawned_by(pids: &Mutex<Vec<cli::ProcessRoot>>, pid: u32) -> bool {
+    pids.lock().unwrap().iter().any(|root| root.id.pid == pid && root.id.still_matches())
 }
 
 fn by_ancestry<T>(pid: u32, mut find: impl FnMut(u32) -> Option<T>) -> Option<T> {
@@ -1414,7 +1410,7 @@ async fn flush_shell(
     pending: &mut String,
     live_sent: &mut usize,
     stop: &mut Option<&'static str>,
-    pid: u32,
+    root: &[cli::ProcessRoot],
 ) {
     let mut chunk = std::mem::take(pending);
     if *live_sent >= OUTPUT_CAP {
@@ -1430,7 +1426,7 @@ async fn flush_shell(
     match api.shell_output(run_id, &chunk).await {
         Ok(Some(true)) | Ok(None) if stop.is_none() => {
             *stop = Some("cancelled");
-            cli::kill_process_trees(vec![pid]).await;
+            cli::kill_process_trees(root).await;
         }
         Err(error) => warn!(error = %format!("{error:#}"), "shell output upload failed"),
         _ => {}
@@ -1458,7 +1454,8 @@ async fn execute_shell(api: &dyn RunnerTransport, root: &Path, job: ShellJob) ->
             return Ok(());
         }
     };
-    let pid = process.pid;
+    let held = process.root.take();
+    let root = held.as_slice();
     let start = Instant::now();
     let mut deadline_at = Some(tokio::time::Instant::now() + Duration::from_secs(job.timeout_secs));
     let mut tail = crate::shell::Tail::new(OUTPUT_CAP);
@@ -1476,7 +1473,7 @@ async fn execute_shell(api: &dyn RunnerTransport, root: &Path, job: ShellJob) ->
                         tail.push(&bytes);
                         pending.push_str(&String::from_utf8_lossy(&bytes));
                         if pending.len() > 32 * 1024 {
-                            flush_shell(api, job.id, &mut pending, &mut live_sent, &mut stop, pid).await;
+                            flush_shell(api, job.id, &mut pending, &mut live_sent, &mut stop, root).await;
                             uploaded_at = Instant::now();
                         }
                     }
@@ -1485,7 +1482,7 @@ async fn execute_shell(api: &dyn RunnerTransport, root: &Path, job: ShellJob) ->
             }
             _ = tick.tick() => {
                 if !pending.is_empty() || uploaded_at.elapsed() >= SHELL_CANCEL_CHECK {
-                    flush_shell(api, job.id, &mut pending, &mut live_sent, &mut stop, pid).await;
+                    flush_shell(api, job.id, &mut pending, &mut live_sent, &mut stop, root).await;
                     uploaded_at = Instant::now();
                 }
             }
@@ -1493,13 +1490,13 @@ async fn execute_shell(api: &dyn RunnerTransport, root: &Path, job: ShellJob) ->
                 deadline_at = None;
                 if stop.is_none() {
                     stop = Some("timed out");
-                    cli::kill_process_trees(vec![pid]).await;
+                    cli::kill_process_trees(root).await;
                 }
             }
         }
     }
     if !pending.is_empty() {
-        flush_shell(api, job.id, &mut pending, &mut live_sent, &mut stop, pid).await;
+        flush_shell(api, job.id, &mut pending, &mut live_sent, &mut stop, root).await;
     }
     let code = process.wait().await;
     let (status, error) = match stop {
@@ -2403,9 +2400,9 @@ fn started_fresh(mut job: RunnerJob) -> RunnerJob {
     job
 }
 
-async fn terminate_processes(pids: &Mutex<Vec<(u32, Option<u64>)>>) {
+async fn terminate_processes(pids: &Mutex<Vec<cli::ProcessRoot>>) {
     let roots = live_pids(pids);
-    cli::kill_process_trees(roots).await;
+    cli::kill_process_trees(&roots).await;
 }
 
 struct JobState {
@@ -3774,12 +3771,7 @@ async fn drain_events(
                             .unwrap_or_else(|e| e.into_inner())
                             .set_session_id(session_id.clone());
                     }
-                    StreamEvent::Spawned { pid } => {
-                        let mut list = pids.lock().unwrap();
-                        if !list.iter().any(|(existing, _)| *existing == *pid) {
-                            list.push((*pid, cli::process_start(*pid)));
-                        }
-                    }
+                    StreamEvent::Spawned { root } => cli::remember_spawn(&pids, root),
                     StreamEvent::Usage(usage) => {
                         if let Some(usage) = usage_throttle.push(*usage) {
                             forward_usage(&sender, usage);
@@ -5340,14 +5332,14 @@ mod tests {
         let pid = child.id().unwrap();
         let lease_id = Uuid::new_v4();
         let me = std::process::id();
-        let pids = Arc::new(Mutex::new(vec![(me, cli::process_start(me))]));
+        let pids = Arc::new(Mutex::new(vec![cli::ProcessId { pid: me, started_at: cli::process_start(me) }.into()]));
         MCP_LEASES.lock().unwrap().insert(lease_id, McpLease { token: "lease-token".into(), pids, roots: media::MediaRoots::work_only(PathBuf::from("/work")), delivery: crate::world::tool_catalog::Delivery::Index });
         assert_eq!(lease_for_process(pid).await, Some((lease_id, "lease-token".to_string(), media::MediaRoots::work_only(PathBuf::from("/work")), crate::world::tool_catalog::Delivery::Index)));
         assert_eq!(lease_for_process(1).await, None);
         drop(OpenMcpLease(lease_id));
         assert_eq!(lease_for_process(pid).await, None);
         let reused = Uuid::new_v4();
-        let stale = Arc::new(Mutex::new(vec![(me, cli::process_start(me).map(|start| start + 1))]));
+        let stale = Arc::new(Mutex::new(vec![cli::ProcessId { pid: me, started_at: cli::process_start(me).map(|start| start + 1) }.into()]));
         MCP_LEASES.lock().unwrap().insert(reused, McpLease { token: "old-token".into(), pids: stale.clone(), roots: media::MediaRoots::work_only(PathBuf::new()), delivery: Default::default() });
         assert_eq!(lease_for_process(pid).await, None, "a recycled pid never inherits an exited job's lease");
         assert!(live_pids(&stale).is_empty());
@@ -5887,12 +5879,12 @@ mod tests {
         assert_eq!(socket, moved);
         assert!(browser_socket_ready(), "the listener the runner opened is the one it reports");
         let me = std::process::id();
-        let run = OpenBrowserRun::new(job.lease_id, grant, Arc::new(Mutex::new(vec![(me, cli::process_start(me))])));
+        let run = OpenBrowserRun::new(job.lease_id, grant, Arc::new(Mutex::new(vec![cli::ProcessId { pid: me, started_at: cli::process_start(me) }.into()])));
         let other_job = quest_job("task");
         let other_grant = browser_grant(&other_job, true).unwrap();
         let other = tokio::process::Command::new("sleep").arg("30").kill_on_drop(true).spawn().unwrap();
         let other_pid = other.id().unwrap();
-        let other_run = OpenBrowserRun::new(other_job.lease_id, other_grant, Arc::new(Mutex::new(vec![(other_pid, cli::process_start(other_pid))])));
+        let other_run = OpenBrowserRun::new(other_job.lease_id, other_grant, Arc::new(Mutex::new(vec![cli::ProcessId { pid: other_pid, started_at: cli::process_start(other_pid) }.into()])));
         assert_eq!(browser_grant_for_process(other_pid), Some(other_grant), "the other job keeps its own grant");
         let ask = |socket: PathBuf, trusted: fn(u32, u32) -> bool, job: &RunnerJob| {
             let args = private_page(job, "");
@@ -5924,7 +5916,7 @@ mod tests {
         let mut resumed_env = BTreeMap::new();
         add_gate_environment(&mut resumed_env, &root, &resumed, Some(resumed_grant), None, None);
         assert_eq!(resumed_env.get(crate::browser::LAUNCHER_ENV), environment.get(crate::browser::LAUNCHER_ENV), "resumed runs keep the exact same launcher string");
-        let resumed_run = OpenBrowserRun::new(resumed.lease_id, resumed_grant, Arc::new(Mutex::new(vec![(me, cli::process_start(me))])));
+        let resumed_run = OpenBrowserRun::new(resumed.lease_id, resumed_grant, Arc::new(Mutex::new(vec![cli::ProcessId { pid: me, started_at: cli::process_start(me) }.into()])));
         let session_args = vec![job.agent_id.to_string(), job.session_id.to_string(), "open".into(), "http://192.168.1.9/".into()];
         let resumed_received = tokio::task::spawn_blocking({
             let socket = socket.clone();
@@ -5989,7 +5981,7 @@ mod tests {
             let child = tokio::process::Command::new("sleep").arg("5").kill_on_drop(true).spawn().unwrap();
             let gate_pid = child.id().unwrap();
             assert_eq!(browser_grant_for_process(gate_pid), None, "{kind}: nothing is granted before the run starts");
-            let run = OpenBrowserRun::new(job.lease_id, grant, Arc::new(Mutex::new(vec![(me, cli::process_start(me))])));
+            let run = OpenBrowserRun::new(job.lease_id, grant, Arc::new(Mutex::new(vec![cli::ProcessId { pid: me, started_at: cli::process_start(me) }.into()])));
             assert_eq!(browser_grant_for_process(gate_pid), Some(grant), "{kind}: a process the run spawned gets its grant");
             assert_eq!(browser_grant_for_process(1), None);
             for spoof in ["web", "quest", "local"] {
@@ -6426,6 +6418,21 @@ providers:
             runner_id: Uuid::new_v4(),
             token: "test-token".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_chat_command_that_runs_too_long_is_stopped() {
+        let dir = std::env::temp_dir().join(format!("loka-shell-timeout-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("workspaces")).unwrap();
+        let (base_url, server) = spawn_ok_heartbeat_server().await;
+        let api = test_runner_api(base_url);
+        let job = ShellJob { id: Uuid::new_v4(), command: "exec sleep 30".into(), workspace_key: "slow".into(), timeout_secs: 1, shell: Some("sh".into()) };
+        let started = Instant::now();
+        let finished = tokio::time::timeout(Duration::from_secs(15), execute_shell(&api, &dir, job)).await;
+        server.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        finished.expect("the command was stopped at its time limit").unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(1), "the command ran until its time limit");
     }
 
     async fn spawn_ok_heartbeat_server() -> (String, tokio::task::JoinHandle<()>) {

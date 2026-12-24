@@ -19,6 +19,44 @@ pub struct ProcessId {
     pub started_at: Option<u64>,
 }
 
+impl ProcessId {
+    pub fn still_matches(&self) -> bool {
+        self.started_at.is_some() && process_start(self.pid) == self.started_at
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessRoot {
+    pub id: ProcessId,
+    #[cfg(windows)]
+    _handle: Option<std::sync::Arc<std::os::windows::io::OwnedHandle>>,
+}
+
+impl ProcessRoot {
+    pub fn of(child: &tokio::process::Child) -> Option<Self> {
+        let pid = child.id()?;
+        let root = identify_child(child, pid);
+        if root.is_none() {
+            tracing::warn!(pid, "Could not identify a process Loka started, so it will not be stopped by its process id");
+        }
+        root
+    }
+}
+
+impl From<ProcessId> for ProcessRoot {
+    fn from(id: ProcessId) -> Self {
+        Self {
+            id,
+            #[cfg(windows)]
+            _handle: None,
+        }
+    }
+}
+
+#[cfg(unix)]
+use unix::identify_child;
+#[cfg(windows)]
+use windows::identify_child;
 #[cfg(unix)]
 pub use unix::{
     ProcessTreeGuard,
@@ -82,10 +120,12 @@ fn descendants_of(roots: &[u32], parents: BTreeMap<u32, u32>) -> Vec<u32> {
     found
 }
 
-pub async fn process_trees(roots: &[u32]) -> Vec<ProcessId> {
-    let mut found = identify_processes(roots.iter().copied());
-    if let Some(parents) = process_parents().await {
-        found.extend(identify_processes(descendants_of(roots, parents)));
+pub async fn process_trees(roots: &[ProcessRoot]) -> Vec<ProcessId> {
+    let parents = process_parents().await;
+    let mut found: Vec<ProcessId> = roots.iter().map(|root| root.id).filter(ProcessId::still_matches).collect();
+    if let Some(parents) = parents {
+        let pids: Vec<u32> = found.iter().map(|root| root.pid).collect();
+        found.extend(identify_processes(descendants_of(&pids, parents)));
     }
     found
 }
@@ -201,12 +241,46 @@ mod tests {
         let me = std::process::id();
         let mut child = sleep_tokio_command().spawn().unwrap();
         let pid = child.id().expect("child pid");
-        let trees = process_trees(&[me]).await;
+        let root = ProcessId { pid: me, started_at: process_start(me) };
+        let trees = process_trees(&[root.into()]).await;
         let expected = ProcessId { pid, started_at: process_start(pid) };
         child.kill().await.unwrap();
         assert!(expected.started_at.is_some());
         assert!(trees.contains(&expected));
         assert!(trees.iter().all(|process| process.started_at.is_some()));
+    }
+
+    #[tokio::test]
+    async fn a_root_keeps_the_identity_of_the_child_it_was_made_from() {
+        let mut child = sleep_tokio_command().spawn().unwrap();
+        let pid = child.id().expect("child pid");
+        let root = ProcessRoot::of(&child).expect("child identity");
+        assert_eq!(root.id, ProcessId { pid, started_at: process_start(pid) });
+        assert!(root.id.still_matches());
+        child.kill().await.unwrap();
+        assert!(ProcessRoot::of(&child).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_reused_or_unidentified_root_is_skipped_with_its_children() {
+        let me = std::process::id();
+        let mut child = sleep_tokio_command().spawn().unwrap();
+        let reused = ProcessId { pid: me, started_at: process_start(me).map(|started| started + 1) };
+        let unidentified = ProcessId { pid: me, started_at: None };
+        let trees = process_trees(&[reused.into(), unidentified.into()]).await;
+        child.kill().await.unwrap();
+        assert_eq!(trees, vec![]);
+    }
+
+    #[tokio::test]
+    async fn a_process_without_a_start_time_is_never_killed() {
+        let mut child = sleep_tokio_command().spawn().unwrap();
+        let target = ProcessId { pid: child.id().expect("child pid"), started_at: None };
+        terminate_checked(&[target], Duration::from_millis(50)).await;
+        terminate_checked_blocking(&[target], Duration::from_millis(50));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().await.unwrap();
     }
 
     #[tokio::test]

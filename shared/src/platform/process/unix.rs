@@ -3,7 +3,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use super::{ProcessId, ProcessLookup};
+use super::{ProcessId, ProcessLookup, ProcessRoot};
 
 #[cfg(target_os = "macos")]
 pub fn parent_pid_checked(pid: u32) -> ProcessLookup<u32> {
@@ -188,6 +188,11 @@ pub fn physical_memory_bytes() -> Option<u64> {
     None
 }
 
+pub(super) fn identify_child(_child: &tokio::process::Child, pid: u32) -> Option<ProcessRoot> {
+    let started_at = process_start(pid)?;
+    Some(ProcessId { pid, started_at: Some(started_at) }.into())
+}
+
 fn filter_targets(targets: &[ProcessId]) -> Vec<ProcessId> {
     let self_pid = std::process::id();
     let mut by_pid = BTreeMap::new();
@@ -200,10 +205,6 @@ fn filter_targets(targets: &[ProcessId]) -> Vec<ProcessId> {
         .into_iter()
         .map(|(pid, started_at)| ProcessId { pid, started_at })
         .collect()
-}
-
-fn matches_target(target: ProcessId) -> bool {
-    target.started_at.is_none_or(|expected| process_start(target.pid) == Some(expected))
 }
 
 fn send_signal(pid: u32, signal: libc::c_int) {
@@ -220,19 +221,19 @@ pub fn terminate_checked_blocking(targets: &[ProcessId], grace: Duration) -> Vec
         return Vec::new();
     }
     for &target in &active {
-        if matches_target(target) {
+        if target.still_matches() {
             send_signal(target.pid, libc::SIGTERM);
         }
     }
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline
-        && active.iter().any(|&target| is_process_alive(target.pid) && matches_target(target))
+        && active.iter().any(|&target| is_process_alive(target.pid) && target.still_matches())
     {
         std::thread::sleep(Duration::from_millis(100));
     }
     let stubborn: Vec<u32> = active
         .into_iter()
-        .filter(|&target| is_process_alive(target.pid) && matches_target(target))
+        .filter(|&target| is_process_alive(target.pid) && target.still_matches())
         .map(|target| target.pid)
         .collect();
     if stubborn.is_empty() {
@@ -251,20 +252,20 @@ pub async fn terminate_checked(targets: &[ProcessId], grace: Duration) -> Vec<u3
         return Vec::new();
     }
     for &target in &active {
-        if matches_target(target) {
+        if target.still_matches() {
             send_signal(target.pid, libc::SIGTERM);
         }
     }
     let deadline = tokio::time::Instant::now() + grace;
     while tokio::time::Instant::now() < deadline {
-        if active.iter().all(|&target| !is_process_alive(target.pid) || !matches_target(target)) {
+        if active.iter().all(|&target| !is_process_alive(target.pid) || !target.still_matches()) {
             return Vec::new();
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let stubborn: Vec<u32> = active
         .into_iter()
-        .filter(|&target| is_process_alive(target.pid) && matches_target(target))
+        .filter(|&target| is_process_alive(target.pid) && target.still_matches())
         .map(|target| target.pid)
         .collect();
     for &pid in &stubborn {

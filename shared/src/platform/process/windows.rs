@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
@@ -22,7 +24,7 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 
-use super::{ProcessId, ProcessLookup};
+use super::{ProcessId, ProcessLookup, ProcessRoot};
 
 const EXITED_PARENT_DEPTH: usize = 64;
 
@@ -203,6 +205,13 @@ pub fn process_start(pid: u32) -> Option<u64> {
     }
 }
 
+pub(super) fn identify_child(child: &tokio::process::Child, pid: u32) -> Option<ProcessRoot> {
+    let raw = child.raw_handle()?;
+    let handle = unsafe { BorrowedHandle::borrow_raw(raw) }.try_clone_to_owned().ok()?;
+    let started_at = process_start_from_handle(handle.as_raw_handle() as HANDLE)?;
+    Some(ProcessRoot { id: ProcessId { pid, started_at: Some(started_at) }, _handle: Some(Arc::new(handle)) })
+}
+
 fn verify_parent_birth_order(child_start: Option<u64>, parent_start: Option<u64>) -> bool {
     match (child_start, parent_start) {
         (Some(child), Some(parent)) => parent <= child,
@@ -316,43 +325,38 @@ fn is_protected_pid(pid: u32, self_pid: u32) -> bool {
     matches!(pid, 0 | 1 | 4) || pid == self_pid
 }
 
-fn unique_targets(targets: &[ProcessId]) -> Vec<ProcessId> {
+fn unique_targets(targets: &[ProcessId]) -> BTreeMap<u32, u64> {
     let self_pid = std::process::id();
     let mut by_pid = BTreeMap::new();
-    for target in targets {
-        if !is_protected_pid(target.pid, self_pid) {
-            by_pid.entry(target.pid).or_insert(target.started_at);
+    for target in targets.iter().filter(|target| !is_protected_pid(target.pid, self_pid)) {
+        if let Some(started_at) = target.started_at {
+            by_pid.entry(target.pid).or_insert(started_at);
         }
     }
     by_pid
-        .into_iter()
-        .map(|(pid, started_at)| ProcessId { pid, started_at })
-        .collect()
 }
 
 fn open_verified_kill_handles(targets: &[ProcessId]) -> (Vec<(u32, WinHandle)>, Vec<u32>) {
     let mut verified = Vec::new();
     let mut refused = Vec::new();
-    for target in unique_targets(targets) {
-        let handle = match open_process_checked(target.pid, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE) {
+    for (pid, started_at) in unique_targets(targets) {
+        let handle = match open_process_checked(pid, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE) {
             ProcessLookup::Found(handle) => handle,
             ProcessLookup::Denied => {
-                if target.started_at.is_none() || process_start(target.pid) == target.started_at {
-                    refused.push(target.pid);
+                if process_start(pid) == Some(started_at) {
+                    refused.push(pid);
                 }
                 continue;
             }
             ProcessLookup::Missing => continue,
         };
-        if let Some(expected) = target.started_at {
-            if process_start_from_handle(handle.0) != Some(expected) {
-                continue;
-            }
+        if process_start_from_handle(handle.0) != Some(started_at) {
+            continue;
         }
         if unsafe { WaitForSingleObject(handle.0, 0) } != WAIT_TIMEOUT {
             continue;
         }
-        verified.push((target.pid, handle));
+        verified.push((pid, handle));
     }
     (verified, refused)
 }
@@ -461,7 +465,6 @@ impl ProcessTreeGuard {
     }
 
     pub fn spawn_std(cmd: &mut std::process::Command) -> std::io::Result<(std::process::Child, Self)> {
-        use std::os::windows::io::AsRawHandle;
         use std::os::windows::process::CommandExt;
 
         cmd.creation_flags(CREATE_SUSPENDED);
@@ -508,23 +511,32 @@ mod tests {
         }
     }
 
-    fn exited_parent_with_running_child() -> (std::process::Child, KillPidOnDrop) {
-        let mut parent = std::process::Command::new("cmd.exe")
+    fn leave_a_running_child() -> std::process::Command {
+        let mut command = std::process::Command::new("cmd.exe");
+        command
             .args(["/C", "start", "/B", "ping.exe", "-n", "30", "127.0.0.1"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::null());
+        command
+    }
+
+    fn exited_parent_with_running_child() -> (std::process::Child, KillPidOnDrop) {
+        let mut parent = leave_a_running_child().spawn().unwrap();
         assert!(parent.wait().unwrap().success());
+        let running = running_child_of(parent.id());
+        (parent, running)
+    }
+
+    fn running_child_of(parent: u32) -> KillPidOnDrop {
         let running = process_parents_blocking()
             .unwrap()
             .into_iter()
-            .filter(|(_, ppid)| *ppid == parent.id())
+            .filter(|(_, ppid)| *ppid == parent)
             .map(|(pid, _)| pid)
             .find(|pid| matches!(process_exe_checked(*pid), ProcessLookup::Found(exe) if exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case("ping.exe"))))
             .expect("ping started by the exited cmd");
-        (parent, KillPidOnDrop(running, process_start(running)))
+        KillPidOnDrop(running, process_start(running))
     }
 
     fn wait_for_pid_file(path: &Path) -> u32 {
@@ -642,7 +654,9 @@ mod tests {
         let (parent, running) = exited_parent_with_running_child();
         assert!(!is_process_alive(parent.id()));
         let expected = ProcessId { pid: running.0, started_at: running.1 };
-        let trees = crate::platform::process::process_trees(&[std::process::id()]).await;
+        let me = std::process::id();
+        let root = ProcessId { pid: me, started_at: process_start(me) };
+        let trees = crate::platform::process::process_trees(&[root.into()]).await;
         let found: Vec<ProcessId> = trees.into_iter().filter(|process| *process == expected).collect();
         assert_eq!(found, vec![expected]);
         terminate_checked(&found, Duration::ZERO).await;
@@ -719,12 +733,13 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let started_at = process_start(child.id());
         for pid in child.id() + 1..child.id() + 4 {
             assert_eq!(parent_pid_checked(pid), ProcessLookup::Missing);
             assert_eq!(process_exe_checked(pid), ProcessLookup::Missing);
             assert_eq!(process_start(pid), None);
             assert!(!is_process_alive(pid));
-            assert!(terminate_checked_blocking(&[ProcessId { pid, started_at: None }], Duration::ZERO).is_empty());
+            assert!(terminate_checked_blocking(&[ProcessId { pid, started_at }], Duration::ZERO).is_empty());
         }
         assert!(child.try_wait().unwrap().is_none(), "a rounded PID must not kill the child");
         child.kill().unwrap();
@@ -732,7 +747,6 @@ mod tests {
     }
 
     fn allow_only(child: &std::process::Child, access: &str) {
-        use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Authorization::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -782,19 +796,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_exited_root_is_not_killed_but_its_running_child_is() {
+    async fn a_child_left_by_an_exited_root_is_killed_while_the_root_is_held() {
+        let mut shell = tokio::process::Command::from(leave_a_running_child()).spawn().unwrap();
+        let root = ProcessRoot::of(&shell).expect("shell identity");
+        assert!(shell.wait().await.unwrap().success());
+        drop(shell);
+        let running = running_child_of(root.id.pid);
+        let expected = ProcessId { pid: running.0, started_at: running.1 };
+        assert!(!is_process_alive(root.id.pid));
+        let trees = crate::platform::process::process_trees(&[root]).await;
+        assert!(trees.contains(&expected));
+        terminate_checked(&[expected], Duration::ZERO).await;
+        assert!(wait_until_dead(running.0));
+    }
+
+    #[tokio::test]
+    async fn a_strangers_child_survives_when_its_dead_parent_had_the_roots_pid() {
         let (parent, running) = exited_parent_with_running_child();
-        let root = parent.id();
+        let root = ProcessId { pid: parent.id(), started_at: process_start(parent.id()) };
         drop(parent);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while process_start(root).is_some() && Instant::now() < deadline {
+        while process_start(root.pid).is_some() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let trees = crate::platform::process::process_trees(&[root]).await;
-        assert!(trees.iter().all(|process| process.pid != root));
-        assert!(trees.contains(&ProcessId { pid: running.0, started_at: running.1 }));
-        terminate_checked(&trees, Duration::ZERO).await;
-        assert!(wait_until_dead(running.0));
+        assert_eq!(process_parents().await.unwrap().get(&running.0), Some(&root.pid));
+        let trees = crate::platform::process::process_trees(&[root.into()]).await;
+        assert_eq!(trees, vec![]);
+        assert!(is_process_alive(running.0));
     }
 
     #[test]

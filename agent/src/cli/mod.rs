@@ -27,7 +27,7 @@ pub enum StreamEvent {
         session_id: String,
     },
     Spawned {
-        pid: u32,
+        root: ProcessRoot,
     },
     ToolUse {
         tool: String,
@@ -1245,15 +1245,15 @@ impl OpenTools {
     }
 }
 
-pub async fn kill_process_trees(roots: Vec<u32>) {
+pub async fn kill_process_trees(roots: &[ProcessRoot]) {
     if roots.is_empty() {
         return;
     }
-    let targets = loka_shared::platform::process::process_trees(&roots).await;
+    let targets = loka_shared::platform::process::process_trees(roots).await;
     let _ = loka_shared::platform::process::terminate_checked(&targets, Duration::from_millis(500)).await;
 }
 
-async fn descendants_of(root: u32) -> Vec<(u32, Option<u64>)> {
+async fn descendants_of(root: u32) -> Vec<ProcessId> {
     let Some(parents) = process_parents().await else {
         return Vec::new();
     };
@@ -1265,7 +1265,7 @@ async fn descendants_of(root: u32) -> Vec<(u32, Option<u64>)> {
     let mut pending = vec![root];
     while let Some(parent) = pending.pop() {
         for child in children.remove(&parent).unwrap_or_default() {
-            out.push((child, process_start(child)));
+            out.push(ProcessId { pid: child, started_at: process_start(child) });
             pending.push(child);
         }
     }
@@ -1274,48 +1274,30 @@ async fn descendants_of(root: u32) -> Vec<(u32, Option<u64>)> {
 
 pub(crate) async fn shutdown_child_tree<T>(
     child: &mut tokio::process::Child,
+    root: Option<&ProcessRoot>,
     stdin: T,
     grace: Duration,
     label: &str,
 ) {
-    let root = child.id();
-    let before = match root {
-        Some(pid) => descendants_of(pid).await,
+    let before = match root.filter(|root| root.id.still_matches()) {
+        Some(root) => descendants_of(root.id.pid).await,
         None => Vec::new(),
     };
     drop(stdin);
-    if tokio::time::timeout(grace, child.wait()).await.is_err() {
-        let mut targets = Vec::new();
-        if let Some(pid) = root {
-            targets.push(pid);
+    let exited = tokio::time::timeout(grace, child.wait()).await.is_ok();
+    let targets: Vec<ProcessRoot> = root.cloned().into_iter().chain(before.into_iter().map(ProcessRoot::from)).collect();
+    kill_process_trees(&targets).await;
+    if !exited && tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+        if let Err(error) = child.kill().await {
+            tracing::warn!(%error, label, "Could not kill warm CLI session");
         }
-        for (pid, started) in &before {
-            if started.is_some() && process_start(*pid) == *started && !targets.contains(pid) {
-                targets.push(*pid);
-            }
-        }
-        if !targets.is_empty() {
-            kill_process_trees(targets).await;
-        }
-        if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
-            if let Err(error) = child.kill().await {
-                tracing::warn!(%error, label, "Could not kill warm CLI session");
-            }
-            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
-        }
-        return;
-    }
-    let survivors: Vec<u32> = before
-        .into_iter()
-        .filter_map(|(pid, started)| (started.is_some() && process_start(pid) == started).then_some(pid))
-        .collect();
-    if !survivors.is_empty() {
-        kill_process_trees(survivors).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
     }
 }
 
 pub(crate) use loka_shared::platform::process::{
-    ProcessLookup, parent_pid, parent_pid_checked, process_exe_checked, process_parents, process_start,
+    ProcessId, ProcessLookup, ProcessRoot, identify_processes, parent_pid, parent_pid_checked, process_exe_checked,
+    process_parents, process_start,
 };
 #[cfg(test)]
 pub(crate) use loka_shared::platform::process::process_exe;
@@ -1332,7 +1314,7 @@ fn elapsed_secs(etime: &str) -> Option<u64> {
     Some(days * 86_400 + secs)
 }
 
-pub async fn kill_recent_descendants(root: u32, within: Duration, skip: &[&str]) {
+pub async fn kill_recent_descendants(root: ProcessRoot, within: Duration, skip: &[&str]) {
     let Ok(output) = tokio::process::Command::new("ps")
         .args(["-axo", "pid=,ppid=,etime=,command="])
         .output()
@@ -1351,6 +1333,11 @@ pub async fn kill_recent_descendants(root: u32, within: Duration, skip: &[&str])
         };
         rows.push((pid, parent, age, fields.collect::<Vec<_>>().join(" ")));
     }
+    if !root.id.still_matches() {
+        return;
+    }
+    let started = identify_processes(rows.iter().map(|row| row.0));
+    let root = root.id.pid;
     let mut tree = vec![root];
     let mut index = 0;
     while index < tree.len() {
@@ -1372,7 +1359,8 @@ pub async fn kill_recent_descendants(root: u32, within: Duration, skip: &[&str])
         .collect();
     if !tops.is_empty() {
         info!(?tops, "Stopping interrupted commands");
-        kill_process_trees(tops).await;
+        let tops: Vec<ProcessRoot> = started.into_iter().filter(|process| tops.contains(&process.pid)).map(ProcessRoot::from).collect();
+        kill_process_trees(&tops).await;
     }
 }
 
@@ -1442,23 +1430,27 @@ pub async fn record_spawns<F: std::future::Future>(pids: crate::mcp_hub::Pids, f
     SPAWN_SINK.scope(pids, future).await
 }
 
-pub fn note_spawn(event_tx: Option<&EventSender>, pid: Option<u32>) {
-    let Some(pid) = pid else {
+pub fn note_spawn(event_tx: Option<&EventSender>, root: Option<&ProcessRoot>) {
+    let Some(root) = root else {
         return;
     };
-    let _ = SPAWN_SINK.try_with(|pids| {
-        let mut list = pids.lock().unwrap();
-        if !list.iter().any(|(existing, _)| *existing == pid) {
-            list.push((pid, process_start(pid)));
-        }
-    });
+    let _ = SPAWN_SINK.try_with(|pids| remember_spawn(pids, root));
     if let Some(tx) = event_tx {
-        let _ = tx.send(StreamEvent::Spawned { pid });
+        let _ = tx.send(StreamEvent::Spawned { root: root.clone() });
     }
 }
 
-pub fn announce_spawn(event_tx: Option<&EventSender>, child: &tokio::process::Child) {
-    note_spawn(event_tx, child.id());
+pub fn remember_spawn(pids: &std::sync::Mutex<Vec<ProcessRoot>>, root: &ProcessRoot) {
+    let mut list = pids.lock().unwrap();
+    if !list.iter().any(|existing| existing.id == root.id) {
+        list.push(root.clone());
+    }
+}
+
+pub fn announce_spawn(event_tx: Option<&EventSender>, child: &tokio::process::Child) -> Option<ProcessRoot> {
+    let root = ProcessRoot::of(child);
+    note_spawn(event_tx, root.as_ref());
+    root
 }
 
 pub fn stderr_tail_handle(
@@ -3065,6 +3057,44 @@ fn shorten_path(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    async fn child_with_grandchild() -> (tokio::process::Child, super::ProcessId) {
+        use tokio::io::AsyncBufReadExt;
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 30 >/dev/null & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let pid: u32 = lines.next_line().await.unwrap().unwrap().trim().parse().unwrap();
+        (child, super::ProcessId { pid, started_at: super::process_start(pid) })
+    }
+
+    #[tokio::test]
+    async fn kill_process_trees_stops_a_child_and_its_grandchild() {
+        let (mut child, grandchild) = child_with_grandchild().await;
+        super::kill_process_trees(super::ProcessRoot::of(&child).as_slice()).await;
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
+        let left = grandchild.still_matches();
+        let _ = child.kill().await;
+        loka_shared::platform::process::terminate_checked_blocking(&[grandchild], std::time::Duration::from_millis(100));
+        assert!(ended.is_ok(), "the child was stopped");
+        assert!(!left, "the grandchild was stopped");
+    }
+
+    #[tokio::test]
+    async fn kill_process_trees_leaves_a_stranger_on_a_reused_pid_and_its_children_alone() {
+        let (mut stranger, its_child) = child_with_grandchild().await;
+        let pid = stranger.id().unwrap();
+        let root = super::ProcessId { pid, started_at: super::process_start(pid).map(|started| started + 1) };
+        super::kill_process_trees(&[root.into()]).await;
+        let survived = stranger.try_wait().unwrap().is_none();
+        let child_survived = its_child.still_matches();
+        let _ = stranger.kill().await;
+        loka_shared::platform::process::terminate_checked_blocking(&[its_child], std::time::Duration::from_millis(100));
+        assert!(survived, "the stranger keeps running");
+        assert!(child_survived, "the stranger's child keeps running");
+    }
+
     use std::path::Path;
 
     #[test]
@@ -3617,7 +3647,7 @@ async fn relay(backend: &str, opts: CliOptions<'_>, mut steer: SteerReceiver) ->
     let mut checkpoint = None;
     loop {
         let (tx, mut events) = mpsc::unbounded_channel::<StreamEvent>();
-        let mut pids: Vec<u32> = Vec::new();
+        let mut roots: Vec<ProcessRoot> = Vec::new();
         let mut tool_started: Option<std::time::Instant> = None;
         let mut pending: Vec<String> = Vec::new();
         let mut stop = Stop::No;
@@ -3663,7 +3693,7 @@ async fn relay(backend: &str, opts: CliOptions<'_>, mut steer: SteerReceiver) ->
                     Some(event) = events.recv() => {
                         let boundary = matches!(event, StreamEvent::ToolResult { .. } | StreamEvent::AssistantText(_));
                         match &event {
-                            StreamEvent::Spawned { pid } => pids.push(*pid),
+                            StreamEvent::Spawned { root } => roots.push(root.clone()),
                             StreamEvent::SessionStarted { session_id } => started_session = Some(session_id.clone()),
                             StreamEvent::ToolUse { .. } => { tool_started.get_or_insert_with(std::time::Instant::now); }
                             StreamEvent::ToolResult { .. } => tool_started = None,
@@ -3701,7 +3731,7 @@ async fn relay(backend: &str, opts: CliOptions<'_>, mut steer: SteerReceiver) ->
                 if matches!(stop, Stop::Now) && !stopped {
                     stopped = true;
                     tracing::debug!(backend, "Stopping run to pass in a message, then resuming");
-                    kill_process_trees(std::mem::take(&mut pids)).await;
+                    kill_process_trees(&std::mem::take(&mut roots)).await;
                 }
             }
         };

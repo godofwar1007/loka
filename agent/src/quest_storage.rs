@@ -621,6 +621,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removing_a_quest_folder_stops_what_still_runs_in_it() {
+        let dir = std::env::temp_dir().join(format!("loka-qs-stop-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("log"), "").unwrap();
+        let mut child = tokio::process::Command::new("tail").arg("-f").arg(dir.join("log")).spawn().unwrap();
+        stop_processes_in(&dir).await;
+        let stopped = tokio::time::timeout(Duration::from_secs(1), child.wait()).await.is_ok();
+        if !stopped {
+            child.kill().await.unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(stopped);
+    }
+
+    #[tokio::test]
     async fn terminate_leaves_a_reused_pid_alone() {
         let mut child = tokio::process::Command::new("sleep").arg("30").spawn().unwrap();
         let mut targets = identify_processes([child.id().unwrap()]);

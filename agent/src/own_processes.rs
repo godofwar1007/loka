@@ -254,6 +254,32 @@ mod tests {
     }
 
     #[test]
+    fn stop_ends_a_process_this_session_started() {
+        let id = uuid::Uuid::new_v4();
+        let dir = std::env::temp_dir().join(crate::cli::quest_temp_name(id));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::cli::mark_private_temp_owner(&dir, id, &dir).unwrap();
+        std::fs::write(dir.join("log"), "").unwrap();
+        let mut child = Command::new("tail").arg("-f").arg(dir.join("log")).stdin(Stdio::null()).spawn().unwrap();
+        let pid = child.id();
+        let started = identify_processes([pid]);
+        let ended = std::thread::spawn(move || child.wait().unwrap());
+        let code = run(&[dir.to_string_lossy().into_owned(), pid.to_string()]);
+        for _ in 0..40 {
+            if ended.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let stopped = ended.is_finished();
+        loka_shared::platform::process::terminate_checked_blocking(&started, Duration::from_millis(100));
+        ended.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(code, Ok(0));
+        assert!(stopped);
+    }
+
+    #[test]
     fn stop_leaves_a_reused_pid_alone_and_reports_one_it_could_not_identify() {
         let mut child = Command::new("sleep").arg("30").stdin(Stdio::null()).spawn().unwrap();
         let pids = BTreeSet::from([child.id()]);
