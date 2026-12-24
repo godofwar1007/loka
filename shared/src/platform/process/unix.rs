@@ -3,7 +3,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use super::{ProcessId, ProcessLookup, ProcessRoot};
+use super::{ProcessId, ProcessLookup, ProcessRoot, Termination};
 
 #[cfg(target_os = "macos")]
 pub fn parent_pid_checked(pid: u32) -> ProcessLookup<u32> {
@@ -246,10 +246,10 @@ pub fn terminate_checked_blocking(targets: &[ProcessId], grace: Duration) -> Vec
     stubborn.into_iter().filter(|&pid| is_process_alive(pid)).collect()
 }
 
-pub async fn terminate_checked(targets: &[ProcessId], grace: Duration) -> Vec<u32> {
+pub async fn terminate_checked(targets: &[ProcessId], grace: Duration) -> Termination {
     let active = filter_targets(targets);
     if active.is_empty() {
-        return Vec::new();
+        return Termination::default();
     }
     for &target in &active {
         if target.still_matches() {
@@ -259,7 +259,7 @@ pub async fn terminate_checked(targets: &[ProcessId], grace: Duration) -> Vec<u3
     let deadline = tokio::time::Instant::now() + grace;
     while tokio::time::Instant::now() < deadline {
         if active.iter().all(|&target| !is_process_alive(target.pid) || !target.still_matches()) {
-            return Vec::new();
+            return Termination::default();
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -271,7 +271,7 @@ pub async fn terminate_checked(targets: &[ProcessId], grace: Duration) -> Vec<u3
     for &pid in &stubborn {
         send_signal(pid, libc::SIGKILL);
     }
-    stubborn
+    Termination { forced: stubborn, still_running: Vec::new() }
 }
 
 pub struct ProcessTreeGuard {

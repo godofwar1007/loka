@@ -24,7 +24,7 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 
-use super::{ProcessId, ProcessLookup, ProcessRoot};
+use super::{ProcessId, ProcessLookup, ProcessRoot, Termination};
 
 const EXITED_PARENT_DEPTH: usize = 64;
 
@@ -343,7 +343,12 @@ fn open_verified_kill_handles(targets: &[ProcessId]) -> (Vec<(u32, WinHandle)>, 
         let handle = match open_process_checked(pid, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE) {
             ProcessLookup::Found(handle) => handle,
             ProcessLookup::Denied => {
-                if process_start(pid) == Some(started_at) {
+                let still_there = match process_start_checked(pid) {
+                    ProcessLookup::Found(Some(current)) => current == started_at,
+                    ProcessLookup::Found(None) | ProcessLookup::Denied => true,
+                    ProcessLookup::Missing => false,
+                };
+                if still_there {
                     refused.push(pid);
                 }
                 continue;
@@ -361,23 +366,8 @@ fn open_verified_kill_handles(targets: &[ProcessId]) -> (Vec<(u32, WinHandle)>, 
     (verified, refused)
 }
 
-pub fn terminate_checked_blocking(targets: &[ProcessId], _grace: Duration) -> Vec<u32> {
-    let (handles, mut survivors) = open_verified_kill_handles(targets);
-    for (_, handle) in &handles {
-        unsafe {
-            TerminateProcess(handle.0, 1);
-        }
-    }
-    for (pid, handle) in handles {
-        if unsafe { WaitForSingleObject(handle.0, 200) } == WAIT_TIMEOUT {
-            survivors.push(pid);
-        }
-    }
-    survivors
-}
-
-fn terminate_checked_forced_blocking(targets: &[ProcessId]) -> Vec<u32> {
-    let (handles, _) = open_verified_kill_handles(targets);
+fn terminate_now(targets: &[ProcessId]) -> Termination {
+    let (handles, mut still_running) = open_verified_kill_handles(targets);
     for (_, handle) in &handles {
         unsafe {
             TerminateProcess(handle.0, 1);
@@ -385,17 +375,26 @@ fn terminate_checked_forced_blocking(targets: &[ProcessId]) -> Vec<u32> {
     }
     let mut forced = Vec::with_capacity(handles.len());
     for (pid, handle) in handles {
-        let _ = unsafe { WaitForSingleObject(handle.0, 200) };
-        forced.push(pid);
+        if unsafe { WaitForSingleObject(handle.0, 200) } == WAIT_TIMEOUT {
+            still_running.push(pid);
+        } else {
+            forced.push(pid);
+        }
     }
-    forced
+    Termination { forced, still_running }
 }
 
-pub async fn terminate_checked(targets: &[ProcessId], _grace: Duration) -> Vec<u32> {
+pub fn terminate_checked_blocking(targets: &[ProcessId], _grace: Duration) -> Vec<u32> {
+    terminate_now(targets).still_running
+}
+
+pub async fn terminate_checked(targets: &[ProcessId], _grace: Duration) -> Termination {
     let owned = targets.to_vec();
-    tokio::task::spawn_blocking(move || terminate_checked_forced_blocking(&owned))
-        .await
-        .unwrap_or_default()
+    let ended = tokio::task::spawn_blocking(move || terminate_now(&owned)).await.unwrap_or_default();
+    for pid in &ended.still_running {
+        tracing::warn!(pid, "Could not stop a process, so it is still running");
+    }
+    ended
 }
 
 pub struct ProcessTreeGuard {
@@ -769,8 +768,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_process_that_refuses_to_be_stopped_is_reported_as_still_running() {
+    #[tokio::test]
+    async fn a_process_that_refuses_to_be_stopped_is_reported_as_still_running() {
         let mut child = std::process::Command::new("ping.exe")
             .args(["-n", "30", "127.0.0.1"])
             .stdin(Stdio::null())
@@ -784,10 +783,14 @@ mod tests {
         if matches!(open_process_checked(pid, PROCESS_TERMINATE), ProcessLookup::Found(_)) {
             eprintln!("skipped: this account can open any process");
         } else {
+            let still_running = Termination { forced: Vec::new(), still_running: vec![pid] };
             assert_eq!(terminate_checked_blocking(&[ProcessId { pid, started_at }], Duration::ZERO), vec![pid]);
+            assert_eq!(terminate_checked(&[ProcessId { pid, started_at }], Duration::ZERO).await, still_running);
             let reused = started_at.map(|started| started + 1);
             assert!(terminate_checked_blocking(&[ProcessId { pid, started_at: reused }], Duration::ZERO).is_empty());
             allow_only(&child, "");
+            assert_eq!(terminate_checked_blocking(&[ProcessId { pid, started_at }], Duration::ZERO), vec![pid]);
+            assert_eq!(terminate_checked(&[ProcessId { pid, started_at }], Duration::ZERO).await, still_running);
             assert_eq!(parent_pid_checked(pid), ProcessLookup::Denied);
             assert!(is_process_alive(pid));
         }

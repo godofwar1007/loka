@@ -395,7 +395,7 @@ fn spellings(dir: &Path) -> Vec<String> {
 }
 
 async fn terminate(targets: Vec<ProcessId>, reason: &str) {
-    for pid in loka_shared::platform::process::terminate_checked(&targets, Duration::from_secs(2)).await {
+    for pid in loka_shared::platform::process::terminate_checked(&targets, Duration::from_secs(2)).await.forced {
         warn!(pid, reason, "Stopping a process a quest left behind");
     }
 }

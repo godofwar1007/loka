@@ -25,6 +25,12 @@ impl ProcessId {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Termination {
+    pub forced: Vec<u32>,
+    pub still_running: Vec<u32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessRoot {
     pub id: ProcessId,
@@ -327,7 +333,7 @@ mod tests {
             ProcessId { pid: me, started_at: process_start(me) },
         ];
         let skipped = terminate_checked(&protected, Duration::from_millis(50)).await;
-        assert!(skipped.is_empty());
+        assert_eq!(skipped, Termination::default());
         assert!(is_process_alive(me));
 
         let mut child = sleep_tokio_command().spawn().unwrap();
@@ -339,7 +345,7 @@ mod tests {
             Duration::from_millis(50),
         )
         .await;
-        assert!(mismatched.is_empty());
+        assert_eq!(mismatched, Termination::default());
         assert!(child.try_wait().unwrap().is_none(), "mismatched started_at must not kill child");
 
         let forced = terminate_checked(
@@ -354,7 +360,7 @@ mod tests {
         assert!(!status.success());
         assert!(!is_process_alive(pid));
         #[cfg(windows)]
-        assert_eq!(forced, vec![pid]);
+        assert_eq!(forced.forced, vec![pid]);
         #[cfg(unix)]
         let _ = forced;
 
