@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
@@ -23,6 +23,8 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::{ProcessId, ProcessLookup};
+
+const EXITED_PARENT_DEPTH: usize = 64;
 
 #[repr(C)]
 struct ProcessBasicInformation {
@@ -231,6 +233,34 @@ fn filter_stale_parent_edges(
     filtered
 }
 
+fn add_exited_parents(edges: &mut BTreeMap<u32, u32>, mut parent_of: impl FnMut(u32) -> Option<u32>) {
+    let mut looked_up = BTreeSet::new();
+    let mut missing: BTreeSet<u32> = edges.values().copied().collect();
+    for _ in 0..EXITED_PARENT_DEPTH {
+        let mut next = BTreeSet::new();
+        for pid in missing {
+            if pid == 0 || edges.contains_key(&pid) || !looked_up.insert(pid) {
+                continue;
+            }
+            if let Some(ppid) = parent_of(pid) {
+                edges.insert(pid, ppid);
+                next.insert(ppid);
+            }
+        }
+        if next.is_empty() {
+            return;
+        }
+        missing = next;
+    }
+}
+
+fn exited_parent(pid: u32) -> Option<u32> {
+    match open_process_checked(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
+        ProcessLookup::Found(handle) => recorded_parent(handle.0),
+        ProcessLookup::Denied | ProcessLookup::Missing => None,
+    }
+}
+
 fn process_parents_blocking() -> Option<BTreeMap<u32, u32>> {
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if raw.is_null() || raw == INVALID_HANDLE_VALUE {
@@ -251,6 +281,7 @@ fn process_parents_blocking() -> Option<BTreeMap<u32, u32>> {
             break;
         }
     }
+    add_exited_parents(&mut map, exited_parent);
     Some(filter_stale_parent_edges(map, process_start))
 }
 
@@ -584,6 +615,39 @@ mod tests {
         assert_eq!(filtered.get(&40), Some(&0));
         assert_eq!(filtered.get(&50), Some(&0));
         assert!(calls.values().all(|&count| count == 1), "expected cached start lookups: {calls:?}");
+    }
+
+    #[test]
+    fn exited_parents_are_looked_up_once_each_and_to_a_limited_depth() {
+        let exited = BTreeMap::from([(100, 200), (200, 10), (300, 400)]);
+        let mut calls: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut edges = BTreeMap::from([(10, 0), (20, 100), (30, 100), (40, 300), (50, 10)]);
+        add_exited_parents(&mut edges, |pid| {
+            *calls.entry(pid).or_default() += 1;
+            exited.get(&pid).copied()
+        });
+        assert_eq!(
+            edges,
+            BTreeMap::from([(10, 0), (20, 100), (30, 100), (40, 300), (50, 10), (100, 200), (200, 10), (300, 400)])
+        );
+        assert_eq!(calls, BTreeMap::from([(100, 1), (200, 1), (300, 1), (400, 1)]));
+
+        let mut endless = BTreeMap::from([(1, 2)]);
+        add_exited_parents(&mut endless, |pid| Some(pid + 1));
+        assert_eq!(endless.len(), 1 + EXITED_PARENT_DEPTH);
+    }
+
+    #[tokio::test]
+    async fn a_running_grandchild_behind_an_exited_parent_is_found_and_killed() {
+        let (parent, running) = exited_parent_with_running_child();
+        assert!(!is_process_alive(parent.id()));
+        let expected = ProcessId { pid: running.0, started_at: running.1 };
+        let trees = crate::platform::process::process_trees(&[std::process::id()]).await;
+        let found: Vec<ProcessId> = trees.into_iter().filter(|process| *process == expected).collect();
+        assert_eq!(found, vec![expected]);
+        terminate_checked(&found, Duration::ZERO).await;
+        assert!(wait_until_dead(running.0));
+        drop(parent);
     }
 
     #[tokio::test]
