@@ -1,11 +1,13 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_SHARING_VIOLATION, FILETIME, GENERIC_WRITE,
+    HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -14,8 +16,9 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, GetDiskFreeSpaceExW, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfoEx, GetDiskFreeSpaceExW, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::SystemInformation::{
@@ -287,6 +290,10 @@ fn security_descriptor_from_sddl(sddl: &str) -> std::io::Result<LocalAllocGuard>
     Ok(LocalAllocGuard(descriptor))
 }
 
+const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
+const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
+const RENAME_MAX_ATTEMPTS: usize = 10;
+
 fn temp_sibling_path(path: &Path) -> std::io::Result<PathBuf> {
     let file_name = path
         .file_name()
@@ -301,15 +308,74 @@ fn temp_sibling_path(path: &Path) -> std::io::Result<PathBuf> {
     Ok(parent_dir.join(temp_name))
 }
 
+fn is_transient_rename_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(code) if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_SHARING_VIOLATION as i32
+    )
+}
+
+fn target_refuses_overwrite(target: &Path) -> bool {
+    std::fs::metadata(target).is_ok_and(|meta| meta.is_dir() || meta.permissions().readonly())
+}
+
+fn rename_backoff(attempt: usize) -> Duration {
+    Duration::from_millis((5 * (attempt as u64 + 1)).min(25))
+}
+
+fn rename_posix_on_handle(handle: HANDLE, target_wide_without_nul: &[u16]) -> std::io::Result<()> {
+    let header_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let name_bytes = target_wide_without_nul
+        .len()
+        .checked_mul(std::mem::size_of::<u16>())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "target path too long"))?;
+    let total_bytes = (header_offset + (target_wide_without_nul.len() + 1) * std::mem::size_of::<u16>())
+        .max(std::mem::size_of::<FILE_RENAME_INFO>());
+    let total_bytes_u32 = u32::try_from(total_bytes)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "rename buffer too large"))?;
+    let words = total_bytes.div_ceil(std::mem::size_of::<usize>());
+    let mut buffer = vec![0usize; words];
+    let info = unsafe { &mut *(buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>()) };
+    info.Anonymous = FILE_RENAME_INFO_0 {
+        Flags: FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS,
+    };
+    info.RootDirectory = std::ptr::null_mut();
+    info.FileNameLength = name_bytes;
+    let dst = unsafe { (buffer.as_mut_ptr().cast::<u8>()).add(header_offset).cast::<u16>() };
+    unsafe {
+        std::ptr::copy_nonoverlapping(target_wide_without_nul.as_ptr(), dst, target_wide_without_nul.len());
+        *dst.add(target_wide_without_nul.len()) = 0;
+    }
+    let ok = unsafe { SetFileInformationByHandle(handle, FileRenameInfoEx, buffer.as_ptr().cast(), total_bytes_u32) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let temp_path = temp_sibling_path(path)?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name"))?;
+    if encode_wide_null(path.as_os_str()).is_none() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid target path"));
+    }
+    let parent_raw = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent_raw.as_os_str().is_empty() && parent_raw != Path::new(".") {
+        std::fs::create_dir_all(parent_raw)?;
+    }
+    let canonical_parent = std::fs::canonicalize(parent_raw)?;
+    let target_path = canonical_parent.join(file_name);
+    let temp_path = temp_sibling_path(&target_path)?;
     let temp_wide = encode_wide_null(temp_path.as_os_str())
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid temp path"))?;
-    let target_wide = encode_wide_null(path.as_os_str())
+    let target_wide = encode_wide_null(target_path.as_os_str())
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid target path"))?;
-    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
+    let target_wide_no_nul = &target_wide[..target_wide.len() - 1];
     let sddl = private_file_sddl()?;
     let descriptor = security_descriptor_from_sddl(&sddl)?;
     let security_attributes = SECURITY_ATTRIBUTES {
@@ -320,8 +386,8 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let handle = unsafe {
         CreateFileW(
             temp_wide.as_ptr(),
-            GENERIC_WRITE,
-            0,
+            GENERIC_WRITE | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             &security_attributes,
             CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL,
@@ -332,20 +398,59 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     let mut temp_guard = TempFileGuard(Some(temp_path));
+    let mut renamed = false;
     {
         let mut file = unsafe { std::fs::File::from_raw_handle(handle) };
         file.write_all(bytes)?;
         file.sync_all()?;
+        for attempt in 0..RENAME_MAX_ATTEMPTS {
+            match rename_posix_on_handle(file.as_raw_handle() as HANDLE, target_wide_no_nul) {
+                Ok(()) => {
+                    renamed = true;
+                    break;
+                }
+                Err(err) => {
+                    if target_refuses_overwrite(&target_path) {
+                        return Err(err);
+                    }
+                    if is_transient_rename_error(&err) && attempt + 1 < RENAME_MAX_ATTEMPTS {
+                        std::thread::sleep(rename_backoff(attempt));
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
     }
-    let moved = unsafe {
-        MoveFileExW(
-            temp_wide.as_ptr(),
-            target_wide.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if moved == 0 {
-        return Err(std::io::Error::last_os_error());
+    if !renamed {
+        let mut last_err = None;
+        for attempt in 0..RENAME_MAX_ATTEMPTS {
+            let moved = unsafe {
+                MoveFileExW(
+                    temp_wide.as_ptr(),
+                    target_wide.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if moved != 0 {
+                renamed = true;
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if target_refuses_overwrite(&target_path) {
+                return Err(err);
+            }
+            let retry = is_transient_rename_error(&err) && attempt + 1 < RENAME_MAX_ATTEMPTS;
+            last_err = Some(err);
+            if retry {
+                std::thread::sleep(rename_backoff(attempt));
+                continue;
+            }
+            break;
+        }
+        if !renamed {
+            return Err(last_err.unwrap_or_else(std::io::Error::last_os_error));
+        }
     }
     temp_guard.disarm();
     Ok(())
@@ -376,13 +481,13 @@ fn dacl_sddl_from_descriptor(descriptor: PSECURITY_DESCRIPTOR) -> std::io::Resul
 #[cfg(test)]
 pub(crate) fn file_dacl_sddl(path: &Path) -> std::io::Result<String> {
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
     use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
 
-    let file = std::fs::OpenOptions::new().access_mode(READ_CONTROL).open(path)?;
+    let canonical = std::fs::canonicalize(path)?;
+    let file = std::fs::OpenOptions::new().access_mode(READ_CONTROL).open(&canonical)?;
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     let status = unsafe {
         GetSecurityInfo(
