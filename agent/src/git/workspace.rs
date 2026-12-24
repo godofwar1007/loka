@@ -1254,6 +1254,7 @@ async fn run_signing_git_as(
     if !output.status.success() {
         bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&output.stderr));
     }
+    tree_guard.release();
     Ok(())
 }
 

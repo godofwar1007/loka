@@ -12,7 +12,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
     TerminateJobObject,
 };
@@ -367,14 +367,9 @@ pub struct ProcessTreeGuard {
     job: JobHandle,
 }
 
-fn create_kill_on_close_job() -> std::io::Result<JobHandle> {
-    let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if raw.is_null() {
-        return Err(std::io::Error::last_os_error());
-    }
-    let job = JobHandle(raw);
+fn set_job_limits(job: &JobHandle, flags: JOB_OBJECT_LIMIT) -> std::io::Result<()> {
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    limits.BasicLimitInformation.LimitFlags = flags;
     let ok = unsafe {
         SetInformationJobObject(
             job.0,
@@ -386,6 +381,16 @@ fn create_kill_on_close_job() -> std::io::Result<JobHandle> {
     if ok == 0 {
         return Err(std::io::Error::last_os_error());
     }
+    Ok(())
+}
+
+fn create_kill_on_close_job() -> std::io::Result<JobHandle> {
+    let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if raw.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let job = JobHandle(raw);
+    set_job_limits(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
     Ok(job)
 }
 
@@ -446,6 +451,12 @@ impl ProcessTreeGuard {
     pub fn terminate_force(&self) {
         unsafe {
             TerminateJobObject(self.job.0, 1);
+        }
+    }
+
+    pub fn release(self) {
+        if let Err(error) = set_job_limits(&self.job, 0) {
+            tracing::warn!(%error, "Could not release a finished process tree, so what it left running stops now");
         }
     }
 }
@@ -823,55 +834,42 @@ mod tests {
         }
     }
 
-    #[test]
-    fn breakaway_child_helper() {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
-
-        let Some(pid_file) = std::env::var_os("LOKA_TEST_BREAKAWAY_PID_FILE") else {
-            return;
-        };
-        let mut child = std::process::Command::new("ping.exe")
-            .args(["-n", "30", "127.0.0.1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
-            .spawn()
-            .expect("CREATE_BREAKAWAY_FROM_JOB spawn inside ProcessTreeGuard");
-        std::fs::write(&pid_file, child.id().to_string()).unwrap();
-        let _ = child.wait();
+    fn git_bash() -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .filter(|dir| dir.join("git.exe").is_file())
+            .flat_map(|dir| dir.ancestors().skip(1).take(2).map(Path::to_path_buf).collect::<Vec<_>>())
+            .map(|root| root.join("bin").join("bash.exe"))
+            .find(|bash| bash.is_file() && bash.parent().and_then(Path::parent).is_some_and(|root| root.join("usr").join("bin").join("bash.exe").is_file()))
     }
 
     #[tokio::test]
-    async fn job_object_allows_explicit_breakaway_without_access_denied() {
-        let dir = std::env::temp_dir().join(format!("loka-breakaway-{}", Uuid::new_v4().simple()));
+    async fn git_bash_child_dies_on_terminate_force() {
+        let Some(bash) = git_bash() else {
+            eprintln!("skipped: Git Bash is not installed");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("loka-git-bash-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
-        let pid_file = dir.join("detached.pid");
-
-        let exe = std::env::current_exe().unwrap();
-        let mut cmd = tokio::process::Command::new(exe);
-        cmd.args(["--exact", "platform::process::windows::tests::breakaway_child_helper", "--nocapture"])
-            .env("LOKA_TEST_BREAKAWAY_PID_FILE", &pid_file)
+        let pid_file = dir.join("child.pid");
+        let mut cmd = tokio::process::Command::new(bash);
+        cmd.args(["-c", "sleep 30 & sleep 1; cat /proc/$!/winpid > \"$LOKA_CHILD_PID_FILE\"; wait"])
+            .env("LOKA_CHILD_PID_FILE", &pid_file)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let (mut child, guard) = ProcessTreeGuard::spawn_tokio(&mut cmd).unwrap();
-        let child_pid = child.id().expect("child pid");
-        let detached_pid = wait_for_pid_file(&pid_file);
-        let detached_start = process_start(detached_pid);
-        let cleanup = KillPidOnDrop(detached_pid, detached_start);
-
-        assert!(is_process_alive(child_pid));
-        assert!(is_process_alive(detached_pid));
-
-        drop(guard);
+        let sleeper = wait_for_pid_file(&pid_file);
+        let _cleanup = KillPidOnDrop(sleeper, process_start(sleeper));
+        assert!(is_process_alive(sleeper));
+        guard.terminate_force();
         let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-        assert!(wait_until_dead(child_pid), "child in job must die on guard drop");
-        assert!(is_process_alive(detached_pid), "breakaway child must survive guard drop");
-
-        drop(cleanup);
-        assert!(wait_until_dead(detached_pid), "detached breakaway child must be cleaned up");
+        assert!(wait_until_dead(sleeper), "a Git Bash child must not escape the job");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clearing_an_invalid_job_reports_an_error() {
+        assert!(set_job_limits(&JobHandle(std::ptr::null_mut()), 0).is_err());
     }
 }

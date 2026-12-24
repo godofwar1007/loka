@@ -234,6 +234,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn release_leaves_the_child_running() {
+        let (mut child, guard) = ProcessTreeGuard::spawn_tokio(&mut sleep_tokio_command()).unwrap();
+        guard.release();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(child.try_wait().unwrap().is_none(), "a released child must keep running");
+        child.kill().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn terminate_checked_respects_started_at_and_never_kills_self() {
         let me = std::process::id();
         let protected = vec![

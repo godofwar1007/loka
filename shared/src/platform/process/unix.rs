@@ -302,4 +302,6 @@ impl ProcessTreeGuard {
             }
         }
     }
+
+    pub fn release(self) {}
 }
