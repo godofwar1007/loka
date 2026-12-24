@@ -3,6 +3,7 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +56,38 @@ pub fn process_exe(pid: u32) -> Option<PathBuf> {
         ProcessLookup::Found(path) => Some(path),
         ProcessLookup::Denied | ProcessLookup::Missing => None,
     }
+}
+
+pub fn identify_processes(pids: impl IntoIterator<Item = u32>) -> Vec<ProcessId> {
+    pids.into_iter()
+        .filter_map(|pid| process_start(pid).map(|started| ProcessId { pid, started_at: Some(started) }))
+        .collect()
+}
+
+fn descendants_of(roots: &[u32], parents: BTreeMap<u32, u32>) -> Vec<u32> {
+    let mut children = BTreeMap::<u32, Vec<u32>>::new();
+    for (pid, parent) in parents {
+        children.entry(parent).or_default().push(pid);
+    }
+    let mut found = Vec::new();
+    let mut pending = roots.to_vec();
+    while let Some(parent) = pending.pop() {
+        for child in children.remove(&parent).unwrap_or_default() {
+            if !roots.contains(&child) {
+                found.push(child);
+                pending.push(child);
+            }
+        }
+    }
+    found
+}
+
+pub async fn process_trees(roots: &[u32]) -> Vec<ProcessId> {
+    let mut found = identify_processes(roots.iter().copied());
+    if let Some(parents) = process_parents().await {
+        found.extend(identify_processes(descendants_of(roots, parents)));
+    }
+    found
 }
 
 #[cfg(test)]
@@ -145,6 +178,35 @@ mod tests {
         let expected_ppid = parent_pid(me).expect("parent_pid for self");
         let map = process_parents().await.expect("process_parents");
         assert_eq!(map.get(&me), Some(&expected_ppid));
+    }
+
+    #[test]
+    fn identify_processes_skips_unreadable() {
+        let me = std::process::id();
+        let started_at = process_start(me);
+        assert!(started_at.is_some());
+        assert_eq!(identify_processes([me, u32::MAX - 7]), vec![ProcessId { pid: me, started_at }]);
+    }
+
+    #[test]
+    fn descendants_are_found_under_an_exited_root_and_never_include_a_root() {
+        let parents = BTreeMap::from([(20, 10), (30, 20), (40, 30), (50, 1), (60, 50)]);
+        let mut found = descendants_of(&[10, 30], parents);
+        found.sort_unstable();
+        assert_eq!(found, vec![20, 40]);
+    }
+
+    #[tokio::test]
+    async fn process_trees_identify_every_process_they_return() {
+        let me = std::process::id();
+        let mut child = sleep_tokio_command().spawn().unwrap();
+        let pid = child.id().expect("child pid");
+        let trees = process_trees(&[me]).await;
+        let expected = ProcessId { pid, started_at: process_start(pid) };
+        child.kill().await.unwrap();
+        assert!(expected.started_at.is_some());
+        assert!(trees.contains(&expected));
+        assert!(trees.iter().all(|process| process.started_at.is_some()));
     }
 
     #[tokio::test]

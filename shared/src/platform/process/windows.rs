@@ -299,11 +299,19 @@ fn unique_targets(targets: &[ProcessId]) -> Vec<ProcessId> {
         .collect()
 }
 
-fn open_verified_kill_handles(targets: &[ProcessId]) -> Vec<(u32, WinHandle)> {
+fn open_verified_kill_handles(targets: &[ProcessId]) -> (Vec<(u32, WinHandle)>, Vec<u32>) {
     let mut verified = Vec::new();
+    let mut refused = Vec::new();
     for target in unique_targets(targets) {
-        let ProcessLookup::Found(handle) = open_process_checked(target.pid, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE) else {
-            continue;
+        let handle = match open_process_checked(target.pid, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE) {
+            ProcessLookup::Found(handle) => handle,
+            ProcessLookup::Denied => {
+                if target.started_at.is_none() || process_start(target.pid) == target.started_at {
+                    refused.push(target.pid);
+                }
+                continue;
+            }
+            ProcessLookup::Missing => continue,
         };
         if let Some(expected) = target.started_at {
             if process_start_from_handle(handle.0) != Some(expected) {
@@ -315,17 +323,16 @@ fn open_verified_kill_handles(targets: &[ProcessId]) -> Vec<(u32, WinHandle)> {
         }
         verified.push((target.pid, handle));
     }
-    verified
+    (verified, refused)
 }
 
 pub fn terminate_checked_blocking(targets: &[ProcessId], _grace: Duration) -> Vec<u32> {
-    let handles = open_verified_kill_handles(targets);
+    let (handles, mut survivors) = open_verified_kill_handles(targets);
     for (_, handle) in &handles {
         unsafe {
             TerminateProcess(handle.0, 1);
         }
     }
-    let mut survivors = Vec::new();
     for (pid, handle) in handles {
         if unsafe { WaitForSingleObject(handle.0, 200) } == WAIT_TIMEOUT {
             survivors.push(pid);
@@ -335,7 +342,7 @@ pub fn terminate_checked_blocking(targets: &[ProcessId], _grace: Duration) -> Ve
 }
 
 fn terminate_checked_forced_blocking(targets: &[ProcessId]) -> Vec<u32> {
-    let handles = open_verified_kill_handles(targets);
+    let (handles, _) = open_verified_kill_handles(targets);
     for (_, handle) in &handles {
         unsafe {
             TerminateProcess(handle.0, 1);
@@ -647,6 +654,72 @@ mod tests {
         assert!(child.try_wait().unwrap().is_none(), "a rounded PID must not kill the child");
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    fn allow_only(child: &std::process::Child, access: &str) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, SetKernelObjectSecurity};
+
+        let sddl: Vec<u16> = format!("D:P{access}").encode_utf16().chain([0]).collect();
+        let mut descriptor = std::ptr::null_mut();
+        unsafe {
+            let parsed = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            );
+            assert_ne!(parsed, 0);
+            let applied = SetKernelObjectSecurity(child.as_raw_handle() as HANDLE, DACL_SECURITY_INFORMATION, descriptor);
+            LocalFree(descriptor);
+            assert_ne!(applied, 0);
+        }
+    }
+
+    #[test]
+    fn a_process_that_refuses_to_be_stopped_is_reported_as_still_running() {
+        let mut child = std::process::Command::new("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let started_at = process_start(pid);
+        allow_only(&child, "(A;;0x101000;;;WD)");
+        if matches!(open_process_checked(pid, PROCESS_TERMINATE), ProcessLookup::Found(_)) {
+            eprintln!("skipped: this account can open any process");
+        } else {
+            assert_eq!(terminate_checked_blocking(&[ProcessId { pid, started_at }], Duration::ZERO), vec![pid]);
+            let reused = started_at.map(|started| started + 1);
+            assert!(terminate_checked_blocking(&[ProcessId { pid, started_at: reused }], Duration::ZERO).is_empty());
+            allow_only(&child, "");
+            assert_eq!(parent_pid_checked(pid), ProcessLookup::Denied);
+            assert!(is_process_alive(pid));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_exited_root_is_not_killed_but_its_running_child_is() {
+        let (parent, running) = exited_parent_with_running_child();
+        let root = parent.id();
+        drop(parent);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_start(root).is_some() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let trees = crate::platform::process::process_trees(&[root]).await;
+        assert!(trees.iter().all(|process| process.pid != root));
+        assert!(trees.contains(&ProcessId { pid: running.0, started_at: running.1 }));
+        terminate_checked(&trees, Duration::ZERO).await;
+        assert!(wait_until_dead(running.0));
     }
 
     #[test]

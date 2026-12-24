@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+use loka_shared::platform::process::{ProcessId, identify_processes};
 use loka_shared::run_recording::LOW_DISK_BYTES;
 use tracing::warn;
 use uuid::Uuid;
@@ -393,14 +394,7 @@ fn spellings(dir: &Path) -> Vec<String> {
     dirs
 }
 
-async fn terminate(pids: Vec<u32>, reason: &str) {
-    if pids.is_empty() {
-        return;
-    }
-    let targets: Vec<loka_shared::platform::process::ProcessId> = pids
-        .into_iter()
-        .map(|pid| loka_shared::platform::process::ProcessId { pid, started_at: None })
-        .collect();
+async fn terminate(targets: Vec<ProcessId>, reason: &str) {
     for pid in loka_shared::platform::process::terminate_checked(&targets, Duration::from_secs(2)).await {
         warn!(pid, reason, "Stopping a process a quest left behind");
     }
@@ -410,7 +404,8 @@ pub(crate) async fn stop_processes_in(dir: &Path) {
     let Ok(output) = tokio::process::Command::new("ps").args(["-axo", "pid=,command="]).output().await else {
         return;
     };
-    terminate(pids_under(&String::from_utf8_lossy(&output.stdout), &spellings(dir), std::process::id()), "its folder is being removed").await;
+    let found = pids_under(&String::from_utf8_lossy(&output.stdout), &spellings(dir), std::process::id());
+    terminate(identify_processes(found), "its folder is being removed").await;
 }
 
 pub(crate) fn orphans_under(listing: &str, dirs: &[String], own: u32) -> Vec<u32> {
@@ -441,7 +436,7 @@ pub(crate) async fn quest_run_ended(layout: &Layout, quest: Uuid) {
     let Some(listing) = orphan_listing().await else {
         return;
     };
-    terminate(orphans_under(&listing, &temps, std::process::id()), "its run ended").await;
+    terminate(identify_processes(orphans_under(&listing, &temps, std::process::id())), "its run ended").await;
 }
 
 pub(crate) fn quest_folders(layout: &Layout) -> Vec<QuestFolder> {
@@ -623,6 +618,16 @@ mod tests {
         .join("\n");
         let pids = orphans_under(&listing, &[temp], 7);
         assert_eq!(pids, vec![101, 107], "only orphans carrying this quest's temp folder, never an editor or shell that merely sits in the checkout, never ours, never a live parent's child: {pids:?}");
+    }
+
+    #[tokio::test]
+    async fn terminate_leaves_a_reused_pid_alone() {
+        let mut child = tokio::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut targets = identify_processes([child.id().unwrap()]);
+        targets[0].started_at = targets[0].started_at.map(|started| started + 1);
+        terminate(targets, "test").await;
+        assert!(child.try_wait().unwrap().is_none(), "another process now has this id");
+        child.kill().await.unwrap();
     }
 
     async fn orphan_in(dir: &Path) -> Option<u32> {

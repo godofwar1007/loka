@@ -1249,31 +1249,7 @@ pub async fn kill_process_trees(roots: Vec<u32>) {
     if roots.is_empty() {
         return;
     }
-    let mut descendants = roots.clone();
-    if let Some(parents) = process_parents().await {
-        let mut children = std::collections::BTreeMap::<u32, Vec<u32>>::new();
-        for (pid, parent) in parents {
-            children.entry(parent).or_default().push(pid);
-        }
-        let mut pending = roots;
-        while let Some(parent) = pending.pop() {
-            for child in children.remove(&parent).unwrap_or_default() {
-                descendants.push(child);
-                pending.push(child);
-            }
-        }
-    }
-    let self_pid = std::process::id();
-    descendants.retain(|pid| *pid > 1 && *pid != self_pid);
-    descendants.sort_unstable();
-    descendants.dedup();
-    if descendants.is_empty() {
-        return;
-    }
-    let targets: Vec<loka_shared::platform::process::ProcessId> = descendants
-        .into_iter()
-        .map(|pid| loka_shared::platform::process::ProcessId { pid, started_at: None })
-        .collect();
+    let targets = loka_shared::platform::process::process_trees(&roots).await;
     let _ = loka_shared::platform::process::terminate_checked(&targets, Duration::from_millis(500)).await;
 }
 

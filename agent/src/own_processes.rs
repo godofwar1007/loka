@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use loka_shared::platform::process::{ProcessId, identify_processes};
+
 pub const SUBCOMMAND: &str = "stop";
 
 pub fn launcher(temp_dir: &Path) -> Option<String> {
@@ -141,13 +143,11 @@ fn alive(pid: u32) -> bool {
     loka_shared::platform::process::is_process_alive(pid)
 }
 
-fn signal(pids: &BTreeSet<u32>, wait: Duration) -> Vec<u32> {
-    let targets: Vec<loka_shared::platform::process::ProcessId> = pids
-        .iter()
-        .copied()
-        .map(|pid| loka_shared::platform::process::ProcessId { pid, started_at: None })
-        .collect();
-    loka_shared::platform::process::terminate_checked_blocking(&targets, wait)
+fn signal(pids: &BTreeSet<u32>, known: &[ProcessId], wait: Duration) -> Vec<u32> {
+    let targets: Vec<ProcessId> = known.iter().copied().filter(|process| pids.contains(&process.pid)).collect();
+    let mut left = loka_shared::platform::process::terminate_checked_blocking(&targets, wait);
+    left.extend(pids.iter().copied().filter(|pid| targets.iter().all(|process| process.pid != *pid) && alive(*pid)));
+    left
 }
 
 pub fn gate(args: &[String]) -> i32 {
@@ -169,6 +169,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     let wanted = targets(rest)?;
     let env_rows = rows(&listing(true).ok_or("could not list processes")?);
     let mine = owned(&env_rows, &dirs, std::process::id());
+    let known = identify_processes(mine.iter().copied());
     if wanted.is_empty() {
         let plain = rows(&listing(false).unwrap_or_default());
         if mine.is_empty() {
@@ -205,7 +206,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         return Ok(if refused { 1 } else { 0 });
     }
     let all = with_descendants(&env_rows, &picked, &mine);
-    let left = signal(&all, Duration::from_secs(3));
+    let left = signal(&all, &known, Duration::from_secs(3));
     for pid in &all {
         if !left.contains(pid) {
             println!("Stopped {pid}.");
@@ -250,6 +251,20 @@ mod tests {
         let rows = listing();
         let mine = owned(&rows, &[DIR.to_string()], 70);
         assert_eq!(with_descendants(&rows, &BTreeSet::from([101]), &mine), BTreeSet::from([101, 102]));
+    }
+
+    #[test]
+    fn stop_leaves_a_reused_pid_alone_and_reports_one_it_could_not_identify() {
+        let mut child = Command::new("sleep").arg("30").stdin(Stdio::null()).spawn().unwrap();
+        let pids = BTreeSet::from([child.id()]);
+        let mut known = identify_processes([child.id()]);
+        known[0].started_at = known[0].started_at.map(|started| started + 1);
+        assert!(signal(&pids, &known, Duration::from_millis(50)).is_empty());
+        assert!(child.try_wait().unwrap().is_none(), "another process now has this id");
+        assert_eq!(signal(&pids, &[], Duration::from_millis(50)), vec![child.id()]);
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]
