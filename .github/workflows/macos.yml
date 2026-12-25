@@ -9,6 +9,8 @@ jobs:
     name: Rust on macOS
     runs-on: macos-latest
     timeout-minutes: 90
+    env:
+      TMPDIR: /tmp
     steps:
       - uses: actions/checkout@v4
 
