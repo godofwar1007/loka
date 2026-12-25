@@ -85,7 +85,7 @@ struct Client {
 
 impl Client {
     async fn connect(hub: &Hub, name: &str) -> Self {
-        let stream = tokio::net::UnixStream::connect(&hub.socket).await.unwrap();
+        let stream = IpcStream::connect(&hub.socket).await.unwrap();
         let (reader, mut writer) = stream.into_split();
         writer.write_all(format!("{}\n", json!({ "server": name })).as_bytes()).await.unwrap();
         Self { lines: BufReader::new(reader).lines(), writer }

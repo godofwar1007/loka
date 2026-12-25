@@ -14,6 +14,7 @@ use loka_shared::runners::{
 };
 use loka_shared::context::SentContext;
 use loka_shared::git_names::{validate_git_ref, validate_repo};
+use loka_shared::platform::ipc::{IpcListener, IpcStream};
 use loka_shared::shell::{ShellFinish, ShellJob, OUTPUT_CAP};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
@@ -3973,7 +3974,7 @@ fn collect_json_secrets(value: &Value, sensitive: bool, named: bool, values: &mu
 
 async fn listen_for_mcp_at(api: Arc<dyn RunnerTransport>, path: PathBuf) -> Result<PathBuf> {
     let _ = tokio::fs::remove_file(&path).await;
-    let listener = tokio::net::UnixListener::bind(&path).with_context(|| format!("could not open the runner MCP socket {}", path.display()))?;
+    let listener = IpcListener::bind(&path).with_context(|| format!("could not open the runner MCP socket {}", path.display()))?;
     cli::share_with_jobs(&path, 0o666)?;
     *ACTIVE_MCP_SOCKET.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
     tokio::spawn(async move {
@@ -3999,7 +4000,7 @@ async fn listen_for_mcp_at(api: Arc<dyn RunnerTransport>, path: PathBuf) -> Resu
 
 const MAX_MCP_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
 
-async fn relay_mcp(api: &Arc<dyn RunnerTransport>, stream: tokio::net::UnixStream) -> Result<()> {
+async fn relay_mcp(api: &Arc<dyn RunnerTransport>, stream: IpcStream) -> Result<()> {
     let pid = stream.peer_cred()?.pid().context("runner MCP peer has no pid")?;
     let mut lease = None;
     for attempt in 0..10 {
@@ -4338,7 +4339,7 @@ pub async fn serve_mcp() -> Result<()> {
 }
 
 async fn forward_mcp_request(socket: &Path, request: &Value) -> Result<Option<Vec<u8>>> {
-    let mut stream = tokio::net::UnixStream::connect(socket)
+    let mut stream = IpcStream::connect(socket)
         .await
         .context("runner MCP socket is gone")?;
     stream.write_all(format!("{request}\n").as_bytes()).await?;
@@ -6301,7 +6302,7 @@ providers:
         let dir = std::env::temp_dir().join(format!("lmcp-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("m.sock");
-        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let listener = IpcListener::bind(&sock).unwrap();
         let relay = tokio::spawn(async move {
             for _ in 0..3 {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -6345,7 +6346,7 @@ providers:
         let dir = std::env::temp_dir().join(format!("lmcpe-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("m.sock");
-        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let listener = IpcListener::bind(&sock).unwrap();
         let relay = tokio::spawn(async move {
             for i in 0..2 {
                 let (stream, _) = listener.accept().await.unwrap();

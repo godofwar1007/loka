@@ -4,6 +4,7 @@ mod proxy;
 pub mod shim;
 
 use anyhow::{anyhow, bail, Context, Result};
+use loka_shared::platform::ipc::{IpcListener, IpcStream};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -352,7 +353,7 @@ pub async fn start(socket: PathBuf) -> Result<&'static Hub> {
         return Ok(hub);
     }
     let _ = tokio::fs::remove_file(&socket).await;
-    let listener = tokio::net::UnixListener::bind(&socket).with_context(|| format!("could not open the MCP hub socket {}", socket.display()))?;
+    let listener = IpcListener::bind(&socket).with_context(|| format!("could not open the MCP hub socket {}", socket.display()))?;
     cli::share_with_jobs(&socket, 0o666)?;
     let tcp = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.context("could not open the MCP hub proxy")?;
     let idle = std::env::var("WORLD_MCP_HUB_IDLE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60u64);
@@ -730,7 +731,7 @@ impl Hub {
         Ok(Some(instance))
     }
 
-    async fn serve_shim(&'static self, stream: tokio::net::UnixStream) -> Result<()> {
+    async fn serve_shim(&'static self, stream: IpcStream) -> Result<()> {
         let pid = stream.peer_cred()?.pid().context("MCP hub peer has no pid")? as u32;
         let (reader, mut writer) = stream.into_split();
         let mut lines = BufReader::new(reader);
