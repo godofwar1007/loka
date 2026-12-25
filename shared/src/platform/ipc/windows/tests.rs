@@ -461,6 +461,7 @@ fn timeouts_are_checked_and_rounded_up() {
 
 #[test]
 fn shutdown_wakes_a_waiting_reader_and_ends_the_connection() {
+    let _alone = HEAVY.blocking_write();
     for _ in 0..50 {
         let (stream, mut other) = SyncIpcStream::pair().unwrap();
         assert_eq!(stream.shutdown(Shutdown::Write).unwrap_err().kind(), ErrorKind::Unsupported);
