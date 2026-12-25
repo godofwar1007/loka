@@ -107,6 +107,7 @@ pub use windows::{
     list_commands_with_parent_blocking,
     parent_pid_checked,
     physical_memory_bytes,
+    port_listeners,
     process_exe_checked,
     process_parents,
     process_start,
