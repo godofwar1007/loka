@@ -413,7 +413,7 @@ pub fn aggregate_scaffold_comparison(samples: &[ScaffoldSample], frontier_models
             return None;
         }
         let settled = acc.done + acc.failed;
-        let pass_rate = (settled > 0).then(|| acc.done as f64 / settled as f64);
+        let pass_rate = (settled > 0).then_some(acc.done as f64 / settled as f64);
         Some(ScaffoldComparisonRow {
             scaffold: scaffold.to_string(),
             quests: acc.quests,
