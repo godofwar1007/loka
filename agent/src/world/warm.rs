@@ -52,6 +52,7 @@ pub(crate) enum WarmProc {
 
 pub(crate) struct ClaudeProc {
     child: Child,
+    root: Option<crate::cli::ProcessRoot>,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
     stderr: Arc<Mutex<String>>,
@@ -193,7 +194,7 @@ impl Pool {
         let spawned = reusable.is_none();
         let mut warm = match reusable {
             Some(warm) => {
-                crate::cli::note_spawn(opts.event_tx.as_ref(), warm.proc.pid());
+                crate::cli::note_spawn(opts.event_tx.as_ref(), warm.proc.root().as_ref());
                 if let WarmProc::Omp(omp) = &warm.proc {
                     crate::vertex_broker::record_reused(omp.vertex_broker());
                 }
@@ -272,12 +273,12 @@ impl WarmProc {
         matches!(self, Self::CursorAcp(_) | Self::OpencodeAcp(_))
     }
 
-    fn pid(&self) -> Option<u32> {
+    fn root(&self) -> Option<crate::cli::ProcessRoot> {
         match self {
-            Self::Claude(p) => p.child.id(),
-            Self::Codex(p) => p.pid(),
-            Self::Omp(p) => p.pid(),
-            Self::CursorAcp(p) | Self::OpencodeAcp(p) => p.pid(),
+            Self::Claude(p) => p.root.clone(),
+            Self::Codex(p) => p.root(),
+            Self::Omp(p) => p.root(),
+            Self::CursorAcp(p) | Self::OpencodeAcp(p) => p.root(),
         }
     }
 
@@ -349,11 +350,11 @@ impl ClaudeProc {
         }
         info!(dir = %opts.working_dir.display(), model = opts.model, replays, "Starting warm Claude Code session");
         let mut child = claude::spawn(&mut cmd)?;
-        crate::cli::announce_spawn(opts.event_tx.as_ref(), &child);
+        let root = crate::cli::announce_spawn(opts.event_tx.as_ref(), &child);
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("claude stdin missing"))?;
         let stdout = BufReader::new(child.stdout.take().ok_or_else(|| anyhow!("claude stdout missing"))?).lines();
         let stderr = stderr_tail(child.stderr.take(), opts.redactor());
-        Ok(Self { child, stdin, stdout, stderr, replays, expect, _mcp: mcp })
+        Ok(Self { child, root, stdin, stdout, stderr, replays, expect, _mcp: mcp })
     }
 
     async fn ask(&mut self, opts: &CliOptions<'_>, started: Instant) -> Result<(CliResult, Timing)> {
@@ -461,7 +462,7 @@ impl ClaudeProc {
     }
 
     async fn shutdown(mut self) {
-        crate::cli::shutdown_child_tree(&mut self.child, self.stdin, Duration::from_secs(3), "warm Claude Code session").await;
+        crate::cli::shutdown_child_tree(&mut self.child, self.root.as_ref(), self.stdin, Duration::from_secs(3), "warm Claude Code session").await;
     }
 }
 
@@ -582,7 +583,8 @@ mod tests {
         let grandchild_pid: u32 = lines.next_line().await.unwrap().unwrap().trim().parse().unwrap();
         let grandchild_start = crate::cli::process_start(grandchild_pid).expect("grandchild running");
 
-        crate::cli::shutdown_child_tree(&mut child, stdin, Duration::from_millis(100), "test warm session").await;
+        let root = crate::cli::ProcessRoot::of(&child);
+        crate::cli::shutdown_child_tree(&mut child, root.as_ref(), stdin, Duration::from_millis(100), "test warm session").await;
 
         assert_ne!(
             crate::cli::process_start(grandchild_pid),

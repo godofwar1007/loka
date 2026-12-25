@@ -116,15 +116,7 @@ fn load_app_session() -> String {
 }
 
 fn write_private(path: &std::path::Path, value: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    file.write_all(value.as_bytes())?;
-    file.sync_all()
+    loka_shared::platform::write_private_file(path, value.as_bytes())
 }
 
 fn cookie_value<'a>(req: &'a Request, wanted: &str) -> Option<&'a str> {
@@ -700,13 +692,16 @@ mod tests {
 
     #[test]
     fn app_session_file_is_private() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("loka-app-session-{}", Uuid::new_v4().simple()));
         let path = dir.join("nested").join("app-session.key");
         write_private(&path, SECRET).unwrap();
         write_private(&path, "second").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::cli::{self, JobUid};
 use mux::{ClientId, Mux, Out};
 
-pub type Pids = Arc<Mutex<Vec<(u32, Option<u64>)>>>;
+pub type Pids = Arc<Mutex<Vec<cli::ProcessRoot>>>;
 
 pub const TOKEN_HEADER: &str = "x-world-mcp-token";
 const MAX_LINE: u64 = 4 * 1024 * 1024;
@@ -235,7 +235,7 @@ struct Instance {
     mux: Mutex<Mux>,
     to_server: mpsc::UnboundedSender<Value>,
     clients: Mutex<HashMap<ClientId, mpsc::UnboundedSender<Value>>>,
-    pid: Option<u32>,
+    root: Option<cli::ProcessRoot>,
     alive: AtomicBool,
     regs: Mutex<HashSet<u64>>,
     unreferenced: Mutex<Option<Instant>>,
@@ -282,9 +282,7 @@ impl Instance {
         }
         let outs = self.mux.lock().unwrap().fail_all(reason);
         self.dispatch(outs);
-        if let Some(pid) = self.pid {
-            cli::kill_process_trees(vec![pid]).await;
-        }
+        cli::kill_process_trees(self.root.as_slice()).await;
         info!(server = %self.spec.name, shared = self.spec.shared, reason, "Stopped MCP server");
     }
 }
@@ -664,7 +662,7 @@ impl Hub {
                     .lock()
                     .unwrap()
                     .iter()
-                    .any(|(candidate, started)| *candidate == current && started.is_some() && cli::process_start(current) == *started)
+                    .any(|root| root.id.pid == current && root.id.still_matches())
             });
             if let Some((id, _)) = found {
                 return Some(*id);
@@ -823,7 +821,7 @@ impl Hub {
 
     #[cfg(test)]
     async fn instance_pids(&self) -> Vec<u32> {
-        self.state.lock().await.instances.values().filter(|i| i.alive.load(Ordering::SeqCst)).filter_map(|i| i.pid).collect()
+        self.state.lock().await.instances.values().filter(|i| i.alive.load(Ordering::SeqCst)).filter_map(|i| i.root.as_ref().map(|root| root.id.pid)).collect()
     }
 
     #[cfg(test)]
@@ -848,7 +846,7 @@ async fn spawn(key: String, spec: Arc<Spec>, dir: &Path, uid: Option<JobUid>) ->
     };
     let secrets = cli::Redactor::new(spec.secrets());
     let (command, args, env, dir) = (command.clone(), args.clone(), env.clone(), dir.to_path_buf());
-    let mut child = JobUid::scope(uid.clone(), async move {
+    let (mut child, tree_guard) = JobUid::scope(uid.clone(), async move {
         let mut cmd = cli::job_command(&command);
         cmd.args(&args);
         cli::configure_child_environment(&mut cmd, &BTreeMap::new())?;
@@ -862,12 +860,12 @@ async fn spawn(key: String, spec: Arc<Spec>, dir: &Path, uid: Option<JobUid>) ->
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
         cmd.kill_on_drop(true);
-        #[cfg(unix)]
-        cmd.process_group(0);
-        cmd.spawn().with_context(|| format!("could not start {command}"))
+        loka_shared::platform::process::ProcessTreeGuard::spawn_tokio(&mut cmd)
+            .with_context(|| format!("could not start {command}"))
     })
     .await?;
     let pid = child.id();
+    let root = cli::ProcessRoot::of(&child);
     let mut stdin = child.stdin.take().context("MCP server has no stdin")?;
     let stdout = child.stdout.take().context("MCP server has no stdout")?;
     let stderr = child.stderr.take();
@@ -878,7 +876,7 @@ async fn spawn(key: String, spec: Arc<Spec>, dir: &Path, uid: Option<JobUid>) ->
         mux: Mutex::new(Mux::new(spec.shared)),
         to_server,
         clients: Mutex::new(HashMap::new()),
-        pid,
+        root,
         alive: AtomicBool::new(true),
         regs: Mutex::new(HashSet::new()),
         unreferenced: Mutex::new(None),
@@ -905,6 +903,7 @@ async fn spawn(key: String, spec: Arc<Spec>, dir: &Path, uid: Option<JobUid>) ->
     }
     let reader = instance.clone();
     tokio::spawn(async move {
+        let _tree_guard = tree_guard;
         let mut lines = BufReader::new(stdout);
         let mut buffer = String::new();
         loop {

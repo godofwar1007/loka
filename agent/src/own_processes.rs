@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use loka_shared::platform::process::{ProcessId, identify_processes};
 
 pub const SUBCOMMAND: &str = "stop";
 
@@ -138,23 +140,14 @@ fn listeners(port: u16) -> Vec<u32> {
 }
 
 fn alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, 0) == 0 }
+    loka_shared::platform::process::is_process_alive(pid)
 }
 
-fn signal(pids: &BTreeSet<u32>, wait: Duration) -> Vec<u32> {
-    for pid in pids {
-        unsafe { libc::kill(*pid as i32, libc::SIGTERM) };
-    }
-    let deadline = Instant::now() + wait;
-    while Instant::now() < deadline && pids.iter().any(|pid| alive(*pid)) {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let stubborn: Vec<u32> = pids.iter().copied().filter(|pid| alive(*pid)).collect();
-    for pid in &stubborn {
-        unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
-    }
-    std::thread::sleep(Duration::from_millis(200));
-    stubborn.into_iter().filter(|pid| alive(*pid)).collect()
+fn signal(pids: &BTreeSet<u32>, known: &[ProcessId], wait: Duration) -> Vec<u32> {
+    let targets: Vec<ProcessId> = known.iter().copied().filter(|process| pids.contains(&process.pid)).collect();
+    let mut left = loka_shared::platform::process::terminate_checked_blocking(&targets, wait);
+    left.extend(pids.iter().copied().filter(|pid| targets.iter().all(|process| process.pid != *pid) && alive(*pid)));
+    left
 }
 
 pub fn gate(args: &[String]) -> i32 {
@@ -176,6 +169,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     let wanted = targets(rest)?;
     let env_rows = rows(&listing(true).ok_or("could not list processes")?);
     let mine = owned(&env_rows, &dirs, std::process::id());
+    let known = identify_processes(mine.iter().copied());
     if wanted.is_empty() {
         let plain = rows(&listing(false).unwrap_or_default());
         if mine.is_empty() {
@@ -212,7 +206,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         return Ok(if refused { 1 } else { 0 });
     }
     let all = with_descendants(&env_rows, &picked, &mine);
-    let left = signal(&all, Duration::from_secs(3));
+    let left = signal(&all, &known, Duration::from_secs(3));
     for pid in &all {
         if !left.contains(pid) {
             println!("Stopped {pid}.");
@@ -257,6 +251,46 @@ mod tests {
         let rows = listing();
         let mine = owned(&rows, &[DIR.to_string()], 70);
         assert_eq!(with_descendants(&rows, &BTreeSet::from([101]), &mine), BTreeSet::from([101, 102]));
+    }
+
+    #[test]
+    fn stop_ends_a_process_this_session_started() {
+        let id = uuid::Uuid::new_v4();
+        let dir = std::env::temp_dir().join(crate::cli::quest_temp_name(id));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::cli::mark_private_temp_owner(&dir, id, &dir).unwrap();
+        std::fs::write(dir.join("log"), "").unwrap();
+        let mut child = Command::new("tail").arg("-f").arg(dir.join("log")).stdin(Stdio::null()).spawn().unwrap();
+        let pid = child.id();
+        let started = identify_processes([pid]);
+        let ended = std::thread::spawn(move || child.wait().unwrap());
+        let code = run(&[dir.to_string_lossy().into_owned(), pid.to_string()]);
+        for _ in 0..40 {
+            if ended.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let stopped = ended.is_finished();
+        loka_shared::platform::process::terminate_checked_blocking(&started, Duration::from_millis(100));
+        ended.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(code, Ok(0));
+        assert!(stopped);
+    }
+
+    #[test]
+    fn stop_leaves_a_reused_pid_alone_and_reports_one_it_could_not_identify() {
+        let mut child = Command::new("sleep").arg("30").stdin(Stdio::null()).spawn().unwrap();
+        let pids = BTreeSet::from([child.id()]);
+        let mut known = identify_processes([child.id()]);
+        known[0].started_at = known[0].started_at.map(|started| started + 1);
+        assert!(signal(&pids, &known, Duration::from_millis(50)).is_empty());
+        assert!(child.try_wait().unwrap().is_none(), "another process now has this id");
+        assert_eq!(signal(&pids, &[], Duration::from_millis(50)), vec![child.id()]);
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]

@@ -22,7 +22,7 @@ const MAX_REQUEST: u64 = 4 * 1024 * 1024;
 const HOST_WAIT: std::time::Duration = std::time::Duration::from_secs(11 * 60);
 const RULES_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
-pub type RulesPids = Arc<Mutex<Vec<(u32, Option<u64>)>>>;
+pub type RulesPids = Arc<Mutex<Vec<crate::cli::ProcessRoot>>>;
 pub type RulesRefresh = Arc<dyn Fn(Uuid) -> BoxFuture<'static, Option<loka_shared::command_rules::Policy>> + Send + Sync>;
 
 struct RulesRun {
@@ -652,7 +652,7 @@ mod tests {
     async fn live_command_rules_refresh_allows_newly_widened_command_without_restart() {
         let lease = Uuid::new_v4();
         let me = std::process::id();
-        let pids = Arc::new(Mutex::new(vec![(me, crate::cli::process_start(me))]));
+        let pids = Arc::new(Mutex::new(vec![crate::cli::ProcessId { pid: me, started_at: crate::cli::process_start(me) }.into()]));
         let initial = loka_shared::command_rules::Policy {
             allow: vec![vec!["git".into(), "status".into()]],
             deny: Vec::new(),

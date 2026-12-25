@@ -12,6 +12,7 @@ use crate::cli::{configure_child_environment, job_command, own_cli_state, stderr
 
 pub struct AppServer {
     child: Child,
+    root: Option<crate::cli::ProcessRoot>,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
     stderr: Arc<Mutex<String>>,
@@ -274,12 +275,13 @@ impl AppServer {
         info!(dir = %opts.working_dir.display(), model = opts.model, outer_sandbox, "Starting warm Codex app-server");
         let _state = own_cli_state().await;
         let mut child = cmd.spawn().context("Failed to spawn codex app-server")?;
-        crate::cli::announce_spawn(opts.event_tx.as_ref(), &child);
+        let root = crate::cli::announce_spawn(opts.event_tx.as_ref(), &child);
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("codex stdin missing"))?;
         let stdout = BufReader::new(child.stdout.take().ok_or_else(|| anyhow!("codex stdout missing"))?).lines();
         let (stderr, stderr_task) = stderr_tail_handle(child.stderr.take(), opts.redactor());
         let mut server = Self {
             child,
+            root,
             stdin,
             stdout,
             stderr,
@@ -318,8 +320,8 @@ impl AppServer {
         Ok(())
     }
 
-    pub fn pid(&self) -> Option<u32> {
-        self.child.id()
+    pub fn root(&self) -> Option<crate::cli::ProcessRoot> {
+        self.root.clone()
     }
 
     pub fn alive(&mut self) -> bool {
@@ -339,6 +341,7 @@ impl AppServer {
     pub async fn shutdown(mut self) {
         crate::cli::shutdown_child_tree(
             &mut self.child,
+            self.root.as_ref(),
             self.stdin,
             Duration::from_secs(3),
             "warm Codex app-server",
@@ -416,7 +419,7 @@ impl AppServer {
         let mut commands: std::collections::HashMap<String, Instant> = std::collections::HashMap::new();
         let mut tool_timings = crate::cli::ToolTimings::default();
         let mut live_stream = LiveStreamTracker::default();
-        let server_pid = self.pid();
+        let server = self.root();
 
         loop {
             tokio::select! {
@@ -560,7 +563,7 @@ impl AppServer {
                             if !interrupting {
                                 interrupting = true;
                                 self.start_request("turn/interrupt", json!({ "threadId": thread_id, "turnId": active })).await?;
-                                stop_commands(server_pid, &mut commands);
+                                stop_commands(server.as_ref(), &mut commands);
                             }
                         }
                         Some(active) => {
@@ -584,7 +587,7 @@ impl AppServer {
                             waiting.push(crate::cli::hang_notice(age));
                             interrupting = true;
                             self.start_request("turn/interrupt", json!({ "threadId": thread_id, "turnId": active })).await?;
-                            stop_commands(server_pid, &mut commands);
+                            stop_commands(server.as_ref(), &mut commands);
                         }
                     }
                 }
@@ -839,11 +842,11 @@ impl AppServer {
     }
 }
 
-fn stop_commands(server_pid: Option<u32>, commands: &mut std::collections::HashMap<String, Instant>) {
+fn stop_commands(server: Option<&crate::cli::ProcessRoot>, commands: &mut std::collections::HashMap<String, Instant>) {
     let oldest = commands.drain().map(|(_, at)| at.elapsed()).max();
-    if let (Some(root), Some(age)) = (server_pid, oldest) {
+    if let (Some(root), Some(age)) = (server, oldest) {
         tokio::spawn(crate::cli::kill_recent_descendants(
-            root,
+            root.clone(),
             age + Duration::from_secs(2),
             &["codex", "node_repl", "cua-repl", "loka-agent mcp"],
         ));
@@ -1260,7 +1263,7 @@ mod tests {
         let stdin = child.stdin.take().unwrap();
         let stdout = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
         let (stderr, stderr_task) = crate::cli::stderr_tail_handle(child.stderr.take(), crate::cli::Redactor::default());
-        super::AppServer { child, stdin, stdout, stderr, stderr_task, secrets: crate::cli::Redactor::default(), next_id: 0, thread_id: None, outer_sandbox: false, _sandbox_temp: None }
+        super::AppServer { root: crate::cli::ProcessRoot::of(&child), child, stdin, stdout, stderr, stderr_task, secrets: crate::cli::Redactor::default(), next_id: 0, thread_id: None, outer_sandbox: false, _sandbox_temp: None }
     }
 
     fn message_done(thread: &str, text: &str) -> serde_json::Value {
@@ -1419,6 +1422,7 @@ mod tests {
         let redactor = crate::cli::Redactor::new(["secret-env-value"]);
         let (stderr, stderr_task) = crate::cli::stderr_tail_handle(child.stderr.take(), redactor.clone());
         let mut server = super::AppServer {
+            root: crate::cli::ProcessRoot::of(&child),
             child,
             stdin,
             stdout,

@@ -1235,17 +1235,15 @@ async fn run_signing_git_as(
         .env("SSH_ASKPASS_REQUIRE", "never")
         .env_remove("GPG_TTY")
         .env_remove("SSH_ASKPASS");
-    #[cfg(unix)]
-    command.process_group(0);
     if let Some(gnupg_home) = gnupg_home {
         command.env("GNUPGHOME", gnupg_home);
     }
-    let child = command.spawn().with_context(|| format!("Failed to run git {}", args.join(" ")))?;
-    let pid = child.id();
+    let (child, tree_guard) = loka_shared::platform::process::ProcessTreeGuard::spawn_tokio(&mut command)
+        .with_context(|| format!("Failed to run git {}", args.join(" ")))?;
     let output = match tokio::time::timeout(limit, child.wait_with_output()).await {
         Ok(output) => output.with_context(|| format!("Failed to run git {}", args.join(" ")))?,
         Err(_) => {
-            stop_process_group(pid);
+            tree_guard.terminate_force();
             bail!(
                 "git {} did not finish within {} s, so signing was given up (the key probably waits for a passphrase)",
                 args.join(" "),
@@ -1256,16 +1254,8 @@ async fn run_signing_git_as(
     if !output.status.success() {
         bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&output.stderr));
     }
+    tree_guard.release();
     Ok(())
-}
-
-fn stop_process_group(leader: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(group) = leader.and_then(|pid| libc::pid_t::try_from(pid).ok()).filter(|pid| *pid > 0) {
-        unsafe {
-            libc::killpg(group, libc::SIGKILL);
-        }
-    }
 }
 
 async fn gpgsign_enabled(worktree_path: &Path) -> Result<bool> {

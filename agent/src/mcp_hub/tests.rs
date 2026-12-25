@@ -75,7 +75,7 @@ async fn hub() -> &'static Hub {
 
 fn me() -> Pids {
     let pid = std::process::id();
-    Arc::new(Mutex::new(vec![(pid, cli::process_start(pid))]))
+    Arc::new(Mutex::new(vec![cli::ProcessId { pid, started_at: cli::process_start(pid) }.into()]))
 }
 
 struct Client {
@@ -168,10 +168,19 @@ async fn shares_one_process_between_sessions_and_restarts_it() {
     assert_ne!(fresh["pid"], again["pid"]);
     assert_eq!(hub.instance_count().await, 1, "the instance with the old key stops at once");
 
+    let running = cli::identify_processes([fresh["pid"].as_u64().unwrap() as u32]);
+    assert_eq!(running.len(), 1);
     rotated.registration.as_ref().unwrap().revoker().revoke().await;
     let refused = a.call(json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "x" } })).await;
     assert_eq!(refused["error"]["code"], OUTSIDE_RUN, "{refused}");
     assert_eq!(hub.instance_count().await, 0, "a revoked key stops its servers");
+    for _ in 0..40 {
+        if !running[0].still_matches() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!running[0].still_matches(), "the server process is gone too");
     drop(rotated);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -398,10 +407,8 @@ async fn live_hub_memory() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     let roots: Vec<u32> = direct.iter().filter_map(|(child, _, _)| child.id()).collect();
     let (before_count, before_rss) = tree_usage(&roots);
-    for (child, _, _) in &mut direct {
-        let _ = child.kill().await;
-    }
-    cli::kill_process_trees(roots).await;
+    let held: Vec<cli::ProcessRoot> = direct.iter().filter_map(|(child, _, _)| cli::ProcessRoot::of(child)).collect();
+    cli::kill_process_trees(&held).await;
     drop(direct);
     tokio::time::sleep(Duration::from_secs(2)).await;
 
