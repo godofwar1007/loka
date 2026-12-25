@@ -25,7 +25,8 @@ use windows_sys::Win32::System::SystemInformation::{
     ComputerNameDnsHostname, GetComputerNameExW, GetSystemDirectoryW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessHandleCount, GetProcessTimes, OpenProcessToken,
+    GetCurrentProcess, GetProcessHandleCount, GetProcessTimes, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 fn encode_wide_null(value: &OsStr) -> Option<Vec<u16>> {
@@ -231,8 +232,21 @@ pub(super) fn sid_to_string(sid: PSID) -> std::io::Result<String> {
 }
 
 pub(super) fn current_user_sid() -> std::io::Result<String> {
+    user_sid_of(unsafe { GetCurrentProcess() })
+}
+
+pub(super) fn process_user_sid(pid: u32) -> std::io::Result<String> {
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let process = WinHandle(raw);
+    user_sid_of(process.0)
+}
+
+fn user_sid_of(process: HANDLE) -> std::io::Result<String> {
     let mut raw_token: HANDLE = std::ptr::null_mut();
-    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
+    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw_token) };
     if opened == 0 {
         return Err(std::io::Error::last_os_error());
     }

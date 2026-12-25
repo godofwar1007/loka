@@ -25,11 +25,13 @@ use windows_sys::Win32::Storage::FileSystem::{
     SECURITY_IDENTIFICATION, SetFileInformationByHandle, WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE};
+use windows_sys::Win32::System::Pipes::{
+    CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+};
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
 
 use crate::platform::windows::{
-    LocalAllocGuard, current_user_sid, private_file_sddl, security_descriptor_from_sddl, sid_to_string,
+    LocalAllocGuard, current_user_sid, private_file_sddl, process_user_sid, security_descriptor_from_sddl, sid_to_string,
 };
 use crate::platform::write_private_file;
 
@@ -204,7 +206,8 @@ impl IpcListener {
         let server = std::mem::replace(&mut *waiting, next);
         connected?;
         let server = server.ok_or(io::ErrorKind::NotConnected)?;
-        Ok((IpcStream { pipe: Pipe::Server(server) }, ()))
+        let peer = PeerCred { pid: client_pid(&server) };
+        Ok((IpcStream { pipe: Pipe::Server(server), peer }, ()))
     }
 }
 
@@ -220,9 +223,36 @@ enum Pipe {
     Client(NamedPipeClient),
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct PeerCred {
+    pid: Option<i32>,
+}
+
+impl PeerCred {
+    pub fn pid(&self) -> Option<i32> {
+        self.pid
+    }
+}
+
+fn client_pid(server: &NamedPipeServer) -> Option<i32> {
+    let mut pid = 0;
+    let ok = unsafe { GetNamedPipeClientProcessId(server.as_raw_handle(), &mut pid) };
+    if ok == 0 {
+        return None;
+    }
+    i32::try_from(pid).ok().filter(|pid| *pid != 0)
+}
+
+pub fn is_same_user(stream: &IpcStream) -> io::Result<bool> {
+    let us = current_user_sid()?;
+    let peer = stream.peer.pid.and_then(|pid| process_user_sid(pid as u32).ok());
+    Ok(peer.is_some_and(|peer| peer == us))
+}
+
 #[derive(Debug)]
 pub struct IpcStream {
     pipe: Pipe,
+    peer: PeerCred,
 }
 
 impl IpcStream {
@@ -232,10 +262,14 @@ impl IpcStream {
         loop {
             let attempt = ClientOptions::new().security_qos_flags(SECURITY_IDENTIFICATION).open(&name);
             if let Some(client) = opened(attempt)? {
-                return Ok(Self { pipe: Pipe::Client(client) });
+                return Ok(Self { pipe: Pipe::Client(client), peer: PeerCred { pid: None } });
             }
             tokio::time::sleep(busy_wait(started)?).await;
         }
+    }
+
+    pub fn peer_cred(&self) -> io::Result<PeerCred> {
+        Ok(self.peer)
     }
 
     pub fn split(&mut self) -> (ReadHalf<&mut Self>, WriteHalf<&mut Self>) {

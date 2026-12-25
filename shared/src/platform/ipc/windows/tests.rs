@@ -17,6 +17,7 @@ const ROLE: &str = "LOKA_IPC_ROLE";
 const ROLE_PATH: &str = "LOKA_IPC_PATH";
 const EXIT_RUNS: &str = "LOKA_IPC_EXIT_RUNS";
 const BIG: usize = 5 * 1024 * 1024;
+const NO_SUCH_PROCESS: u32 = 0x7fff_fffc;
 
 static HEAVY: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
@@ -105,6 +106,16 @@ fn second_process() {
             "hold the name" => {
                 let _held = step("create", create_instance(&path.to_string_lossy(), true));
                 tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            "ask for my pid" => {
+                let own = std::process::id().to_string();
+                let mut stream = step("connect", IpcStream::connect(&path).await);
+                assert_eq!(step("ask", ask(&mut stream, "who am I").await), own);
+                let mut stream = step("connect", SyncIpcStream::connect(&path));
+                step("write", stream.write_all(b"who am I\n"));
+                let mut told = String::new();
+                step("read", stream.read_to_string(&mut told));
+                assert_eq!(told.trim_end(), own);
             }
             "time out" => time_out_and_go_on(&path),
             "sleep" => tokio::time::sleep(Duration::from_secs(60)).await,
@@ -500,6 +511,51 @@ async fn a_server_can_only_identify_the_client() {
     let mut client = SyncIpcStream::connect(folder.socket()).unwrap();
     client.write_all(b"a").unwrap();
     assert_only_identified(&listener).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_server_sees_the_exact_process_and_user_of_each_client() {
+    let folder = Folder::new();
+    let listener = IpcListener::bind(folder.socket()).unwrap();
+    let mut second = Second::start("ask for my pid", &folder.socket());
+    for _ in 0..2 {
+        let (mut stream, _) = soon("accept", listener.accept()).await.unwrap();
+        let pid = stream.peer_cred().unwrap().pid().unwrap();
+        assert_eq!(pid as u32, second.0.id());
+        assert_ne!(pid as u32, std::process::id());
+        assert!(is_same_user(&stream).unwrap());
+        let (reader, mut writer) = stream.split();
+        BufReader::new(reader).read_line(&mut String::new()).await.unwrap();
+        writer.write_all(format!("{pid}\n").as_bytes()).await.unwrap();
+    }
+    let (code, said) = second.wait();
+    assert_eq!(code, Some(0), "{said}");
+}
+
+#[tokio::test]
+async fn an_unknown_or_different_user_is_not_the_same_user() {
+    let folder = Folder::new();
+    let listener = IpcListener::bind(folder.socket()).unwrap();
+    let client = IpcStream::connect(folder.socket()).await.unwrap();
+    assert_eq!(client.peer_cred().unwrap().pid(), None);
+    assert!(!is_same_user(&client).unwrap());
+
+    let (mut served, _) = listener.accept().await.unwrap();
+    assert!(is_same_user(&served).unwrap());
+    let us = current_user_sid().unwrap();
+    let others: Vec<u32> = crate::platform::process::process_parents()
+        .await
+        .unwrap()
+        .into_keys()
+        .filter(|pid| process_user_sid(*pid).is_ok_and(|user| user != us))
+        .collect();
+    println!("{} running processes of other users can be checked", others.len());
+    for pid in others.into_iter().chain([4, NO_SUCH_PROCESS]) {
+        served.peer.pid = Some(pid as i32);
+        assert!(!is_same_user(&served).unwrap(), "process {pid}");
+    }
+    served.peer.pid = None;
+    assert!(!is_same_user(&served).unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

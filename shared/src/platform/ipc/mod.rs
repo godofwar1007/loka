@@ -12,6 +12,7 @@ pub use unix::{
 };
 #[cfg(windows)]
 pub use windows::{
+    is_same_user,
     IpcListener,
     IpcStream,
     SyncIpcStream,
