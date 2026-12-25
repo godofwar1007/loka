@@ -1,7 +1,7 @@
 use super::gateway::{Gateway, Step};
 use anyhow::{bail, Context, Result};
+use loka_shared::platform::ipc::SyncIpcStream;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -10,7 +10,7 @@ pub fn run(args: &[String]) -> Result<()> {
         [flag, socket, name, tools, mode] if flag == "--hub" && tools == "--tools" && mode == "index" => (socket.clone(), name.clone(), true),
         _ => bail!("usage: loka-agent mcp-shim --hub <socket> <server> [--tools index]"),
     };
-    let stream = UnixStream::connect(&socket).with_context(|| format!("the MCP hub at {socket} is not running"))?;
+    let stream = SyncIpcStream::connect(&socket).with_context(|| format!("the MCP hub at {socket} is not running"))?;
     let mut writer = stream.try_clone()?;
     writer.write_all(format!("{}\n", serde_json::json!({ "server": name })).as_bytes())?;
     let out = Arc::new(Mutex::new(std::io::stdout()));
@@ -23,7 +23,7 @@ fn emit<W: Write>(out: &Mutex<W>, bytes: &[u8]) -> std::io::Result<()> {
     out.flush()
 }
 
-pub(crate) fn relay<R: Read, W: Write + Send + 'static>(hub: UnixStream, mut input: R, out: Arc<Mutex<W>>, gateway: Option<Gateway>) -> Result<()> {
+pub(crate) fn relay<R: Read, W: Write + Send + 'static>(hub: SyncIpcStream, mut input: R, out: Arc<Mutex<W>>, gateway: Option<Gateway>) -> Result<()> {
     let mut writer = hub.try_clone()?;
     let reader = hub.try_clone()?;
     let gateway = gateway.map(|gateway| Arc::new(Mutex::new(gateway)));
@@ -120,8 +120,8 @@ mod tests {
 
     #[test]
     fn an_indexed_shim_answers_find_tools_while_the_hub_side_is_idle() {
-        let (hub_side, test_hub) = UnixStream::pair().unwrap();
-        let (client_input, mut test_client) = UnixStream::pair().unwrap();
+        let (hub_side, test_hub) = SyncIpcStream::pair().unwrap();
+        let (client_input, mut test_client) = SyncIpcStream::pair().unwrap();
         let sink = Sink::default();
         let out = Arc::new(Mutex::new(sink.clone()));
         let shim = std::thread::spawn(move || relay(hub_side, client_input, out, Some(Gateway::new("fake"))));
@@ -156,8 +156,8 @@ mod tests {
 
     #[test]
     fn a_plain_shim_still_copies_both_directions() {
-        let (hub_side, test_hub) = UnixStream::pair().unwrap();
-        let (client_input, mut test_client) = UnixStream::pair().unwrap();
+        let (hub_side, test_hub) = SyncIpcStream::pair().unwrap();
+        let (client_input, mut test_client) = SyncIpcStream::pair().unwrap();
         let sink = Sink::default();
         let out = Arc::new(Mutex::new(sink.clone()));
         let shim = std::thread::spawn(move || relay(hub_side, client_input, out, None));

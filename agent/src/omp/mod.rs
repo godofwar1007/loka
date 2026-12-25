@@ -260,10 +260,9 @@ fn local_auth_models_for(
         gateway: scoped,
     }))
 }
-fn announce_omp_spawn(events: Option<&crate::cli::EventSender>, child: &tokio::process::Child) -> Result<()> {
+fn announce_omp_spawn(events: Option<&crate::cli::EventSender>, child: &tokio::process::Child) -> Result<Option<crate::cli::ProcessRoot>> {
     crate::key_proxy::admit_scoped(child.id().context("omp process did not start")?)?;
-    announce_spawn(events, child);
-    Ok(())
+    Ok(announce_spawn(events, child))
 }
 
 pub fn state_dir() -> PathBuf {
@@ -2133,7 +2132,7 @@ async fn spawn_rpc_once(program: &str, opts: &CliOptions<'_>, sessions: PathBuf,
     let mut child = cmd
         .spawn()
         .context("Failed to spawn omp CLI. Install it with: bun install -g @oh-my-pi/pi-coding-agent")?;
-    announce_omp_spawn(opts.event_tx.as_ref(), &child)?;
+    let root = announce_omp_spawn(opts.event_tx.as_ref(), &child)?;
     let stderr = stderr_tail(child.stderr.take(), opts.redactor());
     let mut stdin = child.stdin.take().context("omp stdin missing")?;
     let mut lines = BufReader::new(child.stdout.take().context("omp stdout missing")?).lines();
@@ -2173,7 +2172,7 @@ async fn spawn_rpc_once(program: &str, opts: &CliOptions<'_>, sessions: PathBuf,
         }
     }
     let saved = opts.resume && !opts.fork && session_id.as_deref().is_some_and(|sid| opts.session_id == Some(sid));
-    Ok(Ok(WarmOmp { child, stdin, lines, stderr, session_id, saved, sent: 0, _run_dir: run_dir }))
+    Ok(Ok(WarmOmp { child, root, stdin, lines, stderr, session_id, saved, sent: 0, _run_dir: run_dir }))
 }
 
 async fn spawn_rpc_checked_with_program(program: &str, opts: &CliOptions<'_>, sessions: PathBuf, label: &str) -> Result<WarmOmp> {
@@ -2221,6 +2220,7 @@ async fn run_steerable(opts: &CliOptions<'_>, mut steer: Option<crate::cli::Stee
 
 pub(crate) struct WarmOmp {
     child: tokio::process::Child,
+    root: Option<crate::cli::ProcessRoot>,
     stdin: tokio::process::ChildStdin,
     lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     stderr: std::sync::Arc<std::sync::Mutex<String>>,
@@ -2235,8 +2235,8 @@ impl WarmOmp {
         spawn_rpc_checked_with_program("omp", opts, state_dir().join("sessions"), "Starting warm omp session").await
     }
 
-    pub(crate) fn pid(&self) -> Option<u32> {
-        self.child.id()
+    pub(crate) fn root(&self) -> Option<crate::cli::ProcessRoot> {
+        self.root.clone()
     }
 
     pub(crate) fn alive(&mut self) -> bool {
@@ -2285,6 +2285,7 @@ impl WarmOmp {
     pub(crate) async fn shutdown(mut self) {
         crate::cli::shutdown_child_tree(
             &mut self.child,
+            self.root.as_ref(),
             self.stdin,
             std::time::Duration::from_secs(3),
             "warm omp session",

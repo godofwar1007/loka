@@ -1,0 +1,671 @@
+use std::ffi::{OsStr, OsString};
+use std::io::Write;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use uuid::Uuid;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_SHARING_VIOLATION, FILETIME, GENERIC_WRITE,
+    HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfoEx, GetDiskFreeSpaceExW, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
+};
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::SystemInformation::{
+    ComputerNameDnsHostname, GetComputerNameExW, GetSystemDirectoryW,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessHandleCount, GetProcessTimes, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+
+fn encode_wide_null(value: &OsStr) -> Option<Vec<u16>> {
+    let mut wide: Vec<u16> = value.encode_wide().collect();
+    if wide.contains(&0) {
+        return None;
+    }
+    wide.push(0);
+    Some(wide)
+}
+
+pub fn disk_space(path: &Path) -> Option<(f64, f64)> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let target = if canonical.is_file() {
+        canonical.parent()?
+    } else {
+        canonical.as_path()
+    };
+    let wide = encode_wide_null(target.as_os_str())?;
+    let mut free_available: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_available, &mut total_bytes, std::ptr::null_mut()) };
+    (ok != 0).then_some((free_available as f64, total_bytes as f64))
+}
+
+pub fn raise_open_files() -> Option<u64> {
+    None
+}
+
+pub fn hide_process_memory() -> bool {
+    true
+}
+
+pub fn open_files() -> Option<usize> {
+    let mut count: u32 = 0;
+    let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+    (ok != 0).then_some(count as usize)
+}
+
+pub fn host_name() -> Option<String> {
+    let mut size: u32 = 0;
+    unsafe {
+        GetComputerNameExW(ComputerNameDnsHostname, std::ptr::null_mut(), &mut size);
+    }
+    if size > 0 {
+        let mut buffer = vec![0u16; size as usize];
+        let ok = unsafe { GetComputerNameExW(ComputerNameDnsHostname, buffer.as_mut_ptr(), &mut size) };
+        if ok != 0 {
+            let len = (size as usize).min(buffer.len());
+            let decoded = String::from_utf16_lossy(&buffer[..len]);
+            let name = decoded.trim_end_matches('\0');
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    std::env::var("COMPUTERNAME").ok().filter(|name| !name.is_empty())
+}
+
+fn filetime_ticks(time: FILETIME) -> u64 {
+    ((time.dwHighDateTime as u64) << 32) | (time.dwLowDateTime as u64)
+}
+
+pub fn process_cpu_seconds() -> Option<f64> {
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut created = zero;
+    let mut exited = zero;
+    let mut kernel = zero;
+    let mut user = zero;
+    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
+    (ok != 0).then(|| filetime_ticks(kernel).saturating_add(filetime_ticks(user)) as f64 / 1e7)
+}
+
+pub fn resident_bytes() -> Option<u64> {
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    (ok != 0).then_some(counters.WorkingSetSize as u64)
+}
+
+fn windows_system_dir() -> Option<PathBuf> {
+    let size = unsafe { GetSystemDirectoryW(std::ptr::null_mut(), 0) };
+    if size == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; size as usize];
+    let written = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), size) };
+    if written == 0 || written >= size {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&buffer[..written as usize])))
+}
+
+fn resolve_login_shell(path_env: Option<&OsStr>, system_root: Option<&OsStr>, comspec: Option<&OsStr>) -> String {
+    if let Some(paths) = path_env {
+        if let Some(pwsh) = std::env::split_paths(paths)
+            .filter(|dir| !dir.as_os_str().is_empty() && dir.is_absolute())
+            .map(|dir| dir.join("pwsh.exe"))
+            .find(|path| path.is_file())
+        {
+            return pwsh.to_string_lossy().into_owned();
+        }
+    }
+    let valid_root = system_root
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    if let Some(root) = &valid_root {
+        let powershell = root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        if powershell.is_file() {
+            return powershell.to_string_lossy().into_owned();
+        }
+    }
+    if let Some(comspec) = comspec
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_file())
+    {
+        return comspec.to_string_lossy().into_owned();
+    }
+    if let Some(root) = &valid_root {
+        let cmd = root.join(r"System32\cmd.exe");
+        if cmd.is_file() {
+            return cmd.to_string_lossy().into_owned();
+        }
+    }
+    let system_dir = windows_system_dir().unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"));
+    let powershell = system_dir.join(r"WindowsPowerShell\v1.0\powershell.exe");
+    if powershell.is_file() {
+        return powershell.to_string_lossy().into_owned();
+    }
+    system_dir.join("cmd.exe").to_string_lossy().into_owned()
+}
+
+pub fn login_shell() -> String {
+    resolve_login_shell(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("SystemRoot").as_deref(),
+        std::env::var_os("COMSPEC").as_deref(),
+    )
+}
+
+pub fn account_shell() -> Option<String> {
+    None
+}
+
+struct WinHandle(HANDLE);
+
+impl Drop for WinHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub(super) struct LocalAllocGuard(pub(super) *mut core::ffi::c_void);
+
+impl Drop for LocalAllocGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+    let mut len = 0usize;
+    while *ptr.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+}
+
+pub(super) fn sid_to_string(sid: PSID) -> std::io::Result<String> {
+    let mut text: *mut u16 = std::ptr::null_mut();
+    let converted = unsafe { ConvertSidToStringSidW(sid, &mut text) };
+    if converted == 0 || text.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _text_guard = LocalAllocGuard(text.cast());
+    Ok(unsafe { wide_ptr_to_string(text) })
+}
+
+pub(super) fn current_user_sid() -> std::io::Result<String> {
+    user_sid_of(unsafe { GetCurrentProcess() })
+}
+
+pub(super) fn process_user_sid(pid: u32) -> std::io::Result<String> {
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let process = WinHandle(raw);
+    user_sid_of(process.0)
+}
+
+fn user_sid_of(process: HANDLE) -> std::io::Result<String> {
+    let mut raw_token: HANDLE = std::ptr::null_mut();
+    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw_token) };
+    if opened == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let token = WinHandle(raw_token);
+    let mut byte_len: u32 = 0;
+    let probe = unsafe { GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut byte_len) };
+    if probe != 0 || byte_len < std::mem::size_of::<TOKEN_USER>() as u32 {
+        return Err(std::io::Error::other("unexpected token user length"));
+    }
+    let probe_err = std::io::Error::last_os_error();
+    if probe_err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+        return Err(probe_err);
+    }
+    let word_count = (byte_len as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut buffer = vec![0usize; word_count];
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            byte_len,
+            &mut byte_len,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let token_user = unsafe { &*(buffer.as_ptr().cast::<TOKEN_USER>()) };
+    if token_user.User.Sid.is_null() {
+        return Err(std::io::Error::other("missing token user SID"));
+    }
+    sid_to_string(token_user.User.Sid)
+}
+
+fn private_file_aces() -> std::io::Result<String> {
+    let sid = current_user_sid()?;
+    Ok(format!("(A;;FA;;;{sid})(A;;FA;;;SY)"))
+}
+
+pub(super) fn private_file_sddl() -> std::io::Result<String> {
+    Ok(format!("D:P{}", private_file_aces()?))
+}
+
+pub(super) fn security_descriptor_from_sddl(sddl: &str) -> std::io::Result<LocalAllocGuard> {
+    let wide = encode_wide_null(OsStr::new(sddl))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid SDDL"))?;
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if converted == 0 || descriptor.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(LocalAllocGuard(descriptor))
+}
+
+const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
+const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
+const RENAME_MAX_ATTEMPTS: usize = 10;
+
+fn temp_sibling_path(path: &Path) -> std::io::Result<PathBuf> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name"))?;
+    let parent_dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp_name = OsString::from(".");
+    temp_name.push(file_name);
+    temp_name.push(format!(".tmp-{}", Uuid::new_v4().simple()));
+    Ok(parent_dir.join(temp_name))
+}
+
+fn is_transient_rename_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(code) if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_SHARING_VIOLATION as i32
+    )
+}
+
+fn target_refuses_overwrite(target: &Path) -> bool {
+    std::fs::metadata(target).is_ok_and(|meta| meta.is_dir() || meta.permissions().readonly())
+}
+
+fn rename_backoff(attempt: usize) -> Duration {
+    Duration::from_millis((5 * (attempt as u64 + 1)).min(25))
+}
+
+fn rename_posix_on_handle(handle: HANDLE, target_wide_without_nul: &[u16]) -> std::io::Result<()> {
+    let header_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let name_bytes = target_wide_without_nul
+        .len()
+        .checked_mul(std::mem::size_of::<u16>())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "target path too long"))?;
+    let total_bytes = (header_offset + (target_wide_without_nul.len() + 1) * std::mem::size_of::<u16>())
+        .max(std::mem::size_of::<FILE_RENAME_INFO>());
+    let total_bytes_u32 = u32::try_from(total_bytes)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "rename buffer too large"))?;
+    let words = total_bytes.div_ceil(std::mem::size_of::<usize>());
+    let mut buffer = vec![0usize; words];
+    let info = unsafe { &mut *(buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>()) };
+    info.Anonymous = FILE_RENAME_INFO_0 {
+        Flags: FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS,
+    };
+    info.RootDirectory = std::ptr::null_mut();
+    info.FileNameLength = name_bytes;
+    let dst = unsafe { (buffer.as_mut_ptr().cast::<u8>()).add(header_offset).cast::<u16>() };
+    unsafe {
+        std::ptr::copy_nonoverlapping(target_wide_without_nul.as_ptr(), dst, target_wide_without_nul.len());
+        *dst.add(target_wide_without_nul.len()) = 0;
+    }
+    let ok = unsafe { SetFileInformationByHandle(handle, FileRenameInfoEx, buffer.as_ptr().cast(), total_bytes_u32) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name"))?;
+    if encode_wide_null(path.as_os_str()).is_none() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid target path"));
+    }
+    let parent_raw = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent_raw.as_os_str().is_empty() && parent_raw != Path::new(".") {
+        std::fs::create_dir_all(parent_raw)?;
+    }
+    let canonical_parent = std::fs::canonicalize(parent_raw)?;
+    let target_path = canonical_parent.join(file_name);
+    let temp_path = temp_sibling_path(&target_path)?;
+    let temp_wide = encode_wide_null(temp_path.as_os_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid temp path"))?;
+    let target_wide = encode_wide_null(target_path.as_os_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid target path"))?;
+    let target_wide_no_nul = &target_wide[..target_wide.len() - 1];
+    let sddl = private_file_sddl()?;
+    let descriptor = security_descriptor_from_sddl(&sddl)?;
+    let security_attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: 0,
+    };
+    let handle = unsafe {
+        CreateFileW(
+            temp_wide.as_ptr(),
+            GENERIC_WRITE | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &security_attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut temp_guard = TempFileGuard(Some(temp_path));
+    let mut renamed = false;
+    {
+        let mut file = unsafe { std::fs::File::from_raw_handle(handle) };
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        for attempt in 0..RENAME_MAX_ATTEMPTS {
+            match rename_posix_on_handle(file.as_raw_handle() as HANDLE, target_wide_no_nul) {
+                Ok(()) => {
+                    renamed = true;
+                    break;
+                }
+                Err(err) => {
+                    if target_refuses_overwrite(&target_path) {
+                        return Err(err);
+                    }
+                    if is_transient_rename_error(&err) && attempt + 1 < RENAME_MAX_ATTEMPTS {
+                        std::thread::sleep(rename_backoff(attempt));
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if !renamed {
+        let mut last_err = None;
+        for attempt in 0..RENAME_MAX_ATTEMPTS {
+            let moved = unsafe {
+                MoveFileExW(
+                    temp_wide.as_ptr(),
+                    target_wide.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if moved != 0 {
+                renamed = true;
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if target_refuses_overwrite(&target_path) {
+                return Err(err);
+            }
+            let retry = is_transient_rename_error(&err) && attempt + 1 < RENAME_MAX_ATTEMPTS;
+            last_err = Some(err);
+            if retry {
+                std::thread::sleep(rename_backoff(attempt));
+                continue;
+            }
+            break;
+        }
+        if !renamed {
+            return Err(last_err.unwrap_or_else(std::io::Error::last_os_error));
+        }
+    }
+    temp_guard.disarm();
+    Ok(())
+}
+
+#[cfg(test)]
+fn dacl_sddl_from_descriptor(descriptor: PSECURITY_DESCRIPTOR) -> std::io::Result<String> {
+    use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+
+    let mut sddl_ptr: *mut u16 = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut sddl_ptr,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sddl_ptr.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _sddl_guard = LocalAllocGuard(sddl_ptr.cast());
+    Ok(unsafe { wide_ptr_to_string(sddl_ptr) })
+}
+
+#[cfg(test)]
+pub(crate) fn file_dacl_sddl(path: &Path) -> std::io::Result<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+
+    let canonical = std::fs::canonicalize(path)?;
+    let file = std::fs::OpenOptions::new().access_mode(READ_CONTROL).open(&canonical)?;
+    handle_dacl_sddl(&file)
+}
+
+#[cfg(test)]
+pub(crate) fn handle_dacl_sddl(object: &impl AsRawHandle) -> std::io::Result<String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            object.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != ERROR_SUCCESS || descriptor.is_null() {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    let _descriptor_guard = LocalAllocGuard(descriptor);
+    dacl_sddl_from_descriptor(descriptor)
+}
+
+#[cfg(test)]
+pub(crate) fn is_exact_private_dacl_sddl(actual: &str) -> std::io::Result<bool> {
+    let expected = private_file_sddl()?;
+    let descriptor = security_descriptor_from_sddl(&expected)?;
+    let canonical = dacl_sddl_from_descriptor(descriptor.0)?.to_ascii_uppercase();
+    let aces = canonical
+        .strip_prefix("D:P")
+        .ok_or_else(|| std::io::Error::other(format!("unexpected canonical SDDL: {canonical}")))?;
+    let normalized = actual.to_ascii_uppercase();
+    Ok(normalized == format!("D:P{aces}") || normalized == format!("D:PAI{aces}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Component;
+    use uuid::Uuid;
+
+    fn relative_path_from(base: &Path, target: &Path) -> Option<PathBuf> {
+        let base_components: Vec<Component<'_>> = base.components().collect();
+        let target_components: Vec<Component<'_>> = target.components().collect();
+        if base_components.first() != target_components.first() {
+            return None;
+        }
+        let shared = base_components
+            .iter()
+            .zip(target_components.iter())
+            .take_while(|(left, right)| left == right)
+            .count();
+        let mut relative = PathBuf::new();
+        for component in &base_components[shared..] {
+            if matches!(component, Component::Normal(_)) {
+                relative.push("..");
+            }
+        }
+        for component in &target_components[shared..] {
+            relative.push(component.as_os_str());
+        }
+        (!relative.is_absolute()).then_some(relative)
+    }
+
+    #[test]
+    fn resolve_login_shell_rejects_relative_paths_and_follows_fallback_order() {
+        let root = std::env::temp_dir().join(format!("loka-shell-{}", Uuid::new_v4().simple()));
+        let planted_dir = root.join("planted");
+        let planted_pwsh = planted_dir.join("pwsh.exe");
+        let win_with_ps = root.join("win-with-ps");
+        let fake_ps = win_with_ps.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let win_with_cmd = root.join("win-with-cmd");
+        let fake_cmd = win_with_cmd.join(r"System32\cmd.exe");
+        let custom_comspec = root.join("custom-cmd.exe");
+
+        std::fs::create_dir_all(&planted_dir).unwrap();
+        std::fs::write(&planted_pwsh, b"").unwrap();
+        std::fs::create_dir_all(fake_ps.parent().unwrap()).unwrap();
+        std::fs::write(&fake_ps, b"").unwrap();
+        std::fs::create_dir_all(fake_cmd.parent().unwrap()).unwrap();
+        std::fs::write(&fake_cmd, b"").unwrap();
+        std::fs::write(&custom_comspec, b"").unwrap();
+
+        let cwd = std::env::current_dir().unwrap();
+        let mut unsafe_segments = vec![PathBuf::from(""), PathBuf::from(".")];
+        if let Some(rel_planted) = relative_path_from(&cwd, &planted_dir) {
+            assert!(rel_planted.join("pwsh.exe").is_file());
+            unsafe_segments.push(rel_planted);
+        }
+        let unsafe_path = std::env::join_paths(&unsafe_segments).unwrap();
+        let chosen_ignoring_relative_path = resolve_login_shell(
+            Some(unsafe_path.as_os_str()),
+            Some(win_with_ps.as_os_str()),
+            Some(custom_comspec.as_os_str()),
+        );
+        assert_eq!(chosen_ignoring_relative_path, fake_ps.to_string_lossy());
+
+        let mut mixed_segments = unsafe_segments.clone();
+        mixed_segments.push(planted_dir.clone());
+        let mixed_path = std::env::join_paths(&mixed_segments).unwrap();
+        let chosen_pwsh = resolve_login_shell(
+            Some(mixed_path.as_os_str()),
+            Some(win_with_ps.as_os_str()),
+            Some(custom_comspec.as_os_str()),
+        );
+        assert_eq!(chosen_pwsh, planted_pwsh.to_string_lossy());
+
+        let chosen_ps = resolve_login_shell(
+            None,
+            Some(win_with_ps.as_os_str()),
+            Some(custom_comspec.as_os_str()),
+        );
+        assert_eq!(chosen_ps, fake_ps.to_string_lossy());
+
+        let chosen_comspec = resolve_login_shell(
+            None,
+            Some(win_with_cmd.as_os_str()),
+            Some(custom_comspec.as_os_str()),
+        );
+        assert_eq!(chosen_comspec, custom_comspec.to_string_lossy());
+
+        let relative_comspec = relative_path_from(&cwd, &custom_comspec).unwrap_or_else(|| PathBuf::from(r"relative\cmd.exe"));
+        let chosen_cmd_ignoring_relative_comspec = resolve_login_shell(
+            None,
+            Some(win_with_cmd.as_os_str()),
+            Some(relative_comspec.as_os_str()),
+        );
+        assert_eq!(chosen_cmd_ignoring_relative_comspec, fake_cmd.to_string_lossy());
+
+        let chosen_cmd = resolve_login_shell(None, Some(win_with_cmd.as_os_str()), None);
+        assert_eq!(chosen_cmd, fake_cmd.to_string_lossy());
+
+        let bogus_root = root.join("nonexistent-windows");
+        let chosen_from_bogus_sysroot = resolve_login_shell(None, Some(bogus_root.as_os_str()), None);
+        assert!(Path::new(&chosen_from_bogus_sysroot).is_file(), "expected existing fallback shell: {chosen_from_bogus_sysroot}");
+
+        let chosen_ignoring_relative_sysroot = resolve_login_shell(None, Some(OsStr::new(r"relative\Windows")), None);
+        assert!(Path::new(&chosen_ignoring_relative_sysroot).is_file(), "expected existing fallback shell: {chosen_ignoring_relative_sysroot}");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn temp_sibling_path_handles_bare_filenames_and_rejects_missing_file_names() {
+        let bare = temp_sibling_path(Path::new("secret.key")).unwrap();
+        assert_eq!(bare.parent(), Some(Path::new(".")));
+        let bare_name = bare.file_name().unwrap().to_string_lossy();
+        assert!(bare_name.starts_with(".secret.key.tmp-"), "unexpected temp name: {bare_name}");
+
+        let nested = temp_sibling_path(Path::new(r"nested\secret.key")).unwrap();
+        assert_eq!(nested.parent(), Some(Path::new("nested")));
+        let nested_name = nested.file_name().unwrap().to_string_lossy();
+        assert!(nested_name.starts_with(".secret.key.tmp-"), "unexpected temp name: {nested_name}");
+
+        for invalid in [Path::new(""), Path::new(r"C:\"), Path::new("."), Path::new("..")] {
+            let err = temp_sibling_path(invalid).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "expected InvalidInput for {:?}", invalid);
+        }
+    }
+}

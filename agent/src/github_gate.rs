@@ -37,7 +37,7 @@ const OUTSIDE_FILES: &str = "Files given to gh must be inside the quest folder o
 const NO_PULL: &str = "git pull is not available here: run git fetch, then git merge or git rebase.";
 const STOPPED: &str = "Loka stopped this run or handed its work to another attempt, so it can no longer push or use GitHub. Stop working and end your turn.";
 
-type Pids = Arc<Mutex<Vec<(u32, Option<u64>)>>>;
+type Pids = Arc<Mutex<Vec<crate::cli::ProcessRoot>>>;
 
 pub type LeaseCheck = Arc<dyn Fn(Uuid) -> BoxFuture<'static, Option<bool>> + Send + Sync>;
 pub type RepoCheck = Arc<dyn Fn(Uuid) -> BoxFuture<'static, Option<(String, Option<String>)>> + Send + Sync>;
@@ -128,8 +128,8 @@ impl Drop for OpenRun {
         RUNS.lock().unwrap().remove(&self.0);
     }
 }
-pub(crate) fn spawned_by(pids: &Mutex<Vec<(u32, Option<u64>)>>, pid: u32) -> bool {
-    pids.lock().unwrap().iter().any(|(spawned, started)| *spawned == pid && started.is_some() && crate::cli::process_start(pid) == *started)
+pub(crate) fn spawned_by(pids: &Mutex<Vec<crate::cli::ProcessRoot>>, pid: u32) -> bool {
+    pids.lock().unwrap().iter().any(|root| root.id.pid == pid && root.id.still_matches())
 }
 
 fn run_for_process(pid: u32) -> Option<(Grant, Fence)> {
@@ -2540,7 +2540,7 @@ mod tests {
         let lease = Uuid::new_v4();
         assert_eq!(grant_for_process(me), None);
         {
-            let _run = OpenRun::new(lease, grant.clone(), Arc::new(Mutex::new(vec![(me, crate::cli::process_start(me))])), None);
+            let _run = OpenRun::new(lease, grant.clone(), Arc::new(Mutex::new(vec![crate::cli::ProcessId { pid: me, started_at: crate::cli::process_start(me) }.into()])), None);
             assert_eq!(grant_for_process(me), Some(grant.clone()));
             let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
             assert_eq!(grant_for_process(child.id()), Some(grant.clone()), "a child of the run gets its grant");
@@ -2593,7 +2593,7 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let dir = base.canonicalize().unwrap();
         let grant = Grant { repo: None, workdir: dir.clone(), files: vec![dir.clone()], protected: words("main") };
-        let pids = Arc::new(Mutex::new(vec![(pid, crate::cli::process_start(pid))]));
+        let pids = Arc::new(Mutex::new(vec![crate::cli::ProcessId { pid, started_at: crate::cli::process_start(pid) }.into()]));
         let _run = OpenRun::new(lease, grant.clone(), pids, Some(Arc::new(|_| Box::pin(async { Some(false) }))))
             .with_repo_check(Arc::new(|_| Box::pin(async { Some((REPO.to_string(), Some("develop".to_string()))) })));
         let (initial, fence) = run_for_process(pid).unwrap();
@@ -2653,7 +2653,7 @@ mod tests {
         let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
         let pid = child.id();
         let grant = Grant { repo: None, workdir: work_real.clone(), files: vec![work_real.clone()], protected: words("main") };
-        let pids = Arc::new(Mutex::new(vec![(pid, crate::cli::process_start(pid))]));
+        let pids = Arc::new(Mutex::new(vec![crate::cli::ProcessId { pid, started_at: crate::cli::process_start(pid) }.into()]));
         let _run = OpenRun::new(lease, grant, pids, Some(Arc::new(|_| Box::pin(async { Some(false) }))))
             .with_repo_check(Arc::new(|_| Box::pin(async { Some((REPO.to_string(), Some("main".to_string()))) })));
         let (initial, fence) = run_for_process(pid).unwrap();

@@ -169,13 +169,10 @@ async fn run_command(mut cmd: Command, timeout: Duration, reported_timeout_secs:
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
+    let (mut child, tree_guard) = match loka_shared::platform::process::ProcessTreeGuard::spawn_tokio(&mut cmd) {
+        Ok(spawned) => spawned,
         Err(err) => return ScriptResult::failed(format!("could not start script: {err}")),
     };
-    let child_pid = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let out_task = tokio::spawn(async move {
@@ -195,12 +192,7 @@ async fn run_command(mut cmd: Command, timeout: Duration, reported_timeout_secs:
         Ok(Ok(status)) => (status.code().unwrap_or(-1), false, None),
         Ok(Err(err)) => (-1, false, Some(format!("script wait failed: {err}"))),
         Err(_) => {
-            #[cfg(unix)]
-            if let Some(pid) = child_pid {
-                unsafe {
-                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                }
-            }
+            tree_guard.terminate_force();
             let _ = child.kill().await;
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             (-1, true, Some(format!("script timed out after {reported_timeout_secs}s")))

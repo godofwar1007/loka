@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
-use crate::cli::job_command;
+use crate::cli::{ProcessRoot, job_command};
 
 const STANDARD_SHELL_DIRS: [&str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/bin", "/usr/bin"];
 
@@ -17,7 +17,7 @@ const FALLBACK_SHELLS: [&str; 3] = ["/bin/zsh", "/bin/bash", "/bin/sh"];
 const FALLBACK_SHELLS: [&str; 2] = ["/bin/bash", "/bin/sh"];
 
 pub struct RunningShell {
-    pub pid: u32,
+    pub root: Option<ProcessRoot>,
     receiver: mpsc::Receiver<Vec<u8>>,
     waiter: tokio::task::JoinHandle<Result<Option<i32>>>,
 }
@@ -149,7 +149,7 @@ pub fn spawn(cwd: &Path, command: &str, requested_shell: Option<&str>) -> Result
         .stderr(std::process::Stdio::piped())
         .spawn()
         .with_context(|| format!("failed to start {}", shell.display()))?;
-    let pid = child.id().context("shell process has no pid")?;
+    let root = ProcessRoot::of(&child);
     let (tx, receiver) = mpsc::channel::<Vec<u8>>(128);
     let mut pipes: Vec<Box<dyn tokio::io::AsyncRead + Unpin + Send>> = Vec::new();
     if let Some(stdout) = child.stdout.take() {
@@ -176,7 +176,7 @@ pub fn spawn(cwd: &Path, command: &str, requested_shell: Option<&str>) -> Result
         });
     }
     let waiter = tokio::spawn(async move { Ok(child.wait().await?.code()) });
-    Ok(RunningShell { pid, receiver, waiter })
+    Ok(RunningShell { root, receiver, waiter })
 }
 
 pub struct Tail {

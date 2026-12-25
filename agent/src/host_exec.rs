@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::github_gate::LeaseCheck;
 
-pub type Pids = Arc<Mutex<Vec<(u32, Option<u64>)>>>;
+pub type Pids = Arc<Mutex<Vec<crate::cli::ProcessRoot>>>;
 pub type Claim = Arc<dyn Fn(Uuid) -> BoxFuture<'static, Option<bool>> + Send + Sync>;
 pub type Refresh = Arc<dyn Fn(Uuid) -> BoxFuture<'static, Option<Vec<JobGrant>>> + Send + Sync>;
 const REFRESH_STALE: Duration = Duration::from_secs(5);
@@ -1154,7 +1154,7 @@ mod tests {
         std::fs::create_dir_all(&quest).unwrap();
         let request = |script: &str| Request { args: vec!["-c".into(), script.into()], cwd: quest.clone(), shell: "/bin/sh".into(), env: BTreeMap::from([("PATH".into(), "/evil".into())]) };
         assert_eq!(serve(std::process::id(), request("expr 1 + 1")).await, Reply::Local, "no run, nothing leaves the sandbox");
-        let pids: Pids = Arc::new(Mutex::new(vec![(std::process::id(), crate::cli::process_start(std::process::id()))]));
+        let pids: Pids = Arc::new(Mutex::new(vec![crate::cli::ProcessId { pid: std::process::id(), started_at: crate::cli::process_start(std::process::id()) }.into()]));
         let lease = Uuid::new_v4();
         let once = JobGrant { id: Uuid::new_v4(), words: words("expr 1 + 1"), once: true };
         let claimed: Arc<Mutex<Vec<Uuid>>> = Arc::default();
@@ -1192,7 +1192,7 @@ mod tests {
             shell: "/bin/sh".into(),
             env: BTreeMap::new(),
         };
-        let pids: Pids = Arc::new(Mutex::new(vec![(pid, crate::cli::process_start(pid))]));
+        let pids: Pids = Arc::new(Mutex::new(vec![crate::cli::ProcessId { pid, started_at: crate::cli::process_start(pid) }.into()]));
         let lease = Uuid::new_v4();
         let initial = JobGrant { id: Uuid::new_v4(), words: words("expr 1 + 1"), once: false };
         let widened = JobGrant { id: Uuid::new_v4(), words: words("expr 2 + 2"), once: false };

@@ -15,14 +15,7 @@ pub const SPACE_RETRY_SECONDS: i64 = 60;
 pub const LOW_DISK_BYTES: f64 = 5.0 * 1024.0 * 1024.0 * 1024.0;
 
 pub fn disk_space(path: &Path) -> Option<(f64, f64)> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(path.as_ptr(), &mut stats) } != 0 {
-        return None;
-    }
-    let block = stats.f_frsize as f64;
-    Some((stats.f_bavail as f64 * block, stats.f_blocks as f64 * block))
+    crate::platform::disk_space(path)
 }
 
 pub fn free_bytes(root: &Path) -> f64 {

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use futures_util::future::BoxFuture;
+use loka_shared::platform::ipc::{IpcListener, IpcStream, SyncIpcStream};
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
@@ -22,7 +23,7 @@ const MAX_REQUEST: u64 = 4 * 1024 * 1024;
 const HOST_WAIT: std::time::Duration = std::time::Duration::from_secs(11 * 60);
 const RULES_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
-pub type RulesPids = Arc<Mutex<Vec<(u32, Option<u64>)>>>;
+pub type RulesPids = Arc<Mutex<Vec<crate::cli::ProcessRoot>>>;
 pub type RulesRefresh = Arc<dyn Fn(Uuid) -> BoxFuture<'static, Option<loka_shared::command_rules::Policy>> + Send + Sync>;
 
 struct RulesRun {
@@ -123,7 +124,7 @@ pub async fn start(socket: PathBuf, shell_dir: PathBuf) -> Result<&'static CmdHu
         std::fs::create_dir_all(parent)?;
     }
     let _ = tokio::fs::remove_file(&socket).await;
-    let listener = tokio::net::UnixListener::bind(&socket).with_context(|| format!("could not open the command hub socket {}", socket.display()))?;
+    let listener = IpcListener::bind(&socket).with_context(|| format!("could not open the command hub socket {}", socket.display()))?;
     crate::cli::share_with_jobs(&socket, 0o666)?;
     #[cfg(unix)]
     std::fs::set_permissions(&shell_dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
@@ -218,7 +219,7 @@ impl CmdHub {
         &self.socket
     }
 
-    async fn answer(&self, mut stream: tokio::net::UnixStream) -> Result<()> {
+    async fn answer(&self, mut stream: IpcStream) -> Result<()> {
         let peer = stream.peer_cred().ok().and_then(|cred| cred.pid()).and_then(|pid| u32::try_from(pid).ok());
         let (reader, mut writer) = stream.split();
         let mut line = String::new();
@@ -333,7 +334,7 @@ fn placeholders_in(text: &str, found: &mut Vec<String>) {
 }
 
 fn resolve(socket: &str, wanted: &[String]) -> Option<Vec<(String, String)>> {
-    let mut stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
+    let mut stream = SyncIpcStream::connect(socket).ok()?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).ok()?;
     stream.write_all(format!("{}\n", json!({ "resolve": wanted })).as_bytes()).ok()?;
     let mut line = String::new();
@@ -435,7 +436,7 @@ extern "C" fn forward_signal(signal: libc::c_int) {
 }
 
 fn check_hub_rules(socket: &str, args: &[String]) -> Option<std::result::Result<(), String>> {
-    let mut stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
+    let mut stream = SyncIpcStream::connect(socket).ok()?;
     stream.set_read_timeout(Some(RULES_WAIT)).ok()?;
     let body = serde_json::to_string(&json!({ "check_rules": args })).ok()?;
     stream.write_all(format!("{body}\n").as_bytes()).ok()?;
@@ -490,7 +491,7 @@ fn run_on_host(socket: &str, real: &Path, args: &[String], pairs: &[(String, Str
         shell: real.to_path_buf(),
         env: std::env::vars().map(|(name, value)| (name, fill(&value, pairs))).collect(),
     };
-    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket) else {
+    let Ok(mut stream) = SyncIpcStream::connect(socket) else {
         return;
     };
     let Ok(body) = serde_json::to_string(&json!({ "exec": request })) else {
@@ -652,7 +653,7 @@ mod tests {
     async fn live_command_rules_refresh_allows_newly_widened_command_without_restart() {
         let lease = Uuid::new_v4();
         let me = std::process::id();
-        let pids = Arc::new(Mutex::new(vec![(me, crate::cli::process_start(me))]));
+        let pids = Arc::new(Mutex::new(vec![crate::cli::ProcessId { pid: me, started_at: crate::cli::process_start(me) }.into()]));
         let initial = loka_shared::command_rules::Policy {
             allow: vec![vec!["git".into(), "status".into()]],
             deny: Vec::new(),

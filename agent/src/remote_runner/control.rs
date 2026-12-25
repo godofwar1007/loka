@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use loka_shared::platform::ipc::{is_same_user, IpcListener, IpcStream, SyncIpcStream};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Notify};
@@ -191,7 +192,7 @@ pub(crate) fn start_in_dir(dir: PathBuf, handle: Arc<ControlHandle>) -> Result<C
     ensure_private_dir(&dir)?;
     let socket = dir.join(format!("{}.sock", handle.pid));
     let _ = std::fs::remove_file(&socket);
-    let listener = tokio::net::UnixListener::bind(&socket)
+    let listener = IpcListener::bind(&socket)
         .with_context(|| format!("could not open runner control socket {}", socket.display()))?;
     #[cfg(unix)]
     {
@@ -219,13 +220,9 @@ pub(crate) fn start_in_dir(dir: PathBuf, handle: Arc<ControlHandle>) -> Result<C
     Ok(ControlGuard { socket, task })
 }
 
-async fn answer(stream: tokio::net::UnixStream, handle: Arc<ControlHandle>) -> Result<()> {
-    #[cfg(unix)]
-    {
-        let cred = stream.peer_cred().context("runner control peer has no credentials")?;
-        if cred.uid() != unsafe { libc::geteuid() } {
-            anyhow::bail!("runner control peer uid mismatch");
-        }
+async fn answer(stream: IpcStream, handle: Arc<ControlHandle>) -> Result<()> {
+    if !is_same_user(&stream).context("runner control peer has no credentials")? {
+        anyhow::bail!("runner control peer uid mismatch");
     }
     let (reader, mut writer) = stream.into_split();
     let mut line = String::new();
@@ -276,24 +273,15 @@ pub(crate) fn query_worker_sync(socket: &Path) -> Option<WorkerStatus> {
 }
 
 pub(crate) fn send_control_sync(socket: &Path, op: &str) -> Option<WorkerStatus> {
-    #[cfg(unix)]
-    {
-        use std::io::{BufRead, BufReader as StdBufReader, Write};
-        use std::os::unix::net::UnixStream;
-        let mut stream = UnixStream::connect(socket).ok()?;
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-        let body = format!("{{\"op\":\"{op}\"}}\n");
-        stream.write_all(body.as_bytes()).ok()?;
-        let mut line = String::new();
-        StdBufReader::new(stream).read_line(&mut line).ok()?;
-        serde_json::from_str(line.trim()).ok()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (socket, op);
-        None
-    }
+    use std::io::{BufRead, BufReader as StdBufReader, Write};
+    let mut stream = SyncIpcStream::connect(socket).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let body = format!("{{\"op\":\"{op}\"}}\n");
+    stream.write_all(body.as_bytes()).ok()?;
+    let mut line = String::new();
+    StdBufReader::new(stream).read_line(&mut line).ok()?;
+    serde_json::from_str(line.trim()).ok()
 }
 
 #[cfg(test)]
