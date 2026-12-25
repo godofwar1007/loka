@@ -1057,7 +1057,7 @@ mod tests {
         }
     }
 
-    fn git_bash() -> Option<PathBuf> {
+    pub(super) fn git_bash() -> Option<PathBuf> {
         let path = std::env::var_os("PATH")?;
         std::env::split_paths(&path)
             .filter(|dir| dir.join("git.exe").is_file())
