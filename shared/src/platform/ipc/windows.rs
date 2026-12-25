@@ -283,14 +283,10 @@ impl IpcStream {
 
 impl AsyncRead for IpcStream {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        let read = match &mut self.pipe {
+        match &mut self.pipe {
             Pipe::Server(pipe) => Pin::new(pipe).poll_read(cx, buf),
             Pipe::Client(pipe) => Pin::new(pipe).poll_read(cx, buf),
-        };
-        read.map(|done| match done {
-            Err(error) if is_closed(&error) => Ok(()),
-            done => done,
-        })
+        }
     }
 }
 
