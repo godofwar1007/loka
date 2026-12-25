@@ -254,7 +254,29 @@ mod tests {
             Some(String::from_utf8_lossy(&output.stdout).into_owned())
         };
         let listed = run("cmd.exe", &["/d", "/c", "set"]).expect("cmd.exe is part of Windows").to_ascii_uppercase();
-        for name in HOST_ENV.iter().filter(|name| std::env::var_os(name).is_some()) {
+        let needed = [
+            "SystemRoot",
+            "windir",
+            "SystemDrive",
+            "COMSPEC",
+            "PATHEXT",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "USERNAME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "ProgramData",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+            "TEMP",
+            "TMP",
+        ];
+        assert_eq!(HOST_ENV, needed);
+        for name in needed.iter().filter(|name| std::env::var_os(name).is_some()) {
             assert!(listed.lines().any(|line| line.starts_with(&format!("{}=", name.to_ascii_uppercase()))), "{name} is missing");
         }
         if let Some(version) = run("git.exe", &["--version"]) {
@@ -300,9 +322,12 @@ mod tests {
         let missing = path_aliases(&dir.join("not there yet.sock"));
         assert!(has(&missing, &format!(r"{long}\not there yet.sock")), "{missing:?}");
 
-        match forms.iter().filter_map(|form| form.to_str()).find(|form| form.contains('~') && !form.starts_with('/')) {
+        let asked = std::process::Command::new("cmd").args(["/d", "/c", "for", "%I", "in", "(.)", "do", "@echo", "%~sI"]).current_dir(&long).output().unwrap();
+        assert!(asked.status.success(), "{asked:?}");
+        let short = String::from_utf8(asked.stdout).unwrap().trim().to_string();
+        match Some(short.as_str()).filter(|short| !short.contains(' ')) {
             Some(short) => {
-                assert!(!short.contains(' '), "{short}");
+                assert!(short.contains('~') && has(&forms, short), "{short}: {forms:?}");
                 assert!(has(&forms, &bash(short)), "{forms:?}");
                 assert!(has(&missing, &format!(r"{short}\not there yet.sock")), "{missing:?}");
                 let back = path_aliases(Path::new(short));

@@ -3040,6 +3040,9 @@ mod environment_tests {
         for name in ["claude_code_entrypoint", "Claude_Code_Session_Access_Token"] {
             assert!(!inherits(name, &providers, true), "{name}");
         }
+        for name in ["Anthropic_Api_Key", "Anthropic_Auth_Token", "aws_shared_credentials_file"] {
+            assert_eq!(inherits(name, &providers, true), cfg!(windows), "{name} follows the server key setting");
+        }
         assert_eq!(super::child_name("Path", &providers), if cfg!(windows) { "PATH" } else { "Path" });
         assert_eq!(super::child_name("SystemRoot", &providers), "SystemRoot");
         let (include, _) = shell_environment_patterns(&BTreeMap::new());
