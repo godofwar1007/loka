@@ -468,6 +468,16 @@ mod tests {
     }
 
     #[test]
+    fn the_age_clock_and_process_start_times_count_from_the_same_moment() {
+        let before = now_ticks().unwrap();
+        let child = helper(&[]);
+        let started = crate::platform::process::process_start(child.0.id()).unwrap();
+        let after = now_ticks().unwrap();
+        let slack = TICKS_PER_SECOND;
+        assert!((before - slack..=after + slack).contains(&started), "{before} {started} {after}");
+    }
+
+    #[test]
     fn a_folder_is_recognised_with_either_slash_and_in_any_case() {
         let dir = r"C:\Users\Zoë Ünal\Temp\loka-q-0123456789ab";
         for command in [
