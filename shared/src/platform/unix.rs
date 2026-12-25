@@ -1,0 +1,135 @@
+use std::path::Path;
+use tracing::{info, warn};
+
+const WANTED_OPEN_FILES: u64 = 65536;
+const MACOS_OPEN_MAX: u64 = 10240;
+
+pub fn disk_space(path: &Path) -> Option<(f64, f64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut stats) } != 0 {
+        return None;
+    }
+    let block = stats.f_frsize as f64;
+    Some((stats.f_bavail as f64 * block, stats.f_blocks as f64 * block))
+}
+
+pub fn raise_open_files() -> Option<u64> {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        warn!("Could not read the open files limit");
+        return None;
+    }
+    let before: u64 = limit.rlim_cur;
+    let wanted = WANTED_OPEN_FILES.min(limit.rlim_max);
+    if before >= wanted {
+        return Some(before);
+    }
+    for target in [wanted, wanted.min(MACOS_OPEN_MAX)] {
+        let raised = libc::rlimit { rlim_cur: target as libc::rlim_t, rlim_max: limit.rlim_max };
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+            info!(before, after = target, "Raised open files limit");
+            return Some(target);
+        }
+    }
+    warn!(limit = before, "Could not raise open files limit");
+    Some(before)
+}
+
+pub fn hide_process_memory() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let ok = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } == 0;
+        if !ok {
+            warn!("Could not mark the process non-dumpable; child processes of the same user can read its environment");
+        }
+        ok
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+pub fn open_files() -> Option<usize> {
+    let entries = std::fs::read_dir("/dev/fd").ok()?;
+    Some(entries.count().saturating_sub(1))
+}
+
+pub fn host_name() -> Option<String> {
+    let mut buffer = [0u8; 256];
+    let found = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } == 0;
+    if !found {
+        return None;
+    }
+    let end = buffer.iter().position(|byte| *byte == 0).unwrap_or(buffer.len());
+    Some(String::from_utf8_lossy(&buffer[..end]).into_owned())
+}
+
+pub fn process_cpu_seconds() -> Option<f64> {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
+        return None;
+    }
+    let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
+    Some(seconds(usage.ru_utime) + seconds(usage.ru_stime))
+}
+
+#[cfg(target_os = "macos")]
+pub fn resident_bytes() -> Option<u64> {
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    let read = unsafe {
+        libc::proc_pidinfo(std::process::id() as libc::c_int, libc::PROC_PIDTASKINFO, 0, (&mut info as *mut libc::proc_taskinfo).cast(), size)
+    };
+    (read == size).then_some(info.pti_resident_size)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn resident_bytes() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    Some(pages * page.max(0) as u64)
+}
+
+pub fn login_shell() -> String {
+    let from_env = std::env::var("SHELL").ok();
+    let candidates = if cfg!(target_os = "macos") { [account_shell(), from_env] } else { [from_env, account_shell()] };
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|shell| usable_shell(shell))
+        .unwrap_or_else(|| if cfg!(target_os = "macos") { "/bin/zsh".to_string() } else { "/bin/bash".to_string() })
+}
+
+fn usable_shell(shell: &str) -> bool {
+    let path = Path::new(shell);
+    path.is_absolute()
+        && path.is_file()
+        && !matches!(path.file_name().and_then(|name| name.to_str()), Some("nologin" | "false" | "true" | "sh"))
+}
+
+pub fn account_shell() -> Option<String> {
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+    let code = unsafe { libc::getpwuid_r(libc::getuid(), &mut entry, buffer.as_mut_ptr(), buffer.len(), &mut found) };
+    if code != 0 || found.is_null() || entry.pw_shell.is_null() {
+        return None;
+    }
+    unsafe { std::ffi::CStr::from_ptr(entry.pw_shell) }.to_str().ok().map(str::to_string)
+}
+
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
