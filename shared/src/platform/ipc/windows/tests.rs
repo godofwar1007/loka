@@ -86,14 +86,16 @@ fn second_process() {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     runtime.block_on(async {
         match role.as_str() {
-            "reply and exit" => {
+            "reply and exit" | "reply and return" => {
                 let listener = step("bind", IpcListener::bind(&path));
                 let (stream, _) = step("accept", listener.accept().await);
                 let (reader, mut writer) = stream.into_split();
                 let mut line = String::new();
                 step("read", BufReader::new(reader).read_line(&mut line).await);
                 step("write", writer.write_all(&payload(64 * 1024)).await);
-                std::process::exit(0);
+                if role == "reply and exit" {
+                    std::process::exit(0);
+                }
             }
             "listen" => {
                 let _listener = step("bind", IpcListener::bind(&path));
@@ -311,9 +313,10 @@ async fn a_64_kb_reply_survives_the_end_of_the_server_process() {
     while started < runs || !running.is_empty() {
         while started < runs && running.len() < 8 {
             let socket = folder.0.join(format!("{started}.sock"));
+            let role = if started % 2 == 0 { "reply and exit" } else { "reply and return" };
             let body = body.clone();
             running.spawn(async move {
-                let mut server = Second::start("reply and exit", &socket);
+                let mut server = Second::start(role, &socket);
                 until("the server to listen", || socket.exists() || server.0.try_wait().unwrap().is_some()).await;
                 let connected = IpcStream::connect(&socket).await;
                 let sent = match connected {
@@ -322,7 +325,7 @@ async fn a_64_kb_reply_survives_the_end_of_the_server_process() {
                 };
                 let (code, said) = tokio::task::spawn_blocking(move || server.wait()).await.unwrap();
                 if code != Some(0) {
-                    return Err(format!("server ended with {code:?}: {said}"));
+                    return Err(format!("{role}: server ended with {code:?}: {said}"));
                 }
                 let mut stream = sent.map_err(|error| format!("client: {error}"))?;
                 let mut got = Vec::new();
