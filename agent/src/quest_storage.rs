@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+pub(crate) use loka_shared::platform::process::mentions;
 use loka_shared::platform::process::{ProcessId, identify_processes, list_commands, list_commands_with_parent};
 use loka_shared::run_recording::LOW_DISK_BYTES;
 use tracing::warn;
@@ -219,14 +220,7 @@ pub(crate) async fn process_listing() -> Option<String> {
 }
 
 pub(crate) fn in_use(listing: &str, dir: &Path) -> bool {
-    let mut dirs = vec![dir.to_string_lossy().into_owned()];
-    if let Ok(real) = std::fs::canonicalize(dir) {
-        let real = real.to_string_lossy().into_owned();
-        if !dirs.contains(&real) {
-            dirs.push(real);
-        }
-    }
-    !pids_under(listing, &dirs, std::process::id()).is_empty()
+    !pids_under(listing, &spellings(dir), std::process::id()).is_empty()
 }
 
 pub(crate) struct Rebuildable {
@@ -357,12 +351,6 @@ pub(crate) async fn remove_temp_dir(dir: PathBuf) -> Option<u64> {
             None
         }
     }
-}
-
-pub(crate) fn mentions(command: &str, dir: &str) -> bool {
-    command.match_indices(dir).any(|(at, _)| {
-        command[at + dir.len()..].chars().next().is_none_or(|next| next == '/' || next == '"' || next == '\'' || next.is_whitespace())
-    })
 }
 
 pub(crate) fn pids_under(listing: &str, dirs: &[String], own: u32) -> Vec<u32> {

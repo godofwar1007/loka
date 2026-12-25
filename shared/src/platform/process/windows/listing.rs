@@ -158,6 +158,17 @@ pub fn list_commands_with_parent_blocking(_with_env: bool) -> Option<ProcessList
     Some(with_parent(&rows()?))
 }
 
+fn folded(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).map(|c| if c == '/' { '\\' } else { c }).collect()
+}
+
+pub fn mentions(command: &str, dir: &str) -> bool {
+    let (command, dir) = (folded(command), folded(dir));
+    command.match_indices(&dir).any(|(at, _)| {
+        command[at + dir.len()..].chars().next().is_none_or(|next| next == '\\' || next == '"' || next == '\'' || next.is_whitespace())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::allow_only;
@@ -337,6 +348,54 @@ mod tests {
             assert_eq!(age(1_000, 1_000 + seconds * TICKS_PER_SECOND), text);
         }
         assert_eq!(age(2_000, 1_000), "00:00", "a clock that went back");
+    }
+
+    #[test]
+    fn a_folder_is_recognised_with_either_slash_and_in_any_case() {
+        let dir = r"C:\Users\Zoë Ünal\Temp\loka-q-0123456789ab";
+        for command in [
+            r"node C:\Users\Zoë Ünal\Temp\loka-q-0123456789ab\server.js",
+            r"node C:/Users/Zoë Ünal/Temp/loka-q-0123456789ab/server.js",
+            r"node c:\users\ZOË ünal\TEMP\LOKA-Q-0123456789AB",
+            r#"node "C:\Users\Zoë Ünal\Temp\loka-q-0123456789ab" --port 1"#,
+            r"node 'C:\Users/Zoë Ünal/Temp\loka-q-0123456789ab'",
+            r"node --data=C:\Users\Zoë Ünal\Temp\loka-q-0123456789ab --port 1",
+        ] {
+            assert!(mentions(command, dir), "{command}");
+            assert!(mentions(command, &dir.replace('\\', "/")), "{command}");
+        }
+        for command in [
+            r"node C:\Users\Zoë Ünal\Temp\loka-q-0123456789abcd\server.js",
+            r"node C:\Users\Zoë Ünal\Temp\loka-q-0123456789ab.old",
+            r"node C:\Users\Zoë Ünal\Temp\loka-q-ffffffffffff",
+            "node",
+        ] {
+            assert!(!mentions(command, dir), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_running_program_is_found_by_every_spelling_of_its_folder() {
+        let name = format!("loka-q-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let dir = std::env::temp_dir().join(&name);
+        std::fs::create_dir(&dir).unwrap();
+        let mut forms: Vec<String> = vec![dir.display().to_string(), dir.display().to_string().replace('\\', "/")];
+        forms.extend(crate::platform::path_aliases(&dir).iter().map(|path| path.display().to_string()));
+        forms.push(std::fs::canonicalize(&dir).unwrap().display().to_string());
+        let running: Vec<Helper> = forms.iter().map(|form| helper(&[form])).collect();
+        let neighbour = helper(&[&format!("{}cd", dir.display())]);
+        let list = list_commands_with_parent_blocking(false).unwrap();
+        let known = |pid: u32| {
+            let [row] = rows_of(&list, pid)[..] else { panic!("one row") };
+            forms.iter().any(|form| mentions(row, form))
+        };
+        let found: Vec<bool> = running.iter().map(|child| known(child.0.id())).collect();
+        let neighbour_found = known(neighbour.0.id());
+        drop((running, neighbour));
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(forms.iter().any(|form| form.starts_with(r"\\?\")) && forms.iter().any(|form| form.starts_with("/c/")), "{forms:?}");
+        assert!(found.iter().all(|found| *found), "{forms:?} {found:?}");
+        assert!(!neighbour_found);
     }
 
     #[test]

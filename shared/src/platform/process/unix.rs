@@ -188,6 +188,12 @@ pub fn list_commands_with_parent_blocking(with_env: bool) -> Option<ProcessList>
     Some(process_list(output))
 }
 
+pub fn mentions(command: &str, dir: &str) -> bool {
+    command.match_indices(dir).any(|(at, _)| {
+        command[at + dir.len()..].chars().next().is_none_or(|next| next == '/' || next == '"' || next == '\'' || next.is_whitespace())
+    })
+}
+
 pub fn port_listeners(port: u16) -> Vec<u32> {
     let lsof = ["/usr/sbin/lsof", "/usr/bin/lsof"].into_iter().find(|path| Path::new(path).is_file());
     let Some(lsof) = lsof else {

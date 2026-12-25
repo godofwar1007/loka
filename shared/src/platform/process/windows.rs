@@ -29,7 +29,9 @@ use windows_sys::Win32::System::Threading::{
 
 use super::{ProcessId, ProcessLookup, ProcessRoot, Termination};
 
-pub use listing::{list_commands, list_commands_with_age, list_commands_with_parent, list_commands_with_parent_blocking};
+pub use listing::{
+    list_commands, list_commands_with_age, list_commands_with_parent, list_commands_with_parent_blocking, mentions,
+};
 pub use ports::port_listeners;
 
 const EXITED_PARENT_DEPTH: usize = 64;
