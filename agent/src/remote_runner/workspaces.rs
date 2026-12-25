@@ -15,6 +15,7 @@ use crate::runner_transport::RunnerTransport;
 use crate::quest_storage::{self, Active, Layout, QuestFolder, QuestFolders, TARGET_FREE_BYTES};
 pub(super) use crate::quest_storage::{dir_size, in_use, process_listing};
 use crate::quest_storage::{quest_running, remove_temp_dir};
+use loka_shared::platform::process::CLEANS_UP_WITHOUT_PROCESS_LIST;
 use loka_shared::run_recording::{disk_space, free_bytes, no_room_message, run_floor, LOW_DISK_BYTES};
 
 pub(super) const LOW_DISK_RECHECK: Duration = Duration::from_secs(60);
@@ -371,6 +372,10 @@ async fn clear(api: &dyn RunnerTransport, root: &Path, mode: Sweep, free: f64) -
 }
 
 async fn relieve(api: &dyn RunnerTransport, root: &Path, free_now: &(dyn Fn() -> f64 + Send + Sync), listing: Option<String>) -> Removed {
+    if listing.is_none() && !CLEANS_UP_WITHOUT_PROCESS_LIST {
+        warn!("Could not list processes, so nothing was cleared this time");
+        return Removed::default();
+    }
     let listing = listing.or_else(|| {
         warn!("Could not list processes, clearing idle quests by their runs alone");
         Some(String::new())
@@ -1344,6 +1349,14 @@ mod tests {
         let removed = relieve(&api, &quests.root, &free, NO_PROCESSES()).await;
         assert!(quests.only_source_left(idle_open) && quests.temp_gone(closed_elsewhere), "{removed:?}");
         assert!(free() >= floor_for(None), "the gate that holds work runs back opens on the next poll");
+    }
+
+    #[tokio::test]
+    async fn a_low_disk_without_a_process_list_clears_only_where_loka_may_go_by_runs_alone() {
+        let mut quests = Quests::new();
+        let idle = quests.add(300_000, 900_000);
+        let removed = relieve(&unreachable_api(), &quests.root, &|| 0.1e9, None).await;
+        assert_eq!(quests.build_survives(idle), !CLEANS_UP_WITHOUT_PROCESS_LIST, "{removed:?}");
     }
 
     #[tokio::test]

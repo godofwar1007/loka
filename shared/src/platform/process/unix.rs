@@ -163,6 +163,8 @@ pub async fn process_parents() -> Option<BTreeMap<u32, u32>> {
     )
 }
 
+pub const CLEANS_UP_WITHOUT_PROCESS_LIST: bool = true;
+
 fn process_list(output: Output) -> ProcessList {
     ProcessList { complete: output.status.success(), text: String::from_utf8_lossy(&output.stdout).into_owned() }
 }

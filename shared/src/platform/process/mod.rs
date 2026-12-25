@@ -82,6 +82,7 @@ use unix::{identify_child, process_start as process_start_to_stop};
 use windows::{identify_child, process_start_to_stop};
 #[cfg(unix)]
 pub use unix::{
+    CLEANS_UP_WITHOUT_PROCESS_LIST,
     ProcessTreeGuard,
     is_process_alive,
     list_commands,
@@ -100,6 +101,7 @@ pub use unix::{
 };
 #[cfg(windows)]
 pub use windows::{
+    CLEANS_UP_WITHOUT_PROCESS_LIST,
     ProcessTreeGuard,
     is_process_alive,
     list_commands,
@@ -253,6 +255,11 @@ mod tests {
         let expected_ppid = parent_pid(me).expect("parent_pid for self");
         let map = process_parents().await.expect("process_parents");
         assert_eq!(map.get(&me), Some(&expected_ppid));
+    }
+
+    #[test]
+    fn only_unix_may_clean_up_without_a_process_list() {
+        assert_eq!(CLEANS_UP_WITHOUT_PROCESS_LIST, cfg!(unix));
     }
 
     #[test]

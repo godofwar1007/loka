@@ -11,6 +11,8 @@ use super::{
 };
 use crate::platform::process::{ProcessList, ProcessLookup};
 
+pub const CLEANS_UP_WITHOUT_PROCESS_LIST: bool = false;
+
 const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
 const COMMAND_LINE_TRIES: usize = 4;
 const ORPHAN_PARENT: u32 = 1;
