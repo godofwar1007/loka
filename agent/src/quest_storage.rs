@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use loka_shared::platform::process::{ProcessId, identify_processes};
+use loka_shared::platform::process::{ProcessId, identify_processes, list_commands, list_commands_with_parent};
 use loka_shared::run_recording::LOW_DISK_BYTES;
 use tracing::warn;
 use uuid::Uuid;
@@ -215,8 +215,7 @@ pub(crate) fn rebuildable_dirs(folder: &Path) -> Vec<PathBuf> {
 }
 
 pub(crate) async fn process_listing() -> Option<String> {
-    let output = tokio::process::Command::new("ps").args(["-axo", "pid=,command="]).output().await.ok()?;
-    (output.status.success() && !output.stdout.is_empty()).then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    list_commands().await?.into_complete()
 }
 
 pub(crate) fn in_use(listing: &str, dir: &Path) -> bool {
@@ -403,10 +402,10 @@ async fn terminate(targets: Vec<ProcessId>, reason: &str) {
 }
 
 pub(crate) async fn stop_processes_in(dir: &Path) {
-    let Ok(output) = tokio::process::Command::new("ps").args(["-axo", "pid=,command="]).output().await else {
+    let Some(listing) = list_commands().await else {
         return;
     };
-    let found = pids_under(&String::from_utf8_lossy(&output.stdout), &spellings(dir), std::process::id());
+    let found = pids_under(&listing.text, &spellings(dir), std::process::id());
     terminate(identify_processes(found), "its folder is being removed").await;
 }
 
@@ -423,8 +422,7 @@ pub(crate) fn orphans_under(listing: &str, dirs: &[String], own: u32) -> Vec<u32
 }
 
 async fn orphan_listing() -> Option<String> {
-    let output = tokio::process::Command::new("ps").args(["axewwo", "pid=,ppid=,command="]).output().await.ok()?;
-    (output.status.success() && !output.stdout.is_empty()).then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    list_commands_with_parent().await?.into_complete()
 }
 
 pub(crate) async fn quest_run_ended(layout: &Layout, quest: Uuid) {

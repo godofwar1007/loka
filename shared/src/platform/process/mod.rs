@@ -36,6 +36,18 @@ pub struct Termination {
     pub still_running: Vec<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessList {
+    pub complete: bool,
+    pub text: String,
+}
+
+impl ProcessList {
+    pub fn into_complete(self) -> Option<String> {
+        (self.complete && !self.text.is_empty()).then_some(self.text)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessRoot {
     pub id: ProcessId,
@@ -72,8 +84,13 @@ use windows::{identify_child, process_start_to_stop};
 pub use unix::{
     ProcessTreeGuard,
     is_process_alive,
+    list_commands,
+    list_commands_with_age,
+    list_commands_with_parent,
+    list_commands_with_parent_blocking,
     parent_pid_checked,
     physical_memory_bytes,
+    port_listeners,
     process_exe_checked,
     process_parents,
     process_start,

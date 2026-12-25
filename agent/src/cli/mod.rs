@@ -1321,15 +1321,11 @@ fn elapsed_secs(etime: &str) -> Option<u64> {
 }
 
 pub async fn kill_recent_descendants(root: ProcessRoot, within: Duration, skip: &[&str]) {
-    let Ok(output) = tokio::process::Command::new("ps")
-        .args(["-axo", "pid=,ppid=,etime=,command="])
-        .output()
-        .await
-    else {
+    let Some(listing) = loka_shared::platform::process::list_commands_with_age().await else {
         return;
     };
     let mut rows = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in listing.text.lines() {
         let mut fields = line.split_whitespace();
         let (Some(pid), Some(parent), Some(etime)) = (fields.next(), fields.next(), fields.next()) else {
             continue;
