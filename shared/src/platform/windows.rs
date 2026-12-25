@@ -67,6 +67,36 @@ pub fn check_home() -> std::io::Result<()> {
     })
 }
 
+pub const HOST_ENV: &[&str] = &[
+    "SystemRoot",
+    "windir",
+    "SystemDrive",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "USERNAME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "TEMP",
+    "TMP",
+];
+
+pub fn same_env_name(name: &str, other: &str) -> bool {
+    name.eq_ignore_ascii_case(other)
+}
+
+pub fn env_name_starts_with(name: &str, prefix: &str) -> bool {
+    name.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
 pub fn raise_open_files() -> Option<u64> {
     None
 }

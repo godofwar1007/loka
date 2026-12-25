@@ -15,6 +15,16 @@ pub fn check_home() -> std::io::Result<()> {
     Ok(())
 }
 
+pub const HOST_ENV: &[&str] = &[];
+
+pub fn same_env_name(name: &str, other: &str) -> bool {
+    name == other
+}
+
+pub fn env_name_starts_with(name: &str, prefix: &str) -> bool {
+    name.starts_with(prefix)
+}
+
 pub fn disk_space(path: &Path) -> Option<(f64, f64)> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;

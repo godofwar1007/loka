@@ -8,9 +8,11 @@ mod windows;
 #[cfg(unix)]
 pub use unix::{
     HOME_VAR,
+    HOST_ENV,
     account_shell,
     check_home,
     disk_space,
+    env_name_starts_with,
     hide_process_memory,
     home_dir,
     host_name,
@@ -19,14 +21,17 @@ pub use unix::{
     process_cpu_seconds,
     raise_open_files,
     resident_bytes,
+    same_env_name,
     write_private_file,
 };
 #[cfg(windows)]
 pub use windows::{
     HOME_VAR,
+    HOST_ENV,
     account_shell,
     check_home,
     disk_space,
+    env_name_starts_with,
     hide_process_memory,
     home_dir,
     host_name,
@@ -35,6 +40,7 @@ pub use windows::{
     process_cpu_seconds,
     raise_open_files,
     resident_bytes,
+    same_env_name,
     write_private_file,
 };
 
@@ -203,6 +209,56 @@ mod tests {
         assert!(profile.ends_with("ok=true") && profile.contains(r":\\") && !profile.contains("git-home"), "{profile}");
         assert_eq!(home_seen_with(&[("USERPROFILE", Some("")), wrong_home]), profile);
         assert_eq!(home_seen_with(&[("USERPROFILE", Some("not-a-full-path")), wrong_home]), "None ok=false");
+    }
+
+    #[test]
+    fn variable_names_match_the_way_the_system_matches_them() {
+        assert!(same_env_name("PATH", "PATH") && env_name_starts_with("LC_ALL", "LC_"));
+        assert!(!same_env_name("PATH", "PATHEXT") && !env_name_starts_with("LC", "LC_"));
+        assert_eq!(same_env_name("Path", "PATH"), cfg!(windows));
+        assert_eq!(env_name_starts_with("lc_all", "LC_"), cfg!(windows));
+        assert!(!env_name_starts_with("\u{e9}\u{e9}", "LC_"));
+        assert_eq!(HOST_ENV.is_empty(), cfg!(unix));
+    }
+
+    #[cfg(windows)]
+    fn clean_command(program: &Path, path: &std::ffi::OsStr) -> std::process::Command {
+        let mut command = std::process::Command::new(program);
+        command.env_clear().env("PATH", path);
+        for (name, value) in std::env::vars_os() {
+            if name.to_str().is_some_and(|name| HOST_ENV.iter().any(|known| same_env_name(known, name))) {
+                command.env(name, value);
+            }
+        }
+        command
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn programs_start_with_only_the_path_and_the_host_variables() {
+        let path = std::env::var_os("PATH").unwrap();
+        let find = |name: &str| std::env::split_paths(&path).map(|dir| dir.join(name)).find(|program| program.is_file());
+        let run = |name: &str, args: &[&str]| {
+            let Some(program) = find(name) else {
+                eprintln!("skipped: {name} is not installed");
+                return None;
+            };
+            let output = clean_command(&program, &path).args(args).output().unwrap();
+            assert!(output.status.success(), "{name}: {output:?}");
+            Some(String::from_utf8_lossy(&output.stdout).into_owned())
+        };
+        let listed = run("cmd.exe", &["/d", "/c", "set"]).expect("cmd.exe is part of Windows").to_ascii_uppercase();
+        for name in HOST_ENV.iter().filter(|name| std::env::var_os(name).is_some()) {
+            assert!(listed.lines().any(|line| line.starts_with(&format!("{}=", name.to_ascii_uppercase()))), "{name} is missing");
+        }
+        if let Some(version) = run("git.exe", &["--version"]) {
+            assert!(version.starts_with("git version"), "{version}");
+        }
+        let script = "console.log(require('os').homedir() + '|' + require('os').tmpdir() + '|' + require('crypto').randomBytes(4).length)";
+        if let Some(seen) = run("node.exe", &["-e", script]) {
+            let home = home_dir().unwrap().into_string().unwrap();
+            assert!(seen.starts_with(&format!("{home}|")) && seen.trim_end().ends_with("|4"), "{seen}");
+        }
     }
 
     #[test]
