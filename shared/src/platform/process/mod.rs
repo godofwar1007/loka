@@ -101,6 +101,10 @@ pub use unix::{
 pub use windows::{
     ProcessTreeGuard,
     is_process_alive,
+    list_commands,
+    list_commands_with_age,
+    list_commands_with_parent,
+    list_commands_with_parent_blocking,
     parent_pid_checked,
     physical_memory_bytes,
     process_exe_checked,
