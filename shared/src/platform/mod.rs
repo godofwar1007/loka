@@ -218,13 +218,14 @@ mod tests {
     }
 
     #[test]
-    fn variable_names_match_the_way_the_system_matches_them() {
+    fn names_and_socket_paths_follow_the_rules_of_the_system() {
         assert!(same_env_name("PATH", "PATH") && env_name_starts_with("LC_ALL", "LC_"));
         assert!(!same_env_name("PATH", "PATHEXT") && !env_name_starts_with("LC", "LC_"));
         assert_eq!(same_env_name("Path", "PATH"), cfg!(windows));
         assert_eq!(env_name_starts_with("lc_all", "LC_"), cfg!(windows));
         assert!(!env_name_starts_with("\u{e9}\u{e9}", "LC_"));
         assert_eq!(HOST_ENV.is_empty(), cfg!(unix));
+        assert_eq!(SHORT_SOCKET_PATHS, cfg!(unix));
     }
 
     #[cfg(windows)]
@@ -292,14 +293,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_paths_have_no_other_form() {
-        assert!(SHORT_SOCKET_PATHS);
         assert!(path_aliases(&std::env::temp_dir()).is_empty());
     }
 
     #[cfg(windows)]
     #[test]
     fn a_folder_is_known_by_its_long_short_and_git_bash_forms() {
-        assert!(!SHORT_SOCKET_PATHS);
         let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("loka alias {}", Uuid::new_v4().simple()));
         let dir = base.join("Someone Else With Spaces");
         std::fs::create_dir_all(&dir).unwrap();
