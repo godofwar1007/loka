@@ -13,7 +13,7 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
@@ -184,7 +184,7 @@ impl Drop for WinHandle {
     }
 }
 
-struct LocalAllocGuard(*mut core::ffi::c_void);
+pub(super) struct LocalAllocGuard(pub(super) *mut core::ffi::c_void);
 
 impl Drop for LocalAllocGuard {
     fn drop(&mut self) {
@@ -220,7 +220,17 @@ unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
     String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
 }
 
-fn current_user_sid() -> std::io::Result<String> {
+pub(super) fn sid_to_string(sid: PSID) -> std::io::Result<String> {
+    let mut text: *mut u16 = std::ptr::null_mut();
+    let converted = unsafe { ConvertSidToStringSidW(sid, &mut text) };
+    if converted == 0 || text.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _text_guard = LocalAllocGuard(text.cast());
+    Ok(unsafe { wide_ptr_to_string(text) })
+}
+
+pub(super) fn current_user_sid() -> std::io::Result<String> {
     let mut raw_token: HANDLE = std::ptr::null_mut();
     let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
     if opened == 0 {
@@ -254,13 +264,7 @@ fn current_user_sid() -> std::io::Result<String> {
     if token_user.User.Sid.is_null() {
         return Err(std::io::Error::other("missing token user SID"));
     }
-    let mut sid_ptr: *mut u16 = std::ptr::null_mut();
-    let converted = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_ptr) };
-    if converted == 0 || sid_ptr.is_null() {
-        return Err(std::io::Error::last_os_error());
-    }
-    let _sid_guard = LocalAllocGuard(sid_ptr.cast());
-    Ok(unsafe { wide_ptr_to_string(sid_ptr) })
+    sid_to_string(token_user.User.Sid)
 }
 
 fn private_file_aces() -> std::io::Result<String> {
@@ -268,11 +272,11 @@ fn private_file_aces() -> std::io::Result<String> {
     Ok(format!("(A;;FA;;;{sid})(A;;FA;;;SY)"))
 }
 
-fn private_file_sddl() -> std::io::Result<String> {
+pub(super) fn private_file_sddl() -> std::io::Result<String> {
     Ok(format!("D:P{}", private_file_aces()?))
 }
 
-fn security_descriptor_from_sddl(sddl: &str) -> std::io::Result<LocalAllocGuard> {
+pub(super) fn security_descriptor_from_sddl(sddl: &str) -> std::io::Result<LocalAllocGuard> {
     let wide = encode_wide_null(OsStr::new(sddl))
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid SDDL"))?;
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -481,17 +485,23 @@ fn dacl_sddl_from_descriptor(descriptor: PSECURITY_DESCRIPTOR) -> std::io::Resul
 #[cfg(test)]
 pub(crate) fn file_dacl_sddl(path: &Path) -> std::io::Result<String> {
     use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
-    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
     use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
 
     let canonical = std::fs::canonicalize(path)?;
     let file = std::fs::OpenOptions::new().access_mode(READ_CONTROL).open(&canonical)?;
+    handle_dacl_sddl(&file)
+}
+
+#[cfg(test)]
+pub(crate) fn handle_dacl_sddl(object: &impl AsRawHandle) -> std::io::Result<String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     let status = unsafe {
         GetSecurityInfo(
-            file.as_raw_handle(),
+            object.as_raw_handle(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),

@@ -1,5 +1,7 @@
 #[cfg(unix)]
 mod unix;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(unix)]
 pub use unix::{
@@ -7,4 +9,9 @@ pub use unix::{
     IpcListener,
     IpcStream,
     SyncIpcStream,
+};
+#[cfg(windows)]
+pub use windows::{
+    IpcListener,
+    IpcStream,
 };

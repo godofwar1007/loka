@@ -32,6 +32,7 @@ regex-lite = "0.1"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+tokio = { version = "1", features = ["io-util"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
