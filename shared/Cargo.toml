@@ -21,13 +21,28 @@ uuid = { version = "1", features = ["v4", "v5", "serde"] }
 reqwest = { version = "0.12", features = ["rustls-tls"], default-features = false }
 ring = "0.17"
 crypto_box = { version = "0.9", features = ["seal", "std"] }
-libc = "0.2"
 feed-rs = "3.0.0"
-tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "process", "rt", "sync", "time"] }
 futures-util = "0.3.34"
 url = "2.5.8"
 loro = "1.20"
 regex-lite = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

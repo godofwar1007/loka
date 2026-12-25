@@ -1,0 +1,387 @@
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessLookup<T> {
+    Found(T),
+    Denied,
+    Missing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessId {
+    pub pid: u32,
+    pub started_at: Option<u64>,
+}
+
+impl ProcessId {
+    pub fn still_matches(&self) -> bool {
+        self.started_at.is_some() && process_start(self.pid) == self.started_at
+    }
+
+    pub fn can_be_stopped(&self) -> bool {
+        let current = process_start_to_stop(self.pid);
+        self.started_at.is_some() && current == self.started_at
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Termination {
+    pub forced: Vec<u32>,
+    pub still_running: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessRoot {
+    pub id: ProcessId,
+    #[cfg(windows)]
+    _handle: Option<std::sync::Arc<std::os::windows::io::OwnedHandle>>,
+}
+
+impl ProcessRoot {
+    pub fn of(child: &tokio::process::Child) -> Option<Self> {
+        let pid = child.id()?;
+        let root = identify_child(child, pid);
+        if root.is_none() {
+            tracing::warn!(pid, "Could not identify a process Loka started, so it will not be stopped by its process id");
+        }
+        root
+    }
+}
+
+impl From<ProcessId> for ProcessRoot {
+    fn from(id: ProcessId) -> Self {
+        Self {
+            id,
+            #[cfg(windows)]
+            _handle: None,
+        }
+    }
+}
+
+#[cfg(unix)]
+use unix::{identify_child, process_start as process_start_to_stop};
+#[cfg(windows)]
+use windows::{identify_child, process_start_to_stop};
+#[cfg(unix)]
+pub use unix::{
+    ProcessTreeGuard,
+    is_process_alive,
+    parent_pid_checked,
+    physical_memory_bytes,
+    process_exe_checked,
+    process_parents,
+    process_start,
+    terminate_checked,
+    terminate_checked_blocking,
+};
+#[cfg(windows)]
+pub use windows::{
+    ProcessTreeGuard,
+    is_process_alive,
+    parent_pid_checked,
+    physical_memory_bytes,
+    process_exe_checked,
+    process_parents,
+    process_start,
+    terminate_checked,
+    terminate_checked_blocking,
+};
+
+pub fn parent_pid(pid: u32) -> Option<u32> {
+    match parent_pid_checked(pid) {
+        ProcessLookup::Found(ppid) => Some(ppid),
+        ProcessLookup::Denied | ProcessLookup::Missing => None,
+    }
+}
+
+pub fn process_exe(pid: u32) -> Option<PathBuf> {
+    match process_exe_checked(pid) {
+        ProcessLookup::Found(path) => Some(path),
+        ProcessLookup::Denied | ProcessLookup::Missing => None,
+    }
+}
+
+pub fn identify_processes(pids: impl IntoIterator<Item = u32>) -> Vec<ProcessId> {
+    pids.into_iter()
+        .filter_map(|pid| process_start_to_stop(pid).map(|started| ProcessId { pid, started_at: Some(started) }))
+        .collect()
+}
+
+fn descendants_of(roots: &[u32], parents: BTreeMap<u32, u32>) -> Vec<u32> {
+    let mut children = BTreeMap::<u32, Vec<u32>>::new();
+    for (pid, parent) in parents {
+        children.entry(parent).or_default().push(pid);
+    }
+    let mut found = Vec::new();
+    let mut pending = roots.to_vec();
+    while let Some(parent) = pending.pop() {
+        for child in children.remove(&parent).unwrap_or_default() {
+            if !roots.contains(&child) {
+                found.push(child);
+                pending.push(child);
+            }
+        }
+    }
+    found
+}
+
+pub async fn process_trees(roots: &[ProcessRoot]) -> Vec<ProcessId> {
+    let parents = process_parents().await;
+    let mut found: Vec<ProcessId> = roots.iter().map(|root| root.id).filter(ProcessId::can_be_stopped).collect();
+    if let Some(parents) = parents {
+        let pids: Vec<u32> = found.iter().map(|root| root.pid).collect();
+        found.extend(identify_processes(descendants_of(&pids, parents)));
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    fn sleep_tokio_command() -> tokio::process::Command {
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut cmd = tokio::process::Command::new("sleep");
+            cmd.arg("30");
+            cmd
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = tokio::process::Command::new("ping.exe");
+            cmd.args(["-n", "30", "127.0.0.1"]);
+            cmd
+        };
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd
+    }
+
+    fn sleep_std_command() -> std::process::Command {
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut cmd = std::process::Command::new("sleep");
+            cmd.arg("30");
+            cmd
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = std::process::Command::new("ping.exe");
+            cmd.args(["-n", "30", "127.0.0.1"]);
+            cmd
+        };
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd
+    }
+
+    #[test]
+    fn parent_pid_matches_current_process() {
+        let me = std::process::id();
+        #[cfg(unix)]
+        let expected_ppid = unsafe { libc::getppid() } as u32;
+        #[cfg(windows)]
+        let expected_ppid = parent_pid(me).expect("parent_pid for self");
+
+        assert!(expected_ppid > 0);
+        assert_eq!(parent_pid_checked(me), ProcessLookup::Found(expected_ppid));
+        assert_eq!(parent_pid(me), Some(expected_ppid));
+        assert_eq!(parent_pid(0), None);
+        assert_eq!(parent_pid(u32::MAX - 7), None);
+    }
+
+    #[test]
+    fn process_exe_and_start_work_for_current_process() {
+        let me = std::process::id();
+        let found = process_exe(me).and_then(|exe| exe.canonicalize().ok());
+        let expected = std::env::current_exe().ok().and_then(|exe| exe.canonicalize().ok());
+        assert_eq!(found, expected);
+
+        let first = process_start(me).expect("process_start for self");
+        let second = process_start(me).expect("process_start second call");
+        assert!(first > 0);
+        assert_eq!(first, second);
+        assert_eq!(process_start(u32::MAX - 7), None);
+    }
+
+    #[test]
+    fn is_process_alive_checks_self_and_rejects_zero_and_missing() {
+        assert!(is_process_alive(std::process::id()));
+        assert!(!is_process_alive(0));
+        assert!(!is_process_alive(u32::MAX - 7));
+    }
+
+    #[test]
+    fn physical_memory_bytes_reports_reasonable_ram() {
+        let bytes = physical_memory_bytes().expect("physical memory bytes");
+        assert!(bytes >= 256 * 1024 * 1024, "unexpected RAM size: {bytes}");
+    }
+
+    #[tokio::test]
+    async fn process_parents_includes_current_process() {
+        let me = std::process::id();
+        let expected_ppid = parent_pid(me).expect("parent_pid for self");
+        let map = process_parents().await.expect("process_parents");
+        assert_eq!(map.get(&me), Some(&expected_ppid));
+    }
+
+    #[test]
+    fn identify_processes_skips_unreadable() {
+        let me = std::process::id();
+        let started_at = process_start(me);
+        assert!(started_at.is_some());
+        assert_eq!(identify_processes([me, u32::MAX - 7]), vec![ProcessId { pid: me, started_at }]);
+    }
+
+    #[test]
+    fn descendants_are_found_under_an_exited_root_and_never_include_a_root() {
+        let parents = BTreeMap::from([(20, 10), (30, 20), (40, 30), (50, 1), (60, 50)]);
+        let mut found = descendants_of(&[10, 30], parents);
+        found.sort_unstable();
+        assert_eq!(found, vec![20, 40]);
+    }
+
+    #[tokio::test]
+    async fn process_trees_identify_every_process_they_return() {
+        let me = std::process::id();
+        let mut child = sleep_tokio_command().spawn().unwrap();
+        let pid = child.id().expect("child pid");
+        let root = ProcessId { pid: me, started_at: process_start(me) };
+        let trees = process_trees(&[root.into()]).await;
+        let expected = ProcessId { pid, started_at: process_start(pid) };
+        child.kill().await.unwrap();
+        assert!(expected.started_at.is_some());
+        assert!(trees.contains(&expected));
+        assert!(trees.iter().all(|process| process.started_at.is_some()));
+    }
+
+    #[tokio::test]
+    async fn a_root_keeps_the_identity_of_the_child_it_was_made_from() {
+        let mut child = sleep_tokio_command().spawn().unwrap();
+        let pid = child.id().expect("child pid");
+        let root = ProcessRoot::of(&child).expect("child identity");
+        assert_eq!(root.id, ProcessId { pid, started_at: process_start(pid) });
+        assert!(root.id.still_matches());
+        child.kill().await.unwrap();
+        assert!(ProcessRoot::of(&child).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_reused_or_unidentified_root_is_skipped_with_its_children() {
+        let me = std::process::id();
+        let mut child = sleep_tokio_command().spawn().unwrap();
+        let reused = ProcessId { pid: me, started_at: process_start(me).map(|started| started + 1) };
+        let unidentified = ProcessId { pid: me, started_at: None };
+        let trees = process_trees(&[reused.into(), unidentified.into()]).await;
+        child.kill().await.unwrap();
+        assert_eq!(trees, vec![]);
+    }
+
+    #[tokio::test]
+    async fn a_process_without_a_start_time_is_never_killed() {
+        let mut child = sleep_tokio_command().spawn().unwrap();
+        let target = ProcessId { pid: child.id().expect("child pid"), started_at: None };
+        terminate_checked(&[target], Duration::from_millis(50)).await;
+        terminate_checked_blocking(&[target], Duration::from_millis(50));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn process_tree_guard_spawns_and_terminates_tokio_and_std_children() {
+        let mut tokio_cmd = sleep_tokio_command();
+        let (mut tokio_child, tokio_guard) = ProcessTreeGuard::spawn_tokio(&mut tokio_cmd).unwrap();
+        let tokio_pid = tokio_child.id().expect("tokio child pid");
+        assert!(is_process_alive(tokio_pid));
+        tokio_guard.terminate_force();
+        let status = tokio::time::timeout(Duration::from_secs(5), tokio_child.wait())
+            .await
+            .expect("tokio child exits")
+            .unwrap();
+        assert!(!status.success());
+        assert!(!is_process_alive(tokio_pid));
+
+        let mut std_cmd = sleep_std_command();
+        let (mut std_child, std_guard) = ProcessTreeGuard::spawn_std(&mut std_cmd).unwrap();
+        let std_pid = std_child.id();
+        assert!(is_process_alive(std_pid));
+        std_guard.terminate_force();
+        let status = std_child.wait().unwrap();
+        assert!(!status.success());
+        assert!(!is_process_alive(std_pid));
+    }
+
+    #[tokio::test]
+    async fn release_leaves_the_child_running() {
+        let (mut child, guard) = ProcessTreeGuard::spawn_tokio(&mut sleep_tokio_command()).unwrap();
+        guard.release();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(child.try_wait().unwrap().is_none(), "a released child must keep running");
+        child.kill().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminate_checked_respects_started_at_and_never_kills_self() {
+        let me = std::process::id();
+        let protected = vec![
+            ProcessId { pid: 0, started_at: None },
+            ProcessId { pid: 1, started_at: None },
+            #[cfg(windows)]
+            ProcessId { pid: 4, started_at: None },
+            ProcessId { pid: me, started_at: process_start(me) },
+        ];
+        let skipped = terminate_checked(&protected, Duration::from_millis(50)).await;
+        assert_eq!(skipped, Termination::default());
+        assert!(is_process_alive(me));
+
+        let mut child = sleep_tokio_command().spawn().unwrap();
+        let pid = child.id().expect("child pid");
+        let started_at = process_start(pid).expect("child start");
+
+        let mismatched = terminate_checked(
+            &[ProcessId { pid, started_at: Some(started_at.wrapping_add(1)) }],
+            Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(mismatched, Termination::default());
+        assert!(child.try_wait().unwrap().is_none(), "mismatched started_at must not kill child");
+
+        let forced = terminate_checked(
+            &[ProcessId { pid, started_at: Some(started_at) }],
+            Duration::from_millis(50),
+        )
+        .await;
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("child exits after matching terminate_checked")
+            .unwrap();
+        assert!(!status.success());
+        assert!(!is_process_alive(pid));
+        #[cfg(windows)]
+        assert_eq!(forced.forced, vec![pid]);
+        #[cfg(unix)]
+        let _ = forced;
+
+        let mut std_child = sleep_std_command().spawn().unwrap();
+        let std_pid = std_child.id();
+        let std_started = process_start(std_pid).expect("std child start");
+        let survivors = terminate_checked_blocking(
+            &[ProcessId { pid: std_pid, started_at: Some(std_started) }],
+            Duration::from_millis(50),
+        );
+        let status = std_child.wait().unwrap();
+        assert!(!status.success());
+        assert!(!is_process_alive(std_pid));
+        #[cfg(windows)]
+        assert!(survivors.is_empty());
+        #[cfg(unix)]
+        let _ = survivors;
+    }
+}

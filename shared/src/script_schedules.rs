@@ -137,11 +137,14 @@ pub fn resolve_script_cwd(requested: Option<&str>, session_working_dir: Option<&
         return Ok(session_dir.map(String::from));
     };
     let path = std::path::Path::new(raw);
-    if path.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_))) {
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
         bail!("working_dir must stay inside the workspace");
     }
     if path.is_absolute() {
         return Ok(Some(raw.to_string()));
+    }
+    if path.has_root() || path.components().any(|c| matches!(c, std::path::Component::Prefix(_))) {
+        bail!("working_dir must stay inside the workspace");
     }
     let cleaned: Vec<String> = path
         .components()
@@ -577,7 +580,15 @@ mod tests {
             resolve_script_cwd(Some("agents/abc"), Some(quest)).unwrap().as_deref(),
             Some("agents/abc")
         );
+        #[cfg(unix)]
         assert_eq!(resolve_script_cwd(Some("/abs/work"), Some(quest)).unwrap().as_deref(), Some("/abs/work"));
+        #[cfg(windows)]
+        {
+            assert_eq!(resolve_script_cwd(Some(r"C:\abs\work"), Some(quest)).unwrap().as_deref(), Some(r"C:\abs\work"));
+            assert!(resolve_script_cwd(Some(r"\work"), Some(quest)).is_err());
+            assert!(resolve_script_cwd(Some("/work"), Some(quest)).is_err());
+            assert!(resolve_script_cwd(Some(r"C:work"), Some(quest)).is_err());
+        }
         assert_eq!(resolve_script_cwd(None, None).unwrap(), None);
         assert_eq!(resolve_script_cwd(Some("./subdir"), None).unwrap().as_deref(), Some("subdir"));
         assert!(resolve_script_cwd(Some("../etc"), Some(quest)).is_err());

@@ -852,7 +852,7 @@ async fn run_inner(opts: &CliOptions<'_>, plugin_dir: Option<&Path>) -> Result<C
     let mut child = cmd.spawn().context(
         "Failed to spawn cursor-agent CLI — is it installed and logged in? Run: cursor-agent login",
     )?;
-    crate::cli::announce_spawn(opts.event_tx.as_ref(), &child);
+    let root = crate::cli::announce_spawn(opts.event_tx.as_ref(), &child);
 
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
@@ -882,9 +882,7 @@ async fn run_inner(opts: &CliOptions<'_>, plugin_dir: Option<&Path>) -> Result<C
             Some(limit) => match tokio::time::timeout(limit, lines.next_line()).await {
                 Ok(next) => next?,
                 Err(_) => {
-                    if let Some(pid) = child.id() {
-                        crate::cli::kill_process_trees(vec![pid]).await;
-                    }
+                    crate::cli::kill_process_trees(root.as_slice()).await;
                     let _ = child.kill().await;
                     warn!(secs = limit.as_secs(), model = opts.model, "Cursor Agent printed nothing, stopping it");
                     anyhow::bail!("Cursor Agent printed nothing for {} minutes, so the run was stopped", limit.as_secs() / 60);

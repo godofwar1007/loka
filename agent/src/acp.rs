@@ -52,6 +52,7 @@ pub struct Setup {
 
 pub struct AcpProc {
     child: Child,
+    root: Option<crate::cli::ProcessRoot>,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
     stderr: Arc<Mutex<String>>,
@@ -169,11 +170,11 @@ impl AcpProc {
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         let mut child = command.spawn().context("Failed to start the ACP server")?;
-        crate::cli::announce_spawn(opts.event_tx.as_ref(), &child);
+        let root = crate::cli::announce_spawn(opts.event_tx.as_ref(), &child);
         let stdin = child.stdin.take().context("ACP stdin missing")?;
         let stdout = BufReader::new(child.stdout.take().context("ACP stdout missing")?).lines();
         let stderr = stderr_tail(child.stderr.take(), opts.redactor());
-        let mut proc = Self { child, stdin, stdout, stderr, next_id: 0, session: String::new(), cost_seen: 0.0, lean: opts.lean, initial_prompt: None, _keep: keep };
+        let mut proc = Self { child, root, stdin, stdout, stderr, next_id: 0, session: String::new(), cost_seen: 0.0, lean: opts.lean, initial_prompt: None, _keep: keep };
         proc.request("initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }), &mut TurnState::default(), None).await?;
         let cwd = opts.working_dir.display().to_string();
         let (opened, fresh) = match opts.session_id.filter(|_| opts.resume) {
@@ -227,8 +228,8 @@ impl AcpProc {
         &self.session
     }
 
-    pub fn pid(&self) -> Option<u32> {
-        self.child.id()
+    pub fn root(&self) -> Option<crate::cli::ProcessRoot> {
+        self.root.clone()
     }
 
     pub fn alive(&mut self) -> bool {
@@ -354,6 +355,7 @@ impl AcpProc {
     pub async fn shutdown(mut self) {
         crate::cli::shutdown_child_tree(
             &mut self.child,
+            self.root.as_ref(),
             self.stdin,
             Duration::from_secs(3),
             "warm ACP server",
