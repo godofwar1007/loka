@@ -229,7 +229,7 @@ async fn hide_from_git_as(working_dir: &Path, name: &str) {
 }
 
 fn host_servers(working_dir: &Path) -> Vec<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = loka_shared::platform::home_dir().map(PathBuf::from);
     let files = home.map(|home| home.join(".cursor").join("mcp.json")).into_iter().chain([working_dir.join(".cursor").join("mcp.json")]);
     let mut names: Vec<String> = files
         .filter_map(|file| std::fs::read(file).ok())

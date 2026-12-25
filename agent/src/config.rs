@@ -259,7 +259,7 @@ impl Config {
         let Some(cfg) = self.opencode_config_json() else {
             return Ok(());
         };
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/agent".to_string());
+        let home = loka_shared::platform::home_dir().and_then(|home| home.into_string().ok()).unwrap_or_else(|| "/home/agent".to_string());
         let dir = std::path::Path::new(&home).join(".config/opencode");
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("Failed to create opencode config dir: {}", dir.display()))?;

@@ -1,8 +1,19 @@
+use std::ffi::OsString;
 use std::path::Path;
 use tracing::{info, warn};
 
 const WANTED_OPEN_FILES: u64 = 65536;
 const MACOS_OPEN_MAX: u64 = 10240;
+
+pub const HOME_VAR: &str = "HOME";
+
+pub fn home_dir() -> Option<OsString> {
+    std::env::var_os(HOME_VAR)
+}
+
+pub fn check_home() -> std::io::Result<()> {
+    Ok(())
+}
 
 pub fn disk_space(path: &Path) -> Option<(f64, f64)> {
     use std::os::unix::ffi::OsStrExt;

@@ -25,11 +25,11 @@ impl GitHost {
         Self { home: Some(home.to_path_buf()), path: None, global_config_devnull: true }
     }
     fn home(&self) -> PathBuf {
-        self.home.clone().unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".to_string())))
+        self.home.clone().unwrap_or_else(|| PathBuf::from(loka_shared::platform::home_dir().and_then(|home| home.into_string().ok()).unwrap_or_else(|| "/root".to_string())))
     }
 
     fn home_var(&self) -> Option<PathBuf> {
-        self.home.clone().or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        self.home.clone().or_else(|| loka_shared::platform::home_dir().map(PathBuf::from))
     }
 
     fn path_var(&self) -> Option<std::ffi::OsString> {
@@ -849,7 +849,7 @@ pub fn append_git_config(command: &mut tokio::process::Command, entries: &[(&str
 }
 
 pub fn sign_with_loka_key(command: &mut tokio::process::Command, dir: &Path) -> Signing {
-    let home = command_env(command.as_std(), "HOME").map(PathBuf::from);
+    let home = command_env(command.as_std(), loka_shared::platform::HOME_VAR).map(PathBuf::from);
     let path = command_env(command.as_std(), "PATH").or_else(|| std::env::var_os("PATH"));
     let git = git_signing_for(Some(command.as_std()), dir);
     let choice = signing_choice(&git, home.as_deref(), path.as_deref());
@@ -919,7 +919,7 @@ pub fn signing_view() -> serde_json::Value {
     if let Some((_, view)) = cache.as_ref().filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(60)) {
         return view.clone();
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = loka_shared::platform::home_dir().map(PathBuf::from);
     let path = std::env::var_os("PATH");
     let dir = home.clone().unwrap_or_else(std::env::temp_dir);
     let git = git_signing_for(None, &dir);
@@ -1028,7 +1028,7 @@ pub async fn publish_commits(worktree_path: &Path, committed: &PublishCommit, ta
     if !is_quest_branch(branch, target.quest_branch) {
         bail!("Publish refused to push to {branch}: a quest only pushes its own branch ({}). Its pull request opens from that branch instead.", target.quest_branch);
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = loka_shared::platform::home_dir().map(PathBuf::from);
     if committed.api {
         match super::api_commits::replay(worktree_path, target.repo, target.onto, branch, target.quest_branch).await {
             Ok(super::api_commits::Replay::Published { .. }) => return Ok(()),
@@ -1131,7 +1131,7 @@ async fn sign_unsigned_commits_as(
 }
 
 pub async fn commit_signed(worktree_path: &Path, message: &str) -> Result<bool> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = loka_shared::platform::home_dir().map(PathBuf::from);
     commit_signed_with_home(worktree_path, message, home.as_deref(), None).await
 }
 

@@ -52,6 +52,21 @@ pub fn disk_space(path: &Path) -> Option<(f64, f64)> {
     (ok != 0).then_some((free_available as f64, total_bytes as f64))
 }
 
+pub const HOME_VAR: &str = "USERPROFILE";
+
+pub fn home_dir() -> Option<OsString> {
+    std::env::home_dir().filter(|home| home.is_absolute()).map(PathBuf::into_os_string)
+}
+
+pub fn check_home() -> std::io::Result<()> {
+    home_dir().map(|_| ()).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "Windows did not report a home folder for this user. Set USERPROFILE to your user folder and start Loka again.",
+        )
+    })
+}
+
 pub fn raise_open_files() -> Option<u64> {
     None
 }

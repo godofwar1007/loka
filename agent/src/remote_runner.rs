@@ -320,7 +320,7 @@ impl Drop for OpenScreenRun {
 const HOST_KINDS: &[&str] = &["task", "followup", "direct", "quick", "review"];
 
 fn owner_outputs_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)?;
+    let home = loka_shared::platform::home_dir().filter(|h| !h.is_empty()).map(PathBuf::from)?;
     Some(home.join("Loka").join("outputs"))
 }
 
@@ -350,7 +350,7 @@ fn extra_media_roots(job: &RunnerJob, workspace: &Path, storage_enabled: bool) -
 
 fn expand_home(path: &str) -> Option<PathBuf> {
     match path.strip_prefix("~/") {
-        Some(rest) => std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|home| PathBuf::from(home).join(rest)),
+        Some(rest) => loka_shared::platform::home_dir().filter(|h| !h.is_empty()).map(|home| PathBuf::from(home).join(rest)),
         None => Some(PathBuf::from(path)).filter(|p| p.is_absolute()),
     }
 }
@@ -387,7 +387,7 @@ async fn host_access(
         }
     }
     for path in job.host_grants.paths.iter().filter_map(|path| expand_home(path)) {
-        if path.starts_with(std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()) {
+        if path.starts_with(loka_shared::platform::home_dir().map(PathBuf::from).unwrap_or_default()) {
             let _ = tokio::fs::create_dir_all(&path).await;
         }
         if path.is_dir() {
@@ -5104,7 +5104,7 @@ fn shared_folders_view() -> Value {
     let Ok(root) = std::env::var("WORLD_RUNNER_ROOT") else {
         return json!([]);
     };
-    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
+    let home = loka_shared::platform::home_dir().and_then(|home| home.into_string().ok()).filter(|h| !h.is_empty());
     let folders: Vec<Value> = read_shared_folders(Path::new(&root))
         .into_iter()
         .map(|f| {

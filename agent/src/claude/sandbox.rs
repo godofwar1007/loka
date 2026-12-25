@@ -528,7 +528,7 @@ pub(crate) fn allow_approved_read_paths(settings: &mut Value, paths: &[PathBuf])
     if paths.is_empty() {
         return;
     }
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).and_then(|h| std::fs::canonicalize(h).ok());
+    let home = loka_shared::platform::home_dir().filter(|h| !h.is_empty()).and_then(|h| std::fs::canonicalize(h).ok());
     let mut spellings: Vec<String> = Vec::new();
     for path in paths {
         for spelling in crate::cli::both_spellings(path) {

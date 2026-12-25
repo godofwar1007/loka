@@ -104,6 +104,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn serve() -> anyhow::Result<()> {
+    loka_shared::platform::check_home()?;
     let service = if std::env::args().nth(1).as_deref() == Some("runner") { "runner" } else { "world" };
     {
         use tracing_subscriber::prelude::*;

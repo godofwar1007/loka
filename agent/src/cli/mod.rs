@@ -246,7 +246,7 @@ pub(crate) fn runner_private_paths() -> Vec<PathBuf> {
         .map(|root| private_paths_in(Path::new(&root)))
         .unwrap_or_default();
     if !paths.is_empty() {
-        if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+        if let Some(home) = loka_shared::platform::home_dir().filter(|home| !home.is_empty()) {
             paths.extend(LOKA_APP_PRIVATE.iter().map(|rel| Path::new(&home).join(rel)));
         }
     }
@@ -2010,7 +2010,7 @@ fn resolve_writable_candidate(path: &Path, require_existing_dir: bool) -> Option
 }
 
 pub(crate) fn extra_writable(environment: &BTreeMap<String, String>) -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).and_then(|h| std::fs::canonicalize(h).ok());
+    let home = loka_shared::platform::home_dir().filter(|h| !h.is_empty()).and_then(|h| std::fs::canonicalize(h).ok());
     let mut private: Vec<PathBuf> = runner_private_paths();
     private.extend(std::env::var_os("WORLD_RUNNER_ROOT").filter(|root| !root.is_empty()).map(PathBuf::from));
     private.extend(std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect::<Vec<_>>()).unwrap_or_default());
@@ -2067,7 +2067,7 @@ pub(crate) fn extra_writable_with_home(
 }
 
 pub(crate) fn approved_readable_adc(environment: &BTreeMap<String, String>) -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).and_then(|h| std::fs::canonicalize(h).ok());
+    let home = loka_shared::platform::home_dir().filter(|h| !h.is_empty()).and_then(|h| std::fs::canonicalize(h).ok());
     approved_readable_adc_with_home(environment, home.as_deref())
 }
 

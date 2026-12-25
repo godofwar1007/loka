@@ -39,7 +39,7 @@ fn host_servers() -> Vec<String> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+        .or_else(|| loka_shared::platform::home_dir().map(|home| PathBuf::from(home).join(".config")));
     let Some(dir) = base.map(|base| base.join("opencode")) else {
         return Vec::new();
     };
@@ -219,7 +219,7 @@ fn xdg_dir(name: &str, fallback: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|home| PathBuf::from(home).join(fallback)))
+        .or_else(|| loka_shared::platform::home_dir().filter(|h| !h.is_empty()).map(|home| PathBuf::from(home).join(fallback)))
         .map(|dir| dir.join("opencode"))
 }
 

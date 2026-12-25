@@ -7,9 +7,12 @@ mod windows;
 
 #[cfg(unix)]
 pub use unix::{
+    HOME_VAR,
     account_shell,
+    check_home,
     disk_space,
     hide_process_memory,
+    home_dir,
     host_name,
     login_shell,
     open_files,
@@ -20,9 +23,12 @@ pub use unix::{
 };
 #[cfg(windows)]
 pub use windows::{
+    HOME_VAR,
     account_shell,
+    check_home,
     disk_space,
     hide_process_memory,
+    home_dir,
     host_name,
     login_shell,
     open_files,
@@ -143,6 +149,60 @@ mod tests {
         assert!(process_cpu_seconds().is_some_and(|seconds| seconds.is_finite() && seconds >= 0.0));
         assert!(resident_bytes().is_some_and(|bytes| bytes > 0));
         assert!(open_files().is_some_and(|count| count > 0));
+    }
+
+    #[test]
+    #[ignore]
+    fn home_child() {
+        println!("home={:?} ok={}", home_dir(), check_home().is_ok());
+    }
+
+    fn home_seen_with(vars: &[(&str, Option<&str>)]) -> String {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "platform::tests::home_child", "--ignored", "--nocapture"]);
+        for (name, value) in vars {
+            match value {
+                Some(value) => child.env(name, value),
+                None => child.env_remove(name),
+            };
+        }
+        let output = child.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let line = text.lines().find_map(|line| line.split_once("home=")).expect("the child prints its home");
+        line.1.to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_dir_is_exactly_the_home_variable() {
+        assert_eq!(HOME_VAR, "HOME");
+        for value in ["/home/someone", "relative", ""] {
+            assert_eq!(home_seen_with(&[("HOME", Some(value))]), format!("Some({value:?}) ok=true"));
+        }
+        assert_eq!(home_seen_with(&[("HOME", None), ("USERPROFILE", Some("/elsewhere"))]), "None ok=true");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn home_dir_is_the_windows_user_folder_and_never_home() {
+        assert_eq!(HOME_VAR, "USERPROFILE");
+        let chosen = r"C:\Users\Someone Else";
+        let expected = format!("Some({chosen:?}) ok=true");
+        assert_eq!(home_seen_with(&[("USERPROFILE", Some(chosen)), ("HOME", None)]), expected);
+        for home in [r"D:\git-home", "/c/Users/git", ""] {
+            assert_eq!(home_seen_with(&[("USERPROFILE", Some(chosen)), ("HOME", Some(home))]), expected);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_user_folder_variable_falls_back_to_the_profile_and_a_bad_one_is_an_error() {
+        let wrong_home = ("HOME", Some(r"D:\git-home"));
+        let profile = home_seen_with(&[("USERPROFILE", None), wrong_home]);
+        assert!(profile.ends_with("ok=true") && profile.contains(r":\\") && !profile.contains("git-home"), "{profile}");
+        assert_eq!(home_seen_with(&[("USERPROFILE", Some("")), wrong_home]), profile);
+        assert_eq!(home_seen_with(&[("USERPROFILE", Some("not-a-full-path")), wrong_home]), "None ok=false");
     }
 
     #[test]
