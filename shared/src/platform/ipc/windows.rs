@@ -1,8 +1,11 @@
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -11,15 +14,19 @@ use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeS
 use tracing::warn;
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS,
-    GENERIC_READ,
+    ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
+    ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
 use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
-    FileDispositionInfoEx, SECURITY_IDENTIFICATION, SetFileInformationByHandle,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FileDispositionInfoEx, PIPE_ACCESS_DUPLEX, ReadFile,
+    SECURITY_IDENTIFICATION, SetFileInformationByHandle, WriteFile,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE};
+use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
 
 use crate::platform::windows::{
     LocalAllocGuard, current_user_sid, private_file_sddl, security_descriptor_from_sddl, sid_to_string,
@@ -30,6 +37,7 @@ const PIPE_PREFIX: &str = r"\\.\pipe\loka-";
 const PIPE_BUFFER: u32 = 64 * 1024;
 const MARKER_LIMIT: u64 = 256;
 const BUSY_LIMIT: Duration = Duration::from_secs(5);
+const STOPPED: u32 = WAIT_OBJECT_0 + 1;
 
 fn new_pipe_name() -> String {
     format!("{PIPE_PREFIX}{}-{}", std::process::id(), Uuid::new_v4().simple())
@@ -273,6 +281,213 @@ impl AsyncWrite for IpcStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.poll_flush(cx)
+    }
+}
+
+fn new_event() -> io::Result<OwnedHandle> {
+    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if event.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(event) })
+}
+
+fn open_blocking(name: &str) -> io::Result<OwnedHandle> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_OVERLAPPED)
+        .security_qos_flags(SECURITY_IDENTIFICATION)
+        .open(name)
+        .map(OwnedHandle::from)
+}
+
+fn create_blocking_instance(name: &str) -> io::Result<OwnedHandle> {
+    let descriptor = pipe_descriptor()?;
+    let attributes = pipe_attributes(&descriptor);
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let pipe = unsafe {
+        CreateNamedPipeW(
+            wide.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            PIPE_BUFFER,
+            PIPE_BUFFER,
+            0,
+            &attributes,
+        )
+    };
+    if pipe == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(pipe) })
+}
+
+fn timeout_millis(timeout: Option<Duration>) -> io::Result<u32> {
+    match timeout {
+        None => Ok(INFINITE),
+        Some(Duration::ZERO) => Err(io::Error::new(io::ErrorKind::InvalidInput, "cannot set a 0 duration timeout")),
+        Some(limit) => Ok(limit.as_nanos().div_ceil(1_000_000).min(u128::from(INFINITE - 1)) as u32),
+    }
+}
+
+#[derive(Debug)]
+struct Shared {
+    pipe: Mutex<Option<Arc<OwnedHandle>>>,
+    stopped: OwnedHandle,
+    read_timeout: AtomicU32,
+    write_timeout: AtomicU32,
+}
+
+impl Shared {
+    fn transfer(&self, timeout: &AtomicU32, start: impl FnOnce(HANDLE, *mut OVERLAPPED) -> i32) -> io::Result<Option<usize>> {
+        let Some(pipe) = self.pipe.lock().unwrap().clone() else {
+            return Ok(None);
+        };
+        let done = new_event()?;
+        let handle = pipe.as_raw_handle();
+        let events = [done.as_raw_handle(), self.stopped.as_raw_handle()];
+        let mut operation = OVERLAPPED { hEvent: done.as_raw_handle(), ..Default::default() };
+        let operation: *mut OVERLAPPED = &mut operation;
+        if start(handle, operation) == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                return Err(error);
+            }
+        }
+        let mut moved = 0;
+        let (waited, finished) = unsafe {
+            let waited = WaitForMultipleObjects(2, events.as_ptr(), 0, timeout.load(Ordering::Relaxed));
+            if waited != WAIT_OBJECT_0 {
+                CancelIoEx(handle, operation);
+            }
+            (waited, GetOverlappedResult(handle, operation, &mut moved, 1) != 0)
+        };
+        if finished {
+            return Ok(Some(moved as usize));
+        }
+        let error = io::Error::last_os_error();
+        match (error.raw_os_error().map(|code| code as u32), waited) {
+            (Some(ERROR_OPERATION_ABORTED), WAIT_TIMEOUT) => Err(io::ErrorKind::TimedOut.into()),
+            (Some(ERROR_OPERATION_ABORTED), STOPPED) => Ok(None),
+            _ => Err(error),
+        }
+    }
+
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        let read = self.transfer(&self.read_timeout, |pipe, operation| unsafe {
+            ReadFile(pipe, buf.as_mut_ptr(), len, std::ptr::null_mut(), operation)
+        });
+        match read {
+            Ok(read) => Ok(read.unwrap_or(0)),
+            Err(error) if is_closed(&error) => Ok(0),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn write(&self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        let written = self.transfer(&self.write_timeout, |pipe, operation| unsafe {
+            WriteFile(pipe, buf.as_ptr(), len, std::ptr::null_mut(), operation)
+        });
+        write_result(written)?.ok_or_else(|| io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+#[derive(Debug)]
+pub struct SyncIpcStream(Arc<Shared>);
+
+impl SyncIpcStream {
+    fn new(pipe: OwnedHandle) -> io::Result<Self> {
+        Ok(Self(Arc::new(Shared {
+            pipe: Mutex::new(Some(Arc::new(pipe))),
+            stopped: new_event()?,
+            read_timeout: AtomicU32::new(INFINITE),
+            write_timeout: AtomicU32::new(INFINITE),
+        })))
+    }
+
+    pub fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
+        let name = read_marker(path.as_ref())?;
+        let started = Instant::now();
+        loop {
+            if let Some(pipe) = opened(open_blocking(&name))? {
+                return Self::new(pipe);
+            }
+            std::thread::sleep(busy_wait(started)?);
+        }
+    }
+
+    pub fn pair() -> io::Result<(Self, Self)> {
+        let name = new_pipe_name();
+        let server = create_blocking_instance(&name)?;
+        let client = open_blocking(&name)?;
+        Ok((Self::new(server)?, Self::new(client)?))
+    }
+
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self(self.0.clone()))
+    }
+
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.0.read_timeout.store(timeout_millis(timeout)?, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.0.write_timeout.store(timeout_millis(timeout)?, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        if how != Shutdown::Both {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "a pipe cannot close only one direction"));
+        }
+        self.0.pipe.lock().unwrap().take();
+        if unsafe { SetEvent(self.0.stopped.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Read for &SyncIpcStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Read for SyncIpcStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for &SyncIpcStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Write for SyncIpcStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 

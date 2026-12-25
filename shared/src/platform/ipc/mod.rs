@@ -14,4 +14,5 @@ pub use unix::{
 pub use windows::{
     IpcListener,
     IpcStream,
+    SyncIpcStream,
 };
