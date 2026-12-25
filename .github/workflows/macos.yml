@@ -14,6 +14,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Rust version
+        run: rustc --version --verbose
+
       - name: Check
         run: cargo check --workspace --all-targets
 
@@ -24,3 +27,41 @@ jobs:
       - name: Test agent
         if: ${{ !cancelled() }}
         run: cargo test -p loka-agent --lib --bins --no-fail-fast
+
+  clippy-linux:
+    name: Clippy warnings on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust version
+        run: |
+          rustc --version --verbose
+          cargo clippy --version
+
+      - name: List Clippy warnings
+        run: cargo clippy --workspace
+
+  clippy-windows:
+    name: Clippy warnings on Windows (shared)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust version
+        run: |
+          rustc --version --verbose
+          cargo clippy --version
+
+      - name: List Clippy warnings
+        run: cargo clippy -p loka-shared --all-targets
