@@ -458,6 +458,11 @@ pub(crate) fn both_spellings(path: &Path) -> Vec<PathBuf> {
             }
         }
     }
+    for alias in spellings.iter().flat_map(|known| loka_shared::platform::path_aliases(known)).collect::<Vec<_>>() {
+        if !spellings.contains(&alias) {
+            spellings.push(alias);
+        }
+    }
     spellings
 }
 
@@ -902,7 +907,7 @@ const SOCKET_PATH_MAX: usize = 100;
 
 pub(crate) fn socket_path(wanted: &Path) -> std::io::Result<PathBuf> {
     let text = wanted.to_string_lossy();
-    if text.len() <= SOCKET_PATH_MAX && !text.chars().any(char::is_whitespace) {
+    if !loka_shared::platform::SHORT_SOCKET_PATHS || text.len() <= SOCKET_PATH_MAX && !text.chars().any(char::is_whitespace) {
         return Ok(wanted.to_path_buf());
     }
     let dir = short_runner_dir(&std::env::temp_dir(), wanted)?;

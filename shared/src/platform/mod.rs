@@ -9,6 +9,7 @@ mod windows;
 pub use unix::{
     HOME_VAR,
     HOST_ENV,
+    SHORT_SOCKET_PATHS,
     account_shell,
     check_home,
     disk_space,
@@ -18,6 +19,7 @@ pub use unix::{
     host_name,
     login_shell,
     open_files,
+    path_aliases,
     process_cpu_seconds,
     raise_open_files,
     resident_bytes,
@@ -28,6 +30,7 @@ pub use unix::{
 pub use windows::{
     HOME_VAR,
     HOST_ENV,
+    SHORT_SOCKET_PATHS,
     account_shell,
     check_home,
     disk_space,
@@ -37,6 +40,7 @@ pub use windows::{
     host_name,
     login_shell,
     open_files,
+    path_aliases,
     process_cpu_seconds,
     raise_open_files,
     resident_bytes,
@@ -258,6 +262,63 @@ mod tests {
         if let Some(seen) = run("node.exe", &["-e", script]) {
             let home = home_dir().unwrap().into_string().unwrap();
             assert!(seen.starts_with(&format!("{home}|")) && seen.trim_end().ends_with("|4"), "{seen}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_paths_have_no_other_form() {
+        assert!(SHORT_SOCKET_PATHS);
+        assert!(path_aliases(&std::env::temp_dir()).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_is_known_by_its_long_short_and_git_bash_forms() {
+        assert!(!SHORT_SOCKET_PATHS);
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("loka alias {}", Uuid::new_v4().simple()));
+        let dir = base.join("Someone Else With Spaces");
+        std::fs::create_dir_all(&dir).unwrap();
+        let long = dir.to_str().unwrap().strip_prefix(r"\\?\").unwrap().to_string();
+        let bash = |path: &str| format!("/{}{}", path[..1].to_lowercase(), path[2..].replace('\\', "/"));
+        let has = |forms: &[std::path::PathBuf], wanted: &str| forms.iter().any(|form| form.to_str() == Some(wanted));
+
+        let forms = path_aliases(&dir);
+        assert!(has(&forms, &long) && has(&forms, &bash(&long)), "{forms:?}");
+        assert!(!has(&forms, dir.to_str().unwrap()), "the given form is not repeated: {forms:?}");
+        for form in &forms {
+            let text = form.to_str().unwrap();
+            let native = match text.strip_prefix('/') {
+                Some(rest) => format!("{}:{}", &rest[..1], &rest[1..]),
+                None => text.to_string(),
+            };
+            assert_eq!(std::fs::canonicalize(&native).unwrap(), dir, "{text} names another folder");
+        }
+
+        let missing = path_aliases(&dir.join("not there yet.sock"));
+        assert!(has(&missing, &format!(r"{long}\not there yet.sock")), "{missing:?}");
+
+        match forms.iter().filter_map(|form| form.to_str()).find(|form| form.contains('~') && !form.starts_with('/')) {
+            Some(short) => {
+                assert!(!short.contains(' '), "{short}");
+                assert!(has(&forms, &bash(short)), "{forms:?}");
+                assert!(has(&missing, &format!(r"{short}\not there yet.sock")), "{missing:?}");
+                let back = path_aliases(Path::new(short));
+                assert!(has(&back, &bash(short)), "{back:?}");
+            }
+            None => eprintln!("skipped: this drive makes no 8.3 names"),
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_and_odd_paths_have_the_right_forms() {
+        let forms = |path: &str| path_aliases(Path::new(path)).into_iter().map(|form| form.into_os_string().into_string().unwrap()).collect::<Vec<_>>();
+        assert_eq!(forms(r"\\?\Q:\no such place\x"), [r"Q:\no such place\x", "/q/no such place/x"]);
+        assert_eq!(forms(r"\\?\UNC\loka-no-host.invalid\share\x"), [r"\\loka-no-host.invalid\share\x", "//loka-no-host.invalid/share/x"]);
+        for odd in ["", "relative", r"\no-drive", r"C:no-root", r"\\?\Volume{00000000-0000-0000-0000-000000000000}\x"] {
+            assert_eq!(forms(odd), Vec::<String>::new(), "{odd}");
         }
     }
 

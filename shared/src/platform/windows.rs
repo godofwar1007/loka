@@ -2,7 +2,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::Duration;
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
@@ -17,8 +17,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfoEx, GetDiskFreeSpaceExW, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfoEx, GetDiskFreeSpaceExW, GetShortPathNameW,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::SystemInformation::{
@@ -65,6 +65,58 @@ pub fn check_home() -> std::io::Result<()> {
             "Windows did not report a home folder for this user. Set USERPROFILE to your user folder and start Loka again.",
         )
     })
+}
+
+pub const SHORT_SOCKET_PATHS: bool = false;
+
+fn plain_path(path: &Path) -> Option<PathBuf> {
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else { return None };
+    let mut plain = match prefix.kind() {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => format!("{}:", drive as char),
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => format!(r"\\{}\{}", server.to_str()?, share.to_str()?),
+        _ => return None,
+    };
+    if parts.next() != Some(Component::RootDir) {
+        return None;
+    }
+    plain.push('\\');
+    Some(PathBuf::from(plain).join(parts.as_path()))
+}
+
+fn short_name(path: &Path) -> Option<PathBuf> {
+    let wide = encode_wide_null(path.as_os_str())?;
+    let size = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    let mut buffer = vec![0u16; size as usize];
+    let written = unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), size) };
+    (written > 0 && written < size).then(|| PathBuf::from(OsString::from_wide(&buffer[..written as usize])))
+}
+
+fn short_path(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find_map(|known| {
+        let short = plain_path(&short_name(known)?)?;
+        let rest = path.strip_prefix(known).ok()?;
+        Some(if rest.as_os_str().is_empty() { short } else { short.join(rest) })
+    })
+}
+
+fn git_bash_path(plain: &Path) -> Option<PathBuf> {
+    let text = plain.to_str()?.replace('\\', "/");
+    let Some((drive, rest)) = text.split_once(':') else { return Some(PathBuf::from(text)) };
+    Some(PathBuf::from(format!("/{}{rest}", drive.to_ascii_lowercase())))
+}
+
+pub fn path_aliases(path: &Path) -> Vec<PathBuf> {
+    let plain = plain_path(path);
+    let short = short_path(path);
+    let bash = [&plain, &short].map(|form| git_bash_path(form.as_deref()?));
+    let mut aliases: Vec<PathBuf> = Vec::new();
+    for form in [plain, short].into_iter().chain(bash).flatten() {
+        if form.as_os_str() != path.as_os_str() && !aliases.iter().any(|known| known.as_os_str() == form.as_os_str()) {
+            aliases.push(form);
+        }
+    }
+    aliases
 }
 
 pub const HOST_ENV: &[&str] = &[

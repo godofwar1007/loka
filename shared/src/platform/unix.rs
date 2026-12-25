@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
 const WANTED_OPEN_FILES: u64 = 65536;
@@ -13,6 +13,12 @@ pub fn home_dir() -> Option<OsString> {
 
 pub fn check_home() -> std::io::Result<()> {
     Ok(())
+}
+
+pub const SHORT_SOCKET_PATHS: bool = true;
+
+pub fn path_aliases(_path: &Path) -> Vec<PathBuf> {
+    Vec::new()
 }
 
 pub const HOST_ENV: &[&str] = &[];
