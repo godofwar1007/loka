@@ -1,0 +1,26 @@
+name: macOS
+
+on:
+  push:
+    branches: ["ci/macos-*"]
+
+jobs:
+  rust:
+    name: Rust on macOS
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Check
+        run: cargo check --workspace --all-targets
+
+      - name: Test shared
+        if: ${{ !cancelled() }}
+        run: cargo test -p loka-shared --no-fail-fast
+
+      - name: Test agent
+        if: ${{ !cancelled() }}
+        run: cargo test -p loka-agent --lib --bins --no-fail-fast
