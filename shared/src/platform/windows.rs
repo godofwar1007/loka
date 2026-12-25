@@ -155,6 +155,10 @@ pub fn env_name_starts_with(name: &str, prefix: &str) -> bool {
     name.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix))
 }
 
+pub fn disk_bytes(meta: &std::fs::Metadata) -> u64 {
+    if meta.is_file() { meta.len() } else { 0 }
+}
+
 pub fn raise_open_files() -> Option<u64> {
     None
 }

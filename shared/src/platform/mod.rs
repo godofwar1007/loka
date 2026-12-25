@@ -13,6 +13,7 @@ pub use unix::{
     account_shell,
     check_home,
     create_dir_with_private_acl,
+    disk_bytes,
     disk_space,
     env_name_starts_with,
     hide_process_memory,
@@ -35,6 +36,7 @@ pub use windows::{
     account_shell,
     check_home,
     create_dir_with_private_acl,
+    disk_bytes,
     disk_space,
     env_name_starts_with,
     hide_process_memory,
@@ -55,6 +57,20 @@ mod tests {
     use super::*;
     use std::path::Path;
     use uuid::Uuid;
+
+    #[test]
+    fn disk_bytes_counts_what_a_file_holds() {
+        let dir = std::env::temp_dir().join(format!("loka-bytes-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("big.bin"), vec![1u8; 2_000_000]).unwrap();
+        std::fs::write(dir.join("empty"), b"").unwrap();
+        let bytes = |path: &Path| disk_bytes(&std::fs::symlink_metadata(path).unwrap());
+        let (big, empty, folder) = (bytes(&dir.join("big.bin")), bytes(&dir.join("empty")), bytes(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!((2_000_000..2_200_000).contains(&big), "{big}");
+        assert_eq!(empty, 0);
+        assert!(folder < 200_000, "{folder}");
+    }
 
     #[test]
     fn disk_space_reports_dirs_files_canonical_paths_and_rejects_missing() {

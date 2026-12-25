@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+use loka_shared::platform::disk_bytes;
 pub(crate) use loka_shared::platform::process::mentions;
 use loka_shared::platform::process::{ProcessId, identify_processes, list_commands, list_commands_with_parent};
 use loka_shared::run_recording::LOW_DISK_BYTES;
@@ -326,13 +326,13 @@ pub(crate) fn dir_size(path: &Path) -> u64 {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            total += meta.blocks() * 512;
+            total += disk_bytes(&meta);
             if meta.is_dir() {
                 stack.push(entry.path());
             }
         }
     }
-    total + std::fs::symlink_metadata(path).map(|meta| meta.blocks() * 512).unwrap_or(0)
+    total + std::fs::symlink_metadata(path).map(|meta| disk_bytes(&meta)).unwrap_or(0)
 }
 
 pub(crate) async fn remove_temp_dir(dir: PathBuf) -> Option<u64> {
