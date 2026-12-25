@@ -12,6 +12,7 @@ pub use unix::{
     SHORT_SOCKET_PATHS,
     account_shell,
     check_home,
+    create_dir_with_private_acl,
     disk_space,
     env_name_starts_with,
     hide_process_memory,
@@ -33,6 +34,7 @@ pub use windows::{
     SHORT_SOCKET_PATHS,
     account_shell,
     check_home,
+    create_dir_with_private_acl,
     disk_space,
     env_name_starts_with,
     hide_process_memory,
@@ -320,6 +322,93 @@ mod tests {
         for odd in ["", "relative", r"\no-drive", r"C:no-root", r"\\?\Volume{00000000-0000-0000-0000-000000000000}\x"] {
             assert_eq!(forms(odd), Vec::<String>::new(), "{odd}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_callers_make_their_private_folders_themselves() {
+        let dir = std::env::temp_dir().join(format!("loka-acl-none-{}", Uuid::new_v4().simple()));
+        create_dir_with_private_acl(&dir).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[cfg(windows)]
+    fn only_we_and_the_system_have_access(path: &Path) -> bool {
+        let sddl = windows::file_dacl_sddl(path).unwrap();
+        let us = windows::current_user_sid().unwrap();
+        let holders: Vec<&str> = sddl.split('(').skip(1).map(|rule| rule.trim_end_matches(')').rsplit(';').next().unwrap()).collect();
+        let full = sddl.split('(').skip(1).all(|rule| rule.starts_with("A;") && rule.contains(";FA;"));
+        full && holders.len() == 2 && holders.contains(&us.as_str()) && holders.contains(&"SY")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_private_folder_and_everything_in_it_belong_to_us_and_the_system_only() {
+        let base = std::env::temp_dir().join(format!("loka private {}", Uuid::new_v4().simple()));
+        let dir = base.join("made on the way").join("leases");
+        create_dir_with_private_acl(&dir).unwrap();
+        assert!(only_we_and_the_system_have_access(&dir), "{}", windows::file_dacl_sddl(&dir).unwrap());
+        assert!(windows::file_dacl_sddl(&dir).unwrap().starts_with("D:P"), "nothing is taken over from the parent folder");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        for file in [dir.join("mcp.json"), dir.join("sub").join("credentials")] {
+            std::fs::write(&file, "secret").unwrap();
+            assert!(only_we_and_the_system_have_access(&file), "{}", windows::file_dacl_sddl(&file).unwrap());
+        }
+        create_dir_with_private_acl(&dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("mcp.json")).unwrap(), b"secret");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn our_own_open_folder_is_closed_with_the_files_already_in_it() {
+        let dir = std::env::temp_dir().join(format!("loka-open-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("old"), "secret").unwrap();
+        let everyone = std::process::Command::new("icacls").arg(&dir).args(["/grant", "*S-1-1-0:(OI)(CI)F"]).output().unwrap();
+        assert!(everyone.status.success(), "{everyone:?}");
+        assert!(!only_we_and_the_system_have_access(&dir) && !only_we_and_the_system_have_access(&dir.join("old")));
+        create_dir_with_private_acl(&dir).unwrap();
+        for path in [dir.clone(), dir.join("old")] {
+            assert!(only_we_and_the_system_have_access(&path), "{}", windows::file_dacl_sddl(&path).unwrap());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_or_a_file_never_becomes_a_private_folder() {
+        let base = std::env::temp_dir().join(format!("loka-planted-{}", Uuid::new_v4().simple()));
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let before = windows::file_dacl_sddl(&elsewhere).unwrap();
+        let junction = base.join("junction");
+        let made = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(&junction).arg(&elsewhere).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let file = base.join("file");
+        std::fs::write(&file, "x").unwrap();
+        for planted in [&junction, &file] {
+            let error = create_dir_with_private_acl(planted).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{}: {error}", planted.display());
+        }
+        assert_eq!(windows::file_dacl_sddl(&elsewhere).unwrap(), before, "the folder behind the junction is untouched");
+        for invalid in [Path::new(""), Path::new(r"C:\"), Path::new("..")] {
+            assert_eq!(create_dir_with_private_acl(invalid).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        }
+        std::fs::remove_dir(&junction).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_real_folder_of_this_user_is_ours() {
+        let us = windows::current_user_sid().unwrap();
+        assert!(windows::is_our_folder(true, false, &us, &us));
+        assert!(!windows::is_our_folder(true, false, "S-1-5-32-544", &us));
+        assert!(!windows::is_our_folder(true, true, &us, &us));
+        assert!(!windows::is_our_folder(false, false, &us, &us));
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        assert_eq!(create_dir_with_private_acl(&system).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     #[test]

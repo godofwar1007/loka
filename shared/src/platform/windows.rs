@@ -6,19 +6,25 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::Duration;
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_SHARING_VIOLATION, FILETIME, GENERIC_WRITE,
-    HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, FILETIME,
+    GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    SE_OBJECT_TYPE, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
+    CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfoEx, GetDiskFreeSpaceExW, GetShortPathNameW,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL, SetFileInformationByHandle,
+    WRITE_DAC,
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::SystemInformation::{
@@ -571,11 +577,121 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-fn dacl_sddl_from_descriptor(descriptor: PSECURITY_DESCRIPTOR) -> std::io::Result<String> {
-    use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
-    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+fn private_dir_sddl() -> std::io::Result<String> {
+    let sid = current_user_sid()?;
+    Ok(format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)"))
+}
 
+pub fn create_dir_with_private_acl(dir: &Path) -> std::io::Result<()> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid private folder path");
+    let name = dir.file_name().ok_or_else(invalid)?;
+    let parent = dir.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let target = std::fs::canonicalize(parent)?.join(name);
+    let wide = encode_wide_null(target.as_os_str()).ok_or_else(invalid)?;
+    let descriptor = security_descriptor_from_sddl(&private_dir_sddl()?)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: 0,
+    };
+    if unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) } == 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    keep_dir_private(&target, &descriptor)
+}
+
+fn keep_dir_private(dir: &Path, wanted: &LocalAllocGuard) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let refused = |reason: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{} {reason}", dir.display()));
+    let folder = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)?;
+    let found = folder.metadata()?;
+    let (owner, us) = (owner_sid(&folder, SE_FILE_OBJECT)?, current_user_sid()?);
+    if !is_our_folder(found.is_dir(), found.file_type().is_symlink(), &owner, &us) {
+        return Err(refused("already exists and is not a folder of this user, so it cannot be a private folder"));
+    }
+    let private = access_rules(&dacl_sddl_from_descriptor(wanted.0)?).ok_or_else(|| refused("has no private access rules"))?;
+    let is_private = || Ok::<bool, std::io::Error>(access_rules(&handle_dacl_sddl(&folder)?).as_ref() == Some(&private));
+    if is_private()? {
+        return Ok(());
+    }
+    set_private_dacl(&folder, wanted)?;
+    if !is_private()? {
+        return Err(refused("could not be closed to other users"));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_our_folder(is_dir: bool, is_link: bool, owner: &str, us: &str) -> bool {
+    is_dir && !is_link && owner == us
+}
+
+fn access_rules(sddl: &str) -> Option<String> {
+    let rules = sddl.strip_prefix("D:PAI").or_else(|| sddl.strip_prefix("D:P"))?;
+    Some(rules.to_string())
+}
+
+fn set_private_dacl(object: &impl AsRawHandle, wanted: &LocalAllocGuard) -> std::io::Result<()> {
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let read = unsafe { GetSecurityDescriptorDacl(wanted.0, &mut present, &mut dacl, &mut defaulted) };
+    if read == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if present == 0 || dacl.is_null() {
+        return Err(std::io::Error::other("the private access rules are empty"));
+    }
+    let status = unsafe {
+        SetSecurityInfo(
+            object.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(())
+}
+
+pub(super) fn owner_sid(object: &impl AsRawHandle, kind: SE_OBJECT_TYPE) -> std::io::Result<String> {
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            object.as_raw_handle(),
+            kind,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    let _descriptor_guard = LocalAllocGuard(descriptor);
+    if owner.is_null() {
+        return Err(std::io::Error::other("the object has no owner"));
+    }
+    sid_to_string(owner)
+}
+
+fn dacl_sddl_from_descriptor(descriptor: PSECURITY_DESCRIPTOR) -> std::io::Result<String> {
     let mut sddl_ptr: *mut u16 = std::ptr::null_mut();
     let ok = unsafe {
         ConvertSecurityDescriptorToStringSecurityDescriptorW(
@@ -596,19 +712,13 @@ fn dacl_sddl_from_descriptor(descriptor: PSECURITY_DESCRIPTOR) -> std::io::Resul
 #[cfg(test)]
 pub(crate) fn file_dacl_sddl(path: &Path) -> std::io::Result<String> {
     use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
 
     let canonical = std::fs::canonicalize(path)?;
-    let file = std::fs::OpenOptions::new().access_mode(READ_CONTROL).open(&canonical)?;
+    let file = std::fs::OpenOptions::new().access_mode(READ_CONTROL).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&canonical)?;
     handle_dacl_sddl(&file)
 }
 
-#[cfg(test)]
 pub(crate) fn handle_dacl_sddl(object: &impl AsRawHandle) -> std::io::Result<String> {
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
-    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
-
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     let status = unsafe {
         GetSecurityInfo(

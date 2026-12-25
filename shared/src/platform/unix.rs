@@ -149,6 +149,10 @@ pub fn account_shell() -> Option<String> {
     unsafe { std::ffi::CStr::from_ptr(entry.pw_shell) }.to_str().ok().map(str::to_string)
 }
 
+pub fn create_dir_with_private_acl(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};

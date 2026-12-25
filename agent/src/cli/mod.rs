@@ -622,6 +622,7 @@ pub(crate) fn owned_temp_dir(working_dir: &Path) -> Option<PathBuf> {
 }
 
 fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    loka_shared::platform::create_dir_with_private_acl(dir)?;
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]

@@ -4429,6 +4429,7 @@ async fn prepare_root(root: &Path) -> Result<()> {
     tokio::fs::create_dir_all(root).await?;
     let _ = secure_create_dir(root, Path::new("repos"), true).await?;
     let _ = secure_create_dir(root, Path::new("workspaces"), true).await?;
+    loka_shared::platform::create_dir_with_private_acl(&root.join("leases"))?;
     let _ = secure_create_dir(root, Path::new("leases"), false).await?;
     let _ = secure_create_dir(root, Path::new("omp"), false).await?;
     let _ = secure_create_dir(root, Path::new("omp/sessions"), true).await?;
