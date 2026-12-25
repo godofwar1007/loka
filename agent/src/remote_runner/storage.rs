@@ -539,7 +539,7 @@ fn opencode_database() -> Option<PathBuf> {
     let data = std::env::var_os("XDG_DATA_HOME")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").filter(|home| !home.is_empty()).map(|home| PathBuf::from(home).join(".local/share")))?;
+        .or_else(|| loka_shared::platform::home_dir().filter(|home| !home.is_empty()).map(|home| PathBuf::from(home).join(".local/share")))?;
     Some(data.join("opencode/opencode.db"))
 }
 

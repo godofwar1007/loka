@@ -29,7 +29,7 @@ pub struct TranscriptRoots {
 
 impl TranscriptRoots {
     pub fn from_env() -> Self {
-        let home = std::env::var_os("HOME")
+        let home = loka_shared::platform::home_dir()
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
         let claude_projects = std::env::var_os("CLAUDE_CONFIG_DIR")

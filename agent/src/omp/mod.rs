@@ -154,7 +154,7 @@ pub(crate) fn local_auth_models(
 }
 
 pub(crate) fn validated_vertex_adc_path(value: &str) -> Result<PathBuf> {
-    let home = std::env::var_os("HOME")
+    let home = loka_shared::platform::home_dir()
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
         .context("HOME is required for a Vertex credential file grant")?;
@@ -276,7 +276,7 @@ pub fn state_dir() -> PathBuf {
 }
 
 fn home() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/agent".to_string()))
+    PathBuf::from(loka_shared::platform::home_dir().and_then(|home| home.into_string().ok()).unwrap_or_else(|| "/home/agent".to_string()))
 }
 
 pub fn config_source() -> PathBuf {

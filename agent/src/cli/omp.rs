@@ -45,7 +45,7 @@ const CAPABILITIES: CliCapabilities = CliCapabilities {
 fn omp_configured() -> bool {
     let dir = std::env::var_os("OMP_CONFIG_DIR")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".omp").join("agent")));
+        .or_else(|| loka_shared::platform::home_dir().map(|home| Path::new(&home).join(".omp").join("agent")));
     dir.is_some_and(|dir| dir.join("models.yml").is_file() || dir.join("models.yaml").is_file())
 }
 

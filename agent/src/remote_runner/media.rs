@@ -114,7 +114,7 @@ fn expand_tilde(raw: &str, home: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 pub(super) fn resolve(raw: &str, roots: &MediaRoots) -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+    let home = loka_shared::platform::home_dir().filter(|h| !h.is_empty()).map(PathBuf::from);
     resolve_with_home(raw, roots, home.as_deref())
 }
 

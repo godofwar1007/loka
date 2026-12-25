@@ -246,7 +246,7 @@ pub(crate) fn config_dir_from(value: &dyn Fn(&str) -> Option<String>) -> Option<
     value("CLAUDE_CONFIG_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| value("HOME").filter(|v| !v.is_empty()).map(|home| PathBuf::from(home).join(".claude")))
+        .or_else(|| value(loka_shared::platform::HOME_VAR).filter(|v| !v.is_empty()).map(|home| PathBuf::from(home).join(".claude")))
 }
 
 fn user_settings_path() -> Option<PathBuf> {

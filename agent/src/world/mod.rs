@@ -618,7 +618,7 @@ fn claude_projects_dir() -> Option<PathBuf> {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var_os("HOME")
+            loka_shared::platform::home_dir()
                 .filter(|v| !v.is_empty())
                 .map(|home| PathBuf::from(home).join(".claude"))
         })

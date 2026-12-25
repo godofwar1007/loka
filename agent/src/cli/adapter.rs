@@ -257,7 +257,7 @@ pub fn registry() -> &'static BackendRegistry {
 }
 
 pub(super) fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
+    loka_shared::platform::home_dir()
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))

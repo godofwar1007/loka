@@ -1,8 +1,35 @@
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
 const WANTED_OPEN_FILES: u64 = 65536;
 const MACOS_OPEN_MAX: u64 = 10240;
+
+pub const HOME_VAR: &str = "HOME";
+
+pub fn home_dir() -> Option<OsString> {
+    std::env::var_os(HOME_VAR)
+}
+
+pub fn check_home() -> std::io::Result<()> {
+    Ok(())
+}
+
+pub const SHORT_SOCKET_PATHS: bool = true;
+
+pub fn path_aliases(_path: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+pub const HOST_ENV: &[&str] = &[];
+
+pub fn same_env_name(name: &str, other: &str) -> bool {
+    name == other
+}
+
+pub fn env_name_starts_with(name: &str, prefix: &str) -> bool {
+    name.starts_with(prefix)
+}
 
 pub fn disk_space(path: &Path) -> Option<(f64, f64)> {
     use std::os::unix::ffi::OsStrExt;
@@ -120,6 +147,10 @@ pub fn account_shell() -> Option<String> {
         return None;
     }
     unsafe { std::ffi::CStr::from_ptr(entry.pw_shell) }.to_str().ok().map(str::to_string)
+}
+
+pub fn create_dir_with_private_acl(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

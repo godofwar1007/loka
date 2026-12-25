@@ -246,7 +246,7 @@ pub(crate) fn runner_private_paths() -> Vec<PathBuf> {
         .map(|root| private_paths_in(Path::new(&root)))
         .unwrap_or_default();
     if !paths.is_empty() {
-        if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+        if let Some(home) = loka_shared::platform::home_dir().filter(|home| !home.is_empty()) {
             paths.extend(LOKA_APP_PRIVATE.iter().map(|rel| Path::new(&home).join(rel)));
         }
     }
@@ -458,6 +458,11 @@ pub(crate) fn both_spellings(path: &Path) -> Vec<PathBuf> {
             }
         }
     }
+    for alias in spellings.iter().flat_map(|known| loka_shared::platform::path_aliases(known)).collect::<Vec<_>>() {
+        if !spellings.contains(&alias) {
+            spellings.push(alias);
+        }
+    }
     spellings
 }
 
@@ -617,6 +622,7 @@ pub(crate) fn owned_temp_dir(working_dir: &Path) -> Option<PathBuf> {
 }
 
 fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    loka_shared::platform::create_dir_with_private_acl(dir)?;
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -902,7 +908,7 @@ const SOCKET_PATH_MAX: usize = 100;
 
 pub(crate) fn socket_path(wanted: &Path) -> std::io::Result<PathBuf> {
     let text = wanted.to_string_lossy();
-    if text.len() <= SOCKET_PATH_MAX && !text.chars().any(char::is_whitespace) {
+    if !loka_shared::platform::SHORT_SOCKET_PATHS || text.len() <= SOCKET_PATH_MAX && !text.chars().any(char::is_whitespace) {
         return Ok(wanted.to_path_buf());
     }
     let dir = short_runner_dir(&std::env::temp_dir(), wanted)?;
@@ -1822,13 +1828,22 @@ const HOST_SESSION_PREFIXES: &[&str] = &[
     "CLAUDE_CODE_DESKTOP_",
 ];
 
+fn listed(names: &[&'static str], name: &str) -> Option<&'static str> {
+    names.iter().copied().find(|known| loka_shared::platform::same_env_name(known, name))
+}
+
+fn has_prefix(prefixes: &[&str], name: &str) -> bool {
+    prefixes.iter().any(|prefix| loka_shared::platform::env_name_starts_with(name, prefix))
+}
+
 fn host_session_var(name: &str) -> bool {
-    HOST_SESSION_ENV.contains(&name) || HOST_SESSION_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+    listed(HOST_SESSION_ENV, name).is_some() || has_prefix(HOST_SESSION_PREFIXES, name)
 }
 
 pub fn shell_environment_patterns(granted: &BTreeMap<String, String>) -> (Vec<String>, Vec<String>) {
     let include = INHERITED_ENV
         .iter()
+        .chain(loka_shared::platform::HOST_ENV)
         .map(|name| name.to_string())
         .chain(INHERITED_PREFIXES.iter().map(|prefix| format!("{prefix}*")))
         .chain(["GIT_CONFIG_*".to_string()])
@@ -1851,14 +1866,18 @@ pub fn shell_environment_patterns(granted: &BTreeMap<String, String>) -> (Vec<St
     (include, exclude)
 }
 
-fn inherits(name: &str, provider_names: &[&str], share_server_keys: bool) -> bool {
-    if provider_names.contains(&name) || SERVER_ONLY_ENV.contains(&name) {
+fn inherits(name: &str, provider_names: &[&'static str], share_server_keys: bool) -> bool {
+    if listed(provider_names, name).is_some() || listed(SERVER_ONLY_ENV, name).is_some() {
         return share_server_keys;
     }
     if host_session_var(name) {
         return false;
     }
-    INHERITED_ENV.contains(&name) || INHERITED_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+    listed(INHERITED_ENV, name).is_some() || listed(loka_shared::platform::HOST_ENV, name).is_some() || has_prefix(INHERITED_PREFIXES, name)
+}
+
+fn child_name<'a>(name: &'a str, provider_names: &[&'static str]) -> &'a str {
+    [provider_names, SERVER_ONLY_ENV, INHERITED_ENV].into_iter().find_map(|names| listed(names, name)).unwrap_or(name)
 }
 
 #[cfg(test)]
@@ -2010,7 +2029,7 @@ fn resolve_writable_candidate(path: &Path, require_existing_dir: bool) -> Option
 }
 
 pub(crate) fn extra_writable(environment: &BTreeMap<String, String>) -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).and_then(|h| std::fs::canonicalize(h).ok());
+    let home = loka_shared::platform::home_dir().filter(|h| !h.is_empty()).and_then(|h| std::fs::canonicalize(h).ok());
     let mut private: Vec<PathBuf> = runner_private_paths();
     private.extend(std::env::var_os("WORLD_RUNNER_ROOT").filter(|root| !root.is_empty()).map(PathBuf::from));
     private.extend(std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect::<Vec<_>>()).unwrap_or_default());
@@ -2067,7 +2086,7 @@ pub(crate) fn extra_writable_with_home(
 }
 
 pub(crate) fn approved_readable_adc(environment: &BTreeMap<String, String>) -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).and_then(|h| std::fs::canonicalize(h).ok());
+    let home = loka_shared::platform::home_dir().filter(|h| !h.is_empty()).and_then(|h| std::fs::canonicalize(h).ok());
     approved_readable_adc_with_home(environment, home.as_deref())
 }
 
@@ -2181,12 +2200,12 @@ pub fn configure_child_environment(
         .get_envs()
         .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
         .collect();
-    let provider_names: Vec<&str> = loka_shared::providers::env_names().collect();
+    let provider_names: Vec<&'static str> = loka_shared::providers::env_names().collect();
     let share_server_keys = loka_shared::providers::share_server_keys();
     cmd.env_clear();
     for (name, value) in std::env::vars_os() {
-        if name.to_str().is_some_and(|name| inherits(name, &provider_names, share_server_keys)) {
-            cmd.env(name, value);
+        if let Some(name) = name.to_str().filter(|name| inherits(name, &provider_names, share_server_keys)) {
+            cmd.env(child_name(name, &provider_names), value);
         }
     }
     cmd.envs(explicit);
@@ -2992,6 +3011,44 @@ mod environment_tests {
         assert!(inherits("CLAUDE_CODE_OAUTH_TOKEN", &providers, true));
         assert!(!inherits("CLAUDE_CODE_OAUTH_TOKEN", &providers, false));
         assert!(!inherits("ANTHROPIC_API_KEY", &providers, false));
+    }
+
+    #[test]
+    fn names_in_another_case_follow_the_system_and_never_open_a_hole() {
+        let providers = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"];
+        for name in ["Path", "Lc_All", "codex_home", "Claude_Code_Use_Bedrock"] {
+            assert_eq!(inherits(name, &providers, false), cfg!(windows), "{name}");
+        }
+        for name in ["SystemRoot", "COMSPEC", "PathExt", "UserProfile", "ProgramFiles(x86)", "Temp", "TMP"] {
+            assert_eq!(inherits(name, &providers, false), cfg!(windows), "{name}");
+        }
+        for name in [
+            "github_token",
+            "Slack_Bot_Token",
+            "world_secrets_key",
+            "Loka_Mcp_Env_0",
+            "Aws_Secret_Access_Key",
+            "anthropic_api_key",
+            "claude_code_oauth_token",
+            "Claude_Code_Oauth_Token",
+            "aws_shared_credentials_file",
+            "claude_code_entrypoint",
+            "Claude_Code_Session_Access_Token",
+        ] {
+            assert!(!inherits(name, &providers, false), "{name}");
+        }
+        for name in ["claude_code_entrypoint", "Claude_Code_Session_Access_Token"] {
+            assert!(!inherits(name, &providers, true), "{name}");
+        }
+        for name in ["Anthropic_Api_Key", "Anthropic_Auth_Token", "aws_shared_credentials_file"] {
+            assert_eq!(inherits(name, &providers, true), cfg!(windows), "{name} follows the server key setting");
+        }
+        assert_eq!(super::child_name("Path", &providers), if cfg!(windows) { "PATH" } else { "Path" });
+        assert_eq!(super::child_name("SystemRoot", &providers), "SystemRoot");
+        let (include, _) = shell_environment_patterns(&BTreeMap::new());
+        for name in loka_shared::platform::HOST_ENV {
+            assert!(include.iter().any(|pattern| pattern == name), "Codex shell commands need {name}");
+        }
     }
 
     #[test]

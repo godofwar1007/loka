@@ -7,28 +7,46 @@ mod windows;
 
 #[cfg(unix)]
 pub use unix::{
+    HOME_VAR,
+    HOST_ENV,
+    SHORT_SOCKET_PATHS,
     account_shell,
+    check_home,
+    create_dir_with_private_acl,
     disk_space,
+    env_name_starts_with,
     hide_process_memory,
+    home_dir,
     host_name,
     login_shell,
     open_files,
+    path_aliases,
     process_cpu_seconds,
     raise_open_files,
     resident_bytes,
+    same_env_name,
     write_private_file,
 };
 #[cfg(windows)]
 pub use windows::{
+    HOME_VAR,
+    HOST_ENV,
+    SHORT_SOCKET_PATHS,
     account_shell,
+    check_home,
+    create_dir_with_private_acl,
     disk_space,
+    env_name_starts_with,
     hide_process_memory,
+    home_dir,
     host_name,
     login_shell,
     open_files,
+    path_aliases,
     process_cpu_seconds,
     raise_open_files,
     resident_bytes,
+    same_env_name,
     write_private_file,
 };
 
@@ -143,6 +161,278 @@ mod tests {
         assert!(process_cpu_seconds().is_some_and(|seconds| seconds.is_finite() && seconds >= 0.0));
         assert!(resident_bytes().is_some_and(|bytes| bytes > 0));
         assert!(open_files().is_some_and(|count| count > 0));
+    }
+
+    #[test]
+    #[ignore]
+    fn home_child() {
+        println!("home={:?} ok={}", home_dir(), check_home().is_ok());
+    }
+
+    fn home_seen_with(vars: &[(&str, Option<&str>)]) -> String {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "platform::tests::home_child", "--ignored", "--nocapture"]);
+        for (name, value) in vars {
+            match value {
+                Some(value) => child.env(name, value),
+                None => child.env_remove(name),
+            };
+        }
+        let output = child.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let line = text.lines().find_map(|line| line.split_once("home=")).expect("the child prints its home");
+        line.1.to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_dir_is_exactly_the_home_variable() {
+        assert_eq!(HOME_VAR, "HOME");
+        for value in ["/home/someone", "relative", ""] {
+            assert_eq!(home_seen_with(&[("HOME", Some(value))]), format!("Some({value:?}) ok=true"));
+        }
+        assert_eq!(home_seen_with(&[("HOME", None), ("USERPROFILE", Some("/elsewhere"))]), "None ok=true");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn home_dir_is_the_windows_user_folder_and_never_home() {
+        assert_eq!(HOME_VAR, "USERPROFILE");
+        let chosen = r"C:\Users\Someone Else";
+        let expected = format!("Some({chosen:?}) ok=true");
+        assert_eq!(home_seen_with(&[("USERPROFILE", Some(chosen)), ("HOME", None)]), expected);
+        for home in [r"D:\git-home", "/c/Users/git", ""] {
+            assert_eq!(home_seen_with(&[("USERPROFILE", Some(chosen)), ("HOME", Some(home))]), expected);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_user_folder_variable_falls_back_to_the_profile_and_a_bad_one_is_an_error() {
+        let wrong_home = ("HOME", Some(r"D:\git-home"));
+        let profile = home_seen_with(&[("USERPROFILE", None), wrong_home]);
+        assert!(profile.ends_with("ok=true") && profile.contains(r":\\") && !profile.contains("git-home"), "{profile}");
+        assert_eq!(home_seen_with(&[("USERPROFILE", Some("")), wrong_home]), profile);
+        assert_eq!(home_seen_with(&[("USERPROFILE", Some("not-a-full-path")), wrong_home]), "None ok=false");
+    }
+
+    #[test]
+    fn names_and_socket_paths_follow_the_rules_of_the_system() {
+        assert!(same_env_name("PATH", "PATH") && env_name_starts_with("LC_ALL", "LC_"));
+        assert!(!same_env_name("PATH", "PATHEXT") && !env_name_starts_with("LC", "LC_"));
+        assert_eq!(same_env_name("Path", "PATH"), cfg!(windows));
+        assert_eq!(env_name_starts_with("lc_all", "LC_"), cfg!(windows));
+        assert!(!env_name_starts_with("\u{e9}\u{e9}", "LC_"));
+        assert_eq!(HOST_ENV.is_empty(), cfg!(unix));
+        assert_eq!(SHORT_SOCKET_PATHS, cfg!(unix));
+    }
+
+    #[cfg(windows)]
+    fn clean_command(program: &Path, path: &std::ffi::OsStr) -> std::process::Command {
+        let mut command = std::process::Command::new(program);
+        command.env_clear().env("PATH", path);
+        for (name, value) in std::env::vars_os() {
+            if name.to_str().is_some_and(|name| HOST_ENV.iter().any(|known| same_env_name(known, name))) {
+                command.env(name, value);
+            }
+        }
+        command
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn programs_start_with_only_the_path_and_the_host_variables() {
+        let path = std::env::var_os("PATH").unwrap();
+        let find = |name: &str| std::env::split_paths(&path).map(|dir| dir.join(name)).find(|program| program.is_file());
+        let run = |name: &str, args: &[&str]| {
+            let Some(program) = find(name) else {
+                eprintln!("skipped: {name} is not installed");
+                return None;
+            };
+            let output = clean_command(&program, &path).args(args).output().unwrap();
+            assert!(output.status.success(), "{name}: {output:?}");
+            Some(String::from_utf8_lossy(&output.stdout).into_owned())
+        };
+        let listed = run("cmd.exe", &["/d", "/c", "set"]).expect("cmd.exe is part of Windows").to_ascii_uppercase();
+        let needed = [
+            "SystemRoot",
+            "windir",
+            "SystemDrive",
+            "COMSPEC",
+            "PATHEXT",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "USERNAME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "ProgramData",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+            "TEMP",
+            "TMP",
+        ];
+        assert_eq!(HOST_ENV, needed);
+        for name in needed.iter().filter(|name| std::env::var_os(name).is_some()) {
+            assert!(listed.lines().any(|line| line.starts_with(&format!("{}=", name.to_ascii_uppercase()))), "{name} is missing");
+        }
+        if let Some(version) = run("git.exe", &["--version"]) {
+            assert!(version.starts_with("git version"), "{version}");
+        }
+        let script = "console.log(require('os').homedir() + '|' + require('os').tmpdir() + '|' + require('crypto').randomBytes(4).length)";
+        if let Some(seen) = run("node.exe", &["-e", script]) {
+            let home = home_dir().unwrap().into_string().unwrap();
+            assert!(seen.starts_with(&format!("{home}|")) && seen.trim_end().ends_with("|4"), "{seen}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_paths_have_no_other_form() {
+        assert!(path_aliases(&std::env::temp_dir()).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_is_known_by_its_long_short_and_git_bash_forms() {
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("loka alias {}", Uuid::new_v4().simple()));
+        let dir = base.join("Someone Else With Spaces");
+        std::fs::create_dir_all(&dir).unwrap();
+        let long = dir.to_str().unwrap().strip_prefix(r"\\?\").unwrap().to_string();
+        let bash = |path: &str| format!("/{}{}", path[..1].to_lowercase(), path[2..].replace('\\', "/"));
+        let has = |forms: &[std::path::PathBuf], wanted: &str| forms.iter().any(|form| form.to_str() == Some(wanted));
+
+        let forms = path_aliases(&dir);
+        assert!(has(&forms, &long) && has(&forms, &bash(&long)), "{forms:?}");
+        assert!(!has(&forms, dir.to_str().unwrap()), "the given form is not repeated: {forms:?}");
+        for form in &forms {
+            let text = form.to_str().unwrap();
+            let native = match text.strip_prefix('/') {
+                Some(rest) => format!("{}:{}", &rest[..1], &rest[1..]),
+                None => text.to_string(),
+            };
+            assert_eq!(std::fs::canonicalize(&native).unwrap(), dir, "{text} names another folder");
+        }
+
+        let missing = path_aliases(&dir.join("not there yet.sock"));
+        assert!(has(&missing, &format!(r"{long}\not there yet.sock")), "{missing:?}");
+
+        let asked = std::process::Command::new("cmd").args(["/d", "/c", "for", "%I", "in", "(.)", "do", "@echo", "%~sI"]).current_dir(&long).output().unwrap();
+        assert!(asked.status.success(), "{asked:?}");
+        let short = String::from_utf8(asked.stdout).unwrap().trim().to_string();
+        match Some(short.as_str()).filter(|short| !short.contains(' ')) {
+            Some(short) => {
+                assert!(short.contains('~') && has(&forms, short), "{short}: {forms:?}");
+                assert!(has(&forms, &bash(short)), "{forms:?}");
+                assert!(has(&missing, &format!(r"{short}\not there yet.sock")), "{missing:?}");
+                let back = path_aliases(Path::new(short));
+                assert!(has(&back, &bash(short)), "{back:?}");
+            }
+            None => eprintln!("skipped: this drive makes no 8.3 names"),
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_and_odd_paths_have_the_right_forms() {
+        let forms = |path: &str| path_aliases(Path::new(path)).into_iter().map(|form| form.into_os_string().into_string().unwrap()).collect::<Vec<_>>();
+        assert_eq!(forms(r"\\?\Q:\no such place\x"), [r"Q:\no such place\x", "/q/no such place/x"]);
+        assert_eq!(forms(r"\\?\UNC\loka-no-host.invalid\share\x"), [r"\\loka-no-host.invalid\share\x", "//loka-no-host.invalid/share/x"]);
+        for odd in ["", "relative", r"\no-drive", r"C:no-root", r"\\?\Volume{00000000-0000-0000-0000-000000000000}\x"] {
+            assert_eq!(forms(odd), Vec::<String>::new(), "{odd}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_callers_make_their_private_folders_themselves() {
+        let dir = std::env::temp_dir().join(format!("loka-acl-none-{}", Uuid::new_v4().simple()));
+        create_dir_with_private_acl(&dir).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[cfg(windows)]
+    fn only_we_and_the_system_have_access(path: &Path) -> bool {
+        let sddl = windows::file_dacl_sddl(path).unwrap();
+        let us = windows::current_user_sid().unwrap();
+        let holders: Vec<&str> = sddl.split('(').skip(1).map(|rule| rule.trim_end_matches(')').rsplit(';').next().unwrap()).collect();
+        let full = sddl.split('(').skip(1).all(|rule| rule.starts_with("A;") && rule.contains(";FA;"));
+        full && holders.len() == 2 && holders.contains(&us.as_str()) && holders.contains(&"SY")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_private_folder_and_everything_in_it_belong_to_us_and_the_system_only() {
+        let base = std::env::temp_dir().join(format!("loka private {}", Uuid::new_v4().simple()));
+        let dir = base.join("made on the way").join("leases");
+        create_dir_with_private_acl(&dir).unwrap();
+        assert!(only_we_and_the_system_have_access(&dir), "{}", windows::file_dacl_sddl(&dir).unwrap());
+        assert!(windows::file_dacl_sddl(&dir).unwrap().starts_with("D:P"), "nothing is taken over from the parent folder");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        for file in [dir.join("mcp.json"), dir.join("sub").join("credentials")] {
+            std::fs::write(&file, "secret").unwrap();
+            assert!(only_we_and_the_system_have_access(&file), "{}", windows::file_dacl_sddl(&file).unwrap());
+        }
+        create_dir_with_private_acl(&dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("mcp.json")).unwrap(), b"secret");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn our_own_open_folder_is_closed_with_the_files_already_in_it() {
+        let dir = std::env::temp_dir().join(format!("loka-open-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("old"), "secret").unwrap();
+        let everyone = std::process::Command::new("icacls").arg(&dir).args(["/grant", "*S-1-1-0:(OI)(CI)F"]).output().unwrap();
+        assert!(everyone.status.success(), "{everyone:?}");
+        assert!(!only_we_and_the_system_have_access(&dir) && !only_we_and_the_system_have_access(&dir.join("old")));
+        create_dir_with_private_acl(&dir).unwrap();
+        for path in [dir.clone(), dir.join("old")] {
+            assert!(only_we_and_the_system_have_access(&path), "{}", windows::file_dacl_sddl(&path).unwrap());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_or_a_file_never_becomes_a_private_folder() {
+        let base = std::env::temp_dir().join(format!("loka-planted-{}", Uuid::new_v4().simple()));
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let before = windows::file_dacl_sddl(&elsewhere).unwrap();
+        let junction = base.join("junction");
+        let made = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(&junction).arg(&elsewhere).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let file = base.join("file");
+        std::fs::write(&file, "x").unwrap();
+        for planted in [&junction, &file] {
+            let error = create_dir_with_private_acl(planted).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{}: {error}", planted.display());
+        }
+        assert_eq!(windows::file_dacl_sddl(&elsewhere).unwrap(), before, "the folder behind the junction is untouched");
+        for invalid in [Path::new(""), Path::new(r"C:\"), Path::new("..")] {
+            assert_eq!(create_dir_with_private_acl(invalid).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        }
+        std::fs::remove_dir(&junction).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_real_folder_of_this_user_is_ours() {
+        let us = windows::current_user_sid().unwrap();
+        assert!(windows::is_our_folder(true, false, &us, &us));
+        assert!(!windows::is_our_folder(true, false, "S-1-5-32-544", &us));
+        assert!(!windows::is_our_folder(true, true, &us, &us));
+        assert!(!windows::is_our_folder(false, false, &us, &us));
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        assert_eq!(create_dir_with_private_acl(&system).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     #[test]

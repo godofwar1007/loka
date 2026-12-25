@@ -178,6 +178,7 @@ fn short_control_dir(temp: &Path, key: &Path) -> PathBuf {
 }
 
 fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    loka_shared::platform::create_dir_with_private_acl(path)?;
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
     {

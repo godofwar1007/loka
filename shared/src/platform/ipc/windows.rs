@@ -15,10 +15,10 @@ use tracing::warn;
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
-    ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
-use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES};
+use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FileDispositionInfoEx, PIPE_ACCESS_DUPLEX, ReadFile,
@@ -31,7 +31,7 @@ use windows_sys::Win32::System::Pipes::{
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
 
 use crate::platform::windows::{
-    LocalAllocGuard, current_user_sid, private_file_sddl, process_user_sid, security_descriptor_from_sddl, sid_to_string,
+    LocalAllocGuard, current_user_sid, owner_sid, private_file_sddl, process_user_sid, security_descriptor_from_sddl,
 };
 use crate::platform::write_private_file;
 
@@ -119,28 +119,7 @@ fn create_instance(name: &str, first: bool) -> io::Result<NamedPipeServer> {
 }
 
 fn pipe_owner(pipe: &impl AsRawHandle) -> io::Result<String> {
-    let mut owner: PSID = std::ptr::null_mut();
-    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    let status = unsafe {
-        GetSecurityInfo(
-            pipe.as_raw_handle(),
-            SE_KERNEL_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            &mut owner,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut descriptor,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(status as i32));
-    }
-    let _descriptor_guard = LocalAllocGuard(descriptor);
-    if owner.is_null() {
-        return Err(io::Error::other("the pipe has no owner"));
-    }
-    sid_to_string(owner)
+    owner_sid(pipe, SE_KERNEL_OBJECT)
 }
 
 fn is_our_pipe(pipe: &impl AsRawHandle) -> bool {

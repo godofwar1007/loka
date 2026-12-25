@@ -386,9 +386,11 @@ pub(crate) fn alive(pid: u32) -> bool {
 fn spellings(dir: &Path) -> Vec<String> {
     let mut dirs = vec![dir.to_string_lossy().into_owned()];
     if let Ok(real) = std::fs::canonicalize(dir) {
-        let real = real.to_string_lossy().into_owned();
-        if !dirs.contains(&real) {
-            dirs.push(real);
+        for form in [dir.to_path_buf(), real.clone()].iter().flat_map(|known| loka_shared::platform::path_aliases(known)).chain([real]) {
+            let form = form.to_string_lossy().into_owned();
+            if !dirs.contains(&form) {
+                dirs.push(form);
+            }
         }
     }
     dirs
