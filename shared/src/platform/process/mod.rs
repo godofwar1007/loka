@@ -23,6 +23,11 @@ impl ProcessId {
     pub fn still_matches(&self) -> bool {
         self.started_at.is_some() && process_start(self.pid) == self.started_at
     }
+
+    pub fn can_be_stopped(&self) -> bool {
+        let current = process_start_to_stop(self.pid);
+        self.started_at.is_some() && current == self.started_at
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -60,9 +65,9 @@ impl From<ProcessId> for ProcessRoot {
 }
 
 #[cfg(unix)]
-use unix::identify_child;
+use unix::{identify_child, process_start as process_start_to_stop};
 #[cfg(windows)]
-use windows::identify_child;
+use windows::{identify_child, process_start_to_stop};
 #[cfg(unix)]
 pub use unix::{
     ProcessTreeGuard,
@@ -104,7 +109,7 @@ pub fn process_exe(pid: u32) -> Option<PathBuf> {
 
 pub fn identify_processes(pids: impl IntoIterator<Item = u32>) -> Vec<ProcessId> {
     pids.into_iter()
-        .filter_map(|pid| process_start(pid).map(|started| ProcessId { pid, started_at: Some(started) }))
+        .filter_map(|pid| process_start_to_stop(pid).map(|started| ProcessId { pid, started_at: Some(started) }))
         .collect()
 }
 
@@ -128,7 +133,7 @@ fn descendants_of(roots: &[u32], parents: BTreeMap<u32, u32>) -> Vec<u32> {
 
 pub async fn process_trees(roots: &[ProcessRoot]) -> Vec<ProcessId> {
     let parents = process_parents().await;
-    let mut found: Vec<ProcessId> = roots.iter().map(|root| root.id).filter(ProcessId::still_matches).collect();
+    let mut found: Vec<ProcessId> = roots.iter().map(|root| root.id).filter(ProcessId::can_be_stopped).collect();
     if let Some(parents) = parents {
         let pids: Vec<u32> = found.iter().map(|root| root.pid).collect();
         found.extend(identify_processes(descendants_of(&pids, parents)));

@@ -1333,7 +1333,7 @@ pub async fn kill_recent_descendants(root: ProcessRoot, within: Duration, skip: 
         };
         rows.push((pid, parent, age, fields.collect::<Vec<_>>().join(" ")));
     }
-    if !root.id.still_matches() {
+    if !root.id.can_be_stopped() {
         return;
     }
     let started = identify_processes(rows.iter().map(|row| row.0));

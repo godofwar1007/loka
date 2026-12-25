@@ -205,6 +205,17 @@ pub fn process_start(pid: u32) -> Option<u64> {
     }
 }
 
+pub(super) fn process_start_to_stop(pid: u32) -> Option<u64> {
+    let start = process_start_checked(pid);
+    if start == ProcessLookup::Denied {
+        tracing::warn!(pid, "Could not open a process, so it was not stopped");
+    }
+    match start {
+        ProcessLookup::Found(started) => started,
+        ProcessLookup::Denied | ProcessLookup::Missing => None,
+    }
+}
+
 pub(super) fn identify_child(child: &tokio::process::Child, pid: u32) -> Option<ProcessRoot> {
     let raw = child.raw_handle()?;
     let handle = unsafe { BorrowedHandle::borrow_raw(raw) }.try_clone_to_owned().ok()?;
@@ -802,6 +813,82 @@ mod tests {
         }
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    #[derive(Clone, Default)]
+    struct WarnedPids(Arc<std::sync::Mutex<Vec<u64>>>);
+
+    impl WarnedPids {
+        fn take(&self) -> Vec<u64> {
+            std::mem::take(&mut self.0.lock().unwrap())
+        }
+    }
+
+    impl tracing::field::Visit for WarnedPids {
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            if field.name() == "pid" {
+                self.0.lock().unwrap().push(value);
+            }
+        }
+
+        fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnedPids {
+        fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                event.record(&mut self.clone());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_process_that_cannot_be_opened_is_logged_and_an_exited_one_is_not() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let ping = || {
+            let mut command = std::process::Command::new("ping.exe");
+            command.args(["-n", "30", "127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            command.spawn().unwrap()
+        };
+        let warned = WarnedPids::default();
+        let _logs = tracing::subscriber::set_default(tracing_subscriber::registry().with(warned.clone()));
+
+        let mut locked = ping();
+        let pid = locked.id();
+        let target = ProcessId { pid, started_at: process_start(pid) };
+        assert!(target.can_be_stopped());
+        assert_eq!(crate::platform::process::identify_processes([pid]), vec![target]);
+        assert_eq!(warned.take(), Vec::<u64>::new());
+        allow_only(&locked, "");
+        if process_start_checked(pid) == ProcessLookup::Denied {
+            assert!(!target.can_be_stopped());
+            assert_eq!(warned.take(), vec![u64::from(pid)]);
+            assert_eq!(crate::platform::process::identify_processes([pid]), vec![]);
+            assert_eq!(warned.take(), vec![u64::from(pid)]);
+            assert_eq!(crate::platform::process::process_trees(&[target.into()]).await, vec![]);
+            assert_eq!(warned.take(), vec![u64::from(pid)]);
+            assert!(locked.try_wait().unwrap().is_none());
+        } else {
+            eprintln!("skipped: this account can open any process");
+        }
+        locked.kill().unwrap();
+        locked.wait().unwrap();
+
+        let mut exited = ping();
+        let pid = exited.id();
+        let target = ProcessId { pid, started_at: process_start(pid) };
+        exited.kill().unwrap();
+        exited.wait().unwrap();
+        drop(exited);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_start(pid).is_some() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!target.can_be_stopped());
+        assert_eq!(crate::platform::process::identify_processes([pid]), vec![]);
+        assert_eq!(crate::platform::process::process_trees(&[target.into()]).await, vec![]);
+        assert_eq!(warned.take(), Vec::<u64>::new());
     }
 
     #[tokio::test]

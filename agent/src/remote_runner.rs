@@ -252,7 +252,7 @@ struct McpLease {
 }
 
 fn live_pids(pids: &Mutex<Vec<cli::ProcessRoot>>) -> Vec<cli::ProcessRoot> {
-    pids.lock().unwrap().iter().filter(|root| root.id.still_matches()).cloned().collect()
+    pids.lock().unwrap().iter().filter(|root| root.id.can_be_stopped()).cloned().collect()
 }
 
 static MCP_LEASES: Mutex<BTreeMap<Uuid, McpLease>> = Mutex::new(BTreeMap::new());
