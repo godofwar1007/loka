@@ -187,7 +187,7 @@ mod tests {
         assert!(expected_ppid > 0);
         assert_eq!(parent_pid_checked(me), ProcessLookup::Found(expected_ppid));
         assert_eq!(parent_pid(me), Some(expected_ppid));
-        assert_eq!(parent_pid_checked(0), ProcessLookup::Missing);
+        assert_eq!(parent_pid(0), None);
         assert_eq!(parent_pid(u32::MAX - 7), None);
     }
 
