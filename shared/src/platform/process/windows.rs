@@ -850,8 +850,7 @@ mod tests {
         child.wait().unwrap();
     }
 
-    pub(super) struct HeldExit {
-        pub(super) closing: mpsc::Receiver<()>,
+    struct HeldExit {
         release: Option<mpsc::Sender<()>>,
         debugger: Option<std::thread::JoinHandle<()>>,
     }
@@ -863,7 +862,7 @@ mod tests {
         }
     }
 
-    pub(super) fn hold_the_exit_of(pid: u32, hold: Duration) -> HeldExit {
+    fn hold_the_exit_of(pid: u32, hold: Duration) -> HeldExit {
         use windows_sys::Win32::Foundation::DBG_CONTINUE;
         use windows_sys::Win32::System::Diagnostics::Debug::{
             CREATE_PROCESS_DEBUG_EVENT, ContinueDebugEvent, DEBUG_EVENT, DebugActiveProcess, EXIT_PROCESS_DEBUG_EVENT,
@@ -871,7 +870,6 @@ mod tests {
         };
 
         let (attached, is_attached) = mpsc::channel();
-        let (closes, closing) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
         let debugger = std::thread::spawn(move || unsafe {
             attached.send(DebugActiveProcess(pid) != 0).unwrap();
@@ -880,10 +878,7 @@ mod tests {
                 match event.dwDebugEventCode {
                     CREATE_PROCESS_DEBUG_EVENT => drop(WinHandle(event.u.CreateProcessInfo.hFile)),
                     LOAD_DLL_DEBUG_EVENT => drop(WinHandle(event.u.LoadDll.hFile)),
-                    EXIT_PROCESS_DEBUG_EVENT => {
-                        let _ = closes.send(());
-                        let _ = released.recv_timeout(hold);
-                    }
+                    EXIT_PROCESS_DEBUG_EVENT => drop(released.recv_timeout(hold)),
                     _ => {}
                 }
                 ContinueDebugEvent(event.dwProcessId, event.dwThreadId, DBG_CONTINUE);
@@ -892,7 +887,7 @@ mod tests {
                 }
             }
         });
-        let held = HeldExit { closing, release: Some(release), debugger: Some(debugger) };
+        let held = HeldExit { release: Some(release), debugger: Some(debugger) };
         assert!(is_attached.recv().unwrap(), "could not hold process {pid}");
         held
     }

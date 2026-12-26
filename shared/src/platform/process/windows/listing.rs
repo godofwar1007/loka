@@ -234,14 +234,18 @@ pub fn mentions(command: &str, dir: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{allow_only, git_bash, hold_the_exit_of};
+    use super::super::tests::{allow_only, git_bash};
     use super::*;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
-    use windows_sys::Win32::System::Threading::{PROCESS_TERMINATE, TerminateProcess};
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, PROCESS_TERMINATE, TerminateProcess};
 
     const HELPER: &str = "platform::process::windows::listing::tests::a_helper_process_waits";
     const HELPER_ENV: &str = "LOKA_LISTING_HELPER";
+    const SLOW_HELPER: &str = "platform::process::windows::listing::tests::a_helper_process_that_takes_long_to_close";
+    const SLOW_HELPER_ENV: &str = "LOKA_SLOW_LISTING_HELPER";
+    const HANDLES_TO_CLOSE: usize = 2_000_000;
 
     struct Helper(Child);
 
@@ -368,20 +372,58 @@ mod tests {
     }
 
     #[test]
-    fn a_program_whose_parent_is_just_closing_belongs_to_the_next_one_above() {
-        let (outer, ping) = ping_under_cmd(&["cmd.exe", "/D", "/C"]);
-        let shown = |pid: u32| rows().unwrap().into_iter().find(|row| row.pid == pid).map(|row| row.parent);
-        let inner = shown(ping.pid).unwrap();
-        assert_eq!(shown(inner), Some(outer.0.id()), "{}", ping.mark);
-        let held = hold_the_exit_of(inner, Duration::from_secs(60));
-        let ProcessLookup::Found(handle) = open_process_checked(inner, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE) else {
-            panic!("the inner shell runs");
+    #[ignore]
+    fn a_helper_process_that_takes_long_to_close() {
+        let Some(mark) = std::env::var_os(SLOW_HELPER_ENV) else { return };
+        let (own, mut copy) = (unsafe { GetCurrentProcess() }, std::ptr::null_mut());
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        for _ in 0..HANDLES_TO_CLOSE {
+            assert_ne!(unsafe { DuplicateHandle(own, event, own, &mut copy, 0, 0, DUPLICATE_SAME_ACCESS) }, 0);
+        }
+        let _child = helper(&["below", mark.to_str().unwrap()]);
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    fn parents_while_the_middle_one_closes() -> Option<[Option<u32>; 3]> {
+        let mark = format!("loka-{}", uuid::Uuid::new_v4().simple());
+        let mut command = Command::new("cmd.exe");
+        command.args(["/D", "/C"]).arg(std::env::current_exe().unwrap()).args(["--exact", SLOW_HELPER, "--ignored"]);
+        command.env(SLOW_HELPER_ENV, &mark).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let outer = Helper(command.spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let below = loop {
+            if let Some(row) = rows().unwrap().into_iter().find(|row| row.command.contains(&mark)) {
+                break row;
+            }
+            assert!(Instant::now() < deadline, "the helpers did not start in time");
+            std::thread::sleep(Duration::from_millis(25));
         };
-        assert_ne!(unsafe { TerminateProcess(handle.0, 1) }, 0);
-        held.closing.recv_timeout(Duration::from_secs(20)).unwrap();
-        assert!(crate::platform::process::is_process_alive(inner), "it is still closing");
-        assert_eq!(command_line(handle.0), CommandLine::Ending);
-        assert_eq!((shown(inner), shown(ping.pid)), (None, Some(outer.0.id())));
+        let _ping = Ping { mark, pid: below.pid };
+        let ProcessLookup::Found(middle) = open_process_checked(below.parent, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE) else {
+            panic!("the middle one runs");
+        };
+        let shown = || {
+            let rows = rows().unwrap();
+            [below.pid, below.parent].map(|pid| rows.iter().find(|row| row.pid == pid).map(|row| row.parent))
+        };
+        assert_eq!(shown(), [Some(below.parent), Some(outer.0.id())]);
+        assert_ne!(unsafe { TerminateProcess(middle.0, 1) }, 0);
+        loop {
+            let seen = (command_line(middle.0) == CommandLine::Ending).then(&shown);
+            if unsafe { WaitForSingleObject(middle.0, 0) } == WAIT_OBJECT_0 {
+                return None;
+            }
+            if let Some([child, closing]) = seen {
+                return Some([child, closing, Some(outer.0.id())]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_program_whose_parent_is_just_closing_belongs_to_the_next_one_above() {
+        let seen = (0..5).find_map(|_| parents_while_the_middle_one_closes());
+        let [child, closing, outer] = seen.expect("the middle one closed before it could be listed");
+        assert_eq!((child, closing), (outer, None));
     }
 
     #[test]
