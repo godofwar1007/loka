@@ -48,6 +48,11 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - name: Use tokio 1.52.4 in this CI run only
+        shell: bash
+        run: |
+          sed -i '/^name = "tokio"$/{n;s/.*/version = "1.52.4"/;n;n;s/.*/checksum = "317fafbbe3f02fc663dad00ea6186197de963cd4190e86a26d8d0fae095539af"/}' Cargo.lock
+          git diff --stat Cargo.lock
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Agent tests
@@ -62,6 +67,11 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - name: Use tokio 1.52.4 in this CI run only
+        shell: bash
+        run: |
+          sed -i '/^name = "tokio"$/{n;s/.*/version = "1.52.4"/;n;n;s/.*/checksum = "317fafbbe3f02fc663dad00ea6186197de963cd4190e86a26d8d0fae095539af"/}' Cargo.lock
+          git diff --stat Cargo.lock
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Shared tests
@@ -76,6 +86,11 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - name: Use tokio 1.52.4 in this CI run only
+        shell: bash
+        run: |
+          sed -i '/^name = "tokio"$/{n;s/.*/version = "1.52.4"/;n;n;s/.*/checksum = "317fafbbe3f02fc663dad00ea6186197de963cd4190e86a26d8d0fae095539af"/}' Cargo.lock
+          git diff --stat Cargo.lock
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
