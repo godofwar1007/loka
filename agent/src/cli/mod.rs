@@ -270,6 +270,7 @@ static FREE_JOB_UIDS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::ne
 
 static CLI_STATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[cfg(unix)]
 pub(crate) const JOB_UMASK: libc::mode_t = 0o007;
 
 struct LeasedUid {
@@ -354,6 +355,7 @@ pub(crate) fn job_uids() -> Option<std::ops::Range<u32>> {
     Some(base..base + id("WORLD_RUNNER_JOB_UIDS")?)
 }
 
+#[cfg(unix)]
 pub(crate) fn is_job_uid(uid: u32) -> bool {
     job_uids().is_some_and(|uids| uids.contains(&uid))
 }
@@ -663,6 +665,8 @@ fn reset_slot_dir(uid: u32, gid: u32) -> std::io::Result<()> {
         std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
         return std::os::unix::fs::chown(&dir, Some(uid), Some(gid));
     }
+    #[cfg(not(unix))]
+    let _ = (uid, gid);
     Ok(())
 }
 
@@ -890,6 +894,8 @@ pub(crate) fn give_to_job_user(path: &Path) -> std::io::Result<()> {
     if let Some((uid, gid)) = job_user() {
         return std::os::unix::fs::lchown(path, Some(uid), Some(gid));
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -900,6 +906,8 @@ pub(crate) fn share_with_jobs(path: &Path, mode: u32) -> std::io::Result<()> {
         std::os::unix::fs::lchown(path, Some(runner_uid()), Some(gid))?;
         return std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
     }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
     Ok(())
 }
 
