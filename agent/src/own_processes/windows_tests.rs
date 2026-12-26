@@ -29,13 +29,13 @@ fn plays_its_part() {
             std::thread::sleep(LONG);
         }
         "has a child" => {
-            let child = quiet(&words);
-            let _open = report(format!("pid={me} pid={}", child.id()));
+            let child = command("quiet", &words).spawn().unwrap().id();
+            let _open = report(format!("pid={me} pid={child}"));
             std::thread::sleep(LONG);
         }
         "leaves a child" => {
-            let child = quiet(&words);
-            report(format!("pid={}", child.id()));
+            let child = command("quiet", &words).spawn().unwrap().id();
+            report(format!("pid={child}"));
         }
         "starts tool servers" => {
             let started: Vec<String> = words
@@ -62,13 +62,19 @@ fn plays_its_part() {
         "asks from below" => {
             command("asks what it owns", &words).spawn().unwrap().wait().unwrap();
         }
+        "interrupts a command" => {
+            let log = Log::default();
+            let writer = log.clone();
+            tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).init();
+            let mut server = Helper::start("has a child", &["interrupted".to_string()]);
+            tokio::runtime::Runtime::new().unwrap().block_on(kill_recent_descendants(server.root(), LONG, &["no such program"]));
+            assert!(!is_process_alive(server.pids[1]) && server.runs());
+            let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            report(text.replace('\n', " "));
+        }
         "quiet" => std::thread::sleep(LONG),
         other => panic!("no such part: {other}"),
     }
-}
-
-fn quiet(words: &[String]) -> std::process::Child {
-    command("quiet", words).spawn().unwrap()
 }
 
 fn command(part: &str, words: &[String]) -> Command {
@@ -217,16 +223,10 @@ impl Write for Log {
     }
 }
 
-#[tokio::test]
-async fn stopping_an_interrupted_command_warns_about_no_other_program() {
-    let log = Log::default();
-    let writer = log.clone();
-    let _logged = tracing::subscriber::set_default(tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish());
-    let mut server = Helper::start("has a child", &["interrupted".to_string()]);
-    kill_recent_descendants(server.root(), LONG, &["no such program"]).await;
-    assert!(!is_process_alive(server.pids[1]) && server.runs());
-    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-    assert!(text.contains("Stopping interrupted commands") && !text.contains("WARN"), "{text}");
+#[test]
+fn stopping_an_interrupted_command_warns_about_no_other_program() {
+    let log = Helper::start("interrupts a command", &[]).line;
+    assert!(log.contains("Stopping interrupted commands") && !log.contains("WARN"), "{log}");
 }
 
 #[tokio::test]
