@@ -444,7 +444,7 @@ pub(super) fn security_descriptor_from_sddl(sddl: &str) -> std::io::Result<Local
 
 const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
 const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
-const RENAME_MAX_ATTEMPTS: usize = 10;
+pub(super) const RENAME_MAX_ATTEMPTS: usize = 10;
 
 fn temp_sibling_path(path: &Path) -> std::io::Result<PathBuf> {
     let file_name = path
@@ -471,7 +471,7 @@ fn target_refuses_overwrite(target: &Path) -> bool {
     std::fs::metadata(target).is_ok_and(|meta| meta.is_dir() || meta.permissions().readonly())
 }
 
-fn rename_backoff(attempt: usize) -> Duration {
+pub(super) fn rename_backoff(attempt: usize) -> Duration {
     Duration::from_millis((5 * (attempt as u64 + 1)).min(25))
 }
 

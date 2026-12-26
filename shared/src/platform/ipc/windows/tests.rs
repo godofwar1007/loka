@@ -832,6 +832,30 @@ async fn a_marker_that_cannot_be_trusted_is_refused() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_marker_that_another_program_holds_is_read_again_for_a_short_time() {
+    let folder = Folder::new();
+    let listener = IpcListener::bind(folder.socket()).unwrap();
+    let hold = || std::fs::OpenOptions::new().read(true).share_mode(0).open(folder.socket()).unwrap();
+    for blocking in [false, true] {
+        let held = hold();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(held);
+        });
+        let connected = if blocking {
+            SyncIpcStream::connect(folder.socket()).map(drop)
+        } else {
+            IpcStream::connect(folder.socket()).await.map(drop)
+        };
+        release.join().unwrap();
+        connected.unwrap_or_else(|error| panic!("blocking {blocking}: {error}"));
+        let (_served, _) = soon("accept", listener.accept()).await.unwrap();
+    }
+    let _held = hold();
+    assert_eq!(connect_error(&folder.socket()).await.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+}
+
 #[tokio::test]
 async fn a_pipe_that_belongs_to_another_user_is_refused() {
     let theirs = ["wkssvc", "srvsvc", "lsass"]

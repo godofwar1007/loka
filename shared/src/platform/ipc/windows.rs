@@ -15,7 +15,7 @@ use tracing::warn;
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
-    ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_PIPE_NOT_CONNECTED, ERROR_SHARING_VIOLATION, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
@@ -31,7 +31,8 @@ use windows_sys::Win32::System::Pipes::{
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
 
 use crate::platform::windows::{
-    LocalAllocGuard, current_user_sid, owner_sid, private_file_sddl, process_user_sid, security_descriptor_from_sddl,
+    LocalAllocGuard, RENAME_MAX_ATTEMPTS, current_user_sid, owner_sid, private_file_sddl, process_user_sid, rename_backoff,
+    security_descriptor_from_sddl,
 };
 use crate::platform::write_private_file;
 
@@ -59,13 +60,42 @@ fn refused(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionRefused, reason)
 }
 
-fn read_marker(path: &Path) -> io::Result<String> {
+fn try_read_marker(path: &Path) -> io::Result<String> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)?.take(MARKER_LIMIT).read_to_end(&mut bytes)?;
     String::from_utf8(bytes)
         .ok()
         .filter(|name| is_pipe_name(name))
         .ok_or_else(|| refused("the socket file does not name a Loka pipe"))
+}
+
+fn marker_wait(error: io::Error, attempt: usize) -> io::Result<Duration> {
+    if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) && attempt + 1 < RENAME_MAX_ATTEMPTS {
+        return Ok(rename_backoff(attempt));
+    }
+    Err(error)
+}
+
+async fn read_marker(path: &Path) -> io::Result<String> {
+    let mut attempt = 0;
+    loop {
+        match try_read_marker(path) {
+            Ok(name) => return Ok(name),
+            Err(error) => tokio::time::sleep(marker_wait(error, attempt)?).await,
+        }
+        attempt += 1;
+    }
+}
+
+fn read_marker_blocking(path: &Path) -> io::Result<String> {
+    let mut attempt = 0;
+    loop {
+        match try_read_marker(path) {
+            Ok(name) => return Ok(name),
+            Err(error) => std::thread::sleep(marker_wait(error, attempt)?),
+        }
+        attempt += 1;
+    }
 }
 
 fn remove_marker(path: &Path, name: &str) -> io::Result<()> {
@@ -239,7 +269,7 @@ pub struct IpcStream {
 
 impl IpcStream {
     pub async fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
-        let name = read_marker(path.as_ref())?;
+        let name = read_marker(path.as_ref()).await?;
         let started = Instant::now();
         loop {
             let attempt = ClientOptions::new().security_qos_flags(SECURITY_IDENTIFICATION).open(&name);
@@ -428,7 +458,7 @@ impl SyncIpcStream {
     }
 
     pub fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
-        let name = read_marker(path.as_ref())?;
+        let name = read_marker_blocking(path.as_ref())?;
         let started = Instant::now();
         loop {
             if let Some(pipe) = opened(open_blocking(&name))? {
