@@ -110,6 +110,7 @@ async fn write_run_config(mcp_json: &str) -> Result<RunConfig> {
         uuid::Uuid::new_v4().simple()
     ));
     let mut dir = tokio::fs::DirBuilder::new();
+    dir.recursive(false);
     #[cfg(unix)]
     dir.mode(0o700);
     dir.create(&root)
@@ -177,6 +178,7 @@ async fn run_agent(opts: &CliOptions<'_>) -> Result<Option<RunAgent>> {
     }
     let root = crate::cli::temp_dir().join(format!("loka-opencode-agent-{}", uuid::Uuid::new_v4().simple()));
     let mut dir = tokio::fs::DirBuilder::new();
+    dir.recursive(false);
     #[cfg(unix)]
     dir.mode(0o700);
     dir.create(&root).await.with_context(|| format!("Failed to create opencode agent dir: {}", root.display()))?;
@@ -385,6 +387,7 @@ async fn branch(opts: &CliOptions<'_>, config: Option<&Path>, sid: &str, keep_th
     let (session, rewritten) = rewrite_export(exported, &directory, &project, &path, keep_through)?;
     let root = crate::cli::temp_dir().join(format!("loka-opencode-branch-{}", uuid::Uuid::new_v4().simple()));
     let mut dir = tokio::fs::DirBuilder::new();
+    dir.recursive(false);
     #[cfg(unix)]
     dir.mode(0o700);
     dir.create(&root).await?;
