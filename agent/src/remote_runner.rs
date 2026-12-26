@@ -537,6 +537,7 @@ async fn update_requested() {
     notified.await
 }
 
+#[cfg(unix)]
 fn pause_for_update() {
     UPDATE_PAUSE.store(true, Ordering::Release);
     update_notify().notify_waiters();
@@ -4461,6 +4462,8 @@ async fn prepare_root(root: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o711)).await?;
     }
+    #[cfg(not(unix))]
+    let _ = tmp;
     Ok(())
 }
 
