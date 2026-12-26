@@ -157,6 +157,15 @@ pub fn create_dir_with_private_acl(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+pub fn is_private_owner_file(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_file() && meta.nlink() == 1 && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o777 == 0o600
+}
+
+pub fn exec(command: &mut std::process::Command) -> std::io::Error {
+    std::os::unix::process::CommandExt::exec(command)
+}
+
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};

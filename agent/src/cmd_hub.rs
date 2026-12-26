@@ -532,7 +532,6 @@ fn run_on_host(socket: &str, real: &Path, args: &[String], pairs: &[(String, Str
 }
 
 pub fn run_shell() -> ! {
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
     let me = std::env::current_exe().ok().and_then(|exe| std::fs::canonicalize(exe).ok());
     let real = std::env::var_os(REAL_SHELL_ENV)
         .map(PathBuf::from)
@@ -564,7 +563,7 @@ pub fn run_shell() -> ! {
         }
     }
     if pairs.is_empty() {
-        let error = command.exec();
+        let error = loka_shared::platform::exec(&mut command);
         eprintln!("loka shell: could not start {}: {error}", real.display());
         std::process::exit(127);
     }
