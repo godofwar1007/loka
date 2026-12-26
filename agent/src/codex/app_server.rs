@@ -842,13 +842,15 @@ impl AppServer {
     }
 }
 
+pub(crate) const KEPT_ON_INTERRUPT: &[&str] = &["codex", "node_repl", "cua-repl", "loka-agent mcp", "loka-agent.exe mcp", "loka-agent.exe\" mcp"];
+
 fn stop_commands(server: Option<&crate::cli::ProcessRoot>, commands: &mut std::collections::HashMap<String, Instant>) {
     let oldest = commands.drain().map(|(_, at)| at.elapsed()).max();
     if let (Some(root), Some(age)) = (server, oldest) {
         tokio::spawn(crate::cli::kill_recent_descendants(
             root.clone(),
             age + Duration::from_secs(2),
-            &["codex", "node_repl", "cua-repl", "loka-agent mcp"],
+            KEPT_ON_INTERRUPT,
         ));
     }
 }
@@ -1442,7 +1444,7 @@ mod tests {
         let tail = server.finish_stderr().await;
         let combined = super::with_stderr(err, &tail, &opts);
         let text = loka_shared::cli_errors::chain(&combined);
-        assert!(text.contains("exit status: 1"), "missing exit status: {text}");
+        assert!(text.contains(if cfg!(windows) { "exit code: 1" } else { "exit status: 1" }), "missing exit status: {text}");
         assert!(text.contains("invalid codex config"), "missing actual stderr diagnostic: {text}");
         assert!(!text.contains("secret-env-value"), "env secret leaked: {text}");
         assert!(!text.contains("sk-proj-abcdef1234567890"), "key pattern leaked: {text}");
