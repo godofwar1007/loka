@@ -98,12 +98,37 @@ fn short_name(path: &Path) -> Option<PathBuf> {
     (written > 0 && written < size).then(|| PathBuf::from(OsString::from_wide(&buffer[..written as usize])))
 }
 
-fn short_path(path: &Path) -> Option<PathBuf> {
+fn from_nearest_known(path: &Path, form: impl Fn(&Path) -> Option<PathBuf>) -> Option<PathBuf> {
     path.ancestors().find_map(|known| {
-        let short = plain_path(&short_name(known)?)?;
+        let found = plain_path(&form(known)?)?;
         let rest = path.strip_prefix(known).ok()?;
-        Some(if rest.as_os_str().is_empty() { short } else { short.join(rest) })
+        Some(if rest.as_os_str().is_empty() { found } else { found.join(rest) })
     })
+}
+
+fn short_path(path: &Path) -> Option<PathBuf> {
+    from_nearest_known(path, short_name)
+}
+
+fn long_path(path: &Path) -> Option<PathBuf> {
+    plain_path(path)?;
+    from_nearest_known(path, |known| std::fs::canonicalize(known).ok())
+}
+
+fn user_temp_dirs() -> Vec<PathBuf> {
+    let usual = std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Temp"));
+    [Some(std::env::temp_dir()), usual].into_iter().flatten().filter_map(|dir| long_path(&dir)).collect()
+}
+
+fn git_bash_temp_path(path: &Path, temp: &Path) -> Option<PathBuf> {
+    let mut parts = path.components();
+    for wanted in temp.components() {
+        if parts.next()?.as_os_str().to_str()?.to_lowercase() != wanted.as_os_str().to_str()?.to_lowercase() {
+            return None;
+        }
+    }
+    let rest = parts.as_path().to_str()?.replace('\\', "/");
+    (!rest.is_empty()).then(|| PathBuf::from(format!("/tmp/{rest}")))
 }
 
 fn git_bash_path(plain: &Path) -> Option<PathBuf> {
@@ -115,9 +140,11 @@ fn git_bash_path(plain: &Path) -> Option<PathBuf> {
 pub fn path_aliases(path: &Path) -> Vec<PathBuf> {
     let plain = plain_path(path);
     let short = short_path(path);
-    let bash = [&plain, &short].map(|form| git_bash_path(form.as_deref()?));
+    let long = long_path(path);
+    let bash = [&plain, &short, &long].map(|form| git_bash_path(form.as_deref()?));
+    let bash_temp = long.as_deref().and_then(|long| user_temp_dirs().iter().find_map(|temp| git_bash_temp_path(long, temp)));
     let mut aliases: Vec<PathBuf> = Vec::new();
-    for form in [plain, short].into_iter().chain(bash).flatten() {
+    for form in [plain, short, long].into_iter().chain(bash).chain([bash_temp]).flatten() {
         if form.as_os_str() != path.as_os_str() && !aliases.iter().any(|known| known.as_os_str() == form.as_os_str()) {
             aliases.push(form);
         }
@@ -417,7 +444,7 @@ pub(super) fn security_descriptor_from_sddl(sddl: &str) -> std::io::Result<Local
 
 const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
 const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
-const RENAME_MAX_ATTEMPTS: usize = 10;
+pub(super) const RENAME_MAX_ATTEMPTS: usize = 10;
 
 fn temp_sibling_path(path: &Path) -> std::io::Result<PathBuf> {
     let file_name = path
@@ -444,7 +471,7 @@ fn target_refuses_overwrite(target: &Path) -> bool {
     std::fs::metadata(target).is_ok_and(|meta| meta.is_dir() || meta.permissions().readonly())
 }
 
-fn rename_backoff(attempt: usize) -> Duration {
+pub(super) fn rename_backoff(attempt: usize) -> Duration {
     Duration::from_millis((5 * (attempt as u64 + 1)).min(25))
 }
 
@@ -782,6 +809,21 @@ mod tests {
             relative.push(component.as_os_str());
         }
         (!relative.is_absolute()).then_some(relative)
+    }
+
+    #[test]
+    fn only_what_is_below_the_temp_folder_has_a_tmp_form() {
+        let temp = Path::new(r"C:\Users\Zoë Ünal\AppData\Local\Temp");
+        for (path, form) in [
+            (r"C:\Users\Zoë Ünal\AppData\Local\Temp\loka-q-1\log", Some("/tmp/loka-q-1/log")),
+            (r"c:\USERS\ZOË ÜNAL\appdata\LOCAL\temp\Loka Q", Some("/tmp/Loka Q")),
+            (r"C:\Users\Zoë Ünal\AppData\Local\Temp", None),
+            (r"C:\Users\Zoë Ünal\AppData\Local\Temporary\loka-q-1", None),
+            (r"C:\Users\Zoë Ünal\AppData\Local", None),
+            (r"D:\Users\Zoë Ünal\AppData\Local\Temp\loka-q-1", None),
+        ] {
+            assert_eq!(git_bash_temp_path(Path::new(path), temp), form.map(PathBuf::from), "{path}");
+        }
     }
 
     #[test]

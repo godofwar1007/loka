@@ -372,12 +372,12 @@ pub(crate) fn alive(pid: u32) -> bool {
 
 fn spellings(dir: &Path) -> Vec<String> {
     let mut dirs = vec![dir.to_string_lossy().into_owned()];
-    if let Ok(real) = std::fs::canonicalize(dir) {
-        for form in [dir.to_path_buf(), real.clone()].iter().flat_map(|known| loka_shared::platform::path_aliases(known)).chain([real]) {
-            let form = form.to_string_lossy().into_owned();
-            if !dirs.contains(&form) {
-                dirs.push(form);
-            }
+    let real = std::fs::canonicalize(dir).ok();
+    let aliases = [Some(dir), real.as_deref()].into_iter().flatten().flat_map(loka_shared::platform::path_aliases);
+    for form in aliases.chain(real.clone()) {
+        let form = form.to_string_lossy().into_owned();
+        if !dirs.contains(&form) {
+            dirs.push(form);
         }
     }
     dirs
@@ -513,6 +513,21 @@ mod tests {
     fn room_while(quests: &[PathBuf]) -> impl Fn() -> f64 + Send + Sync {
         let apps: Vec<PathBuf> = quests.to_vec();
         move || if apps.iter().all(|app| !app.join("target").exists() && !app.join("node_modules").exists()) { 20.0e9 } else { 1.0e9 }
+    }
+
+    #[test]
+    fn a_deleted_folder_keeps_the_other_forms_of_its_name() {
+        let dir = std::env::temp_dir().join(format!("loka-q-{}", &Uuid::new_v4().simple().to_string()[..12]));
+        std::fs::create_dir(&dir).unwrap();
+        let before = spellings(&dir);
+        std::fs::remove_dir(&dir).unwrap();
+        let after = spellings(&dir);
+        assert_eq!(after[0], dir.to_string_lossy());
+        for form in loka_shared::platform::path_aliases(&dir) {
+            let form = form.to_string_lossy().into_owned();
+            assert!(before.contains(&form) && after.contains(&form), "{form}: {before:?} {after:?}");
+        }
+        assert_eq!(after.len(), 1 + loka_shared::platform::path_aliases(&dir).len(), "{after:?}");
     }
 
     #[tokio::test]

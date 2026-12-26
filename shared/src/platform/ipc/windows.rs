@@ -15,7 +15,7 @@ use tracing::warn;
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
-    ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_PIPE_NOT_CONNECTED, ERROR_SHARING_VIOLATION, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
@@ -31,7 +31,8 @@ use windows_sys::Win32::System::Pipes::{
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
 
 use crate::platform::windows::{
-    LocalAllocGuard, current_user_sid, owner_sid, private_file_sddl, process_user_sid, security_descriptor_from_sddl,
+    LocalAllocGuard, RENAME_MAX_ATTEMPTS, current_user_sid, owner_sid, private_file_sddl, process_user_sid, rename_backoff,
+    security_descriptor_from_sddl,
 };
 use crate::platform::write_private_file;
 
@@ -59,13 +60,42 @@ fn refused(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionRefused, reason)
 }
 
-fn read_marker(path: &Path) -> io::Result<String> {
+fn try_read_marker(path: &Path) -> io::Result<String> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)?.take(MARKER_LIMIT).read_to_end(&mut bytes)?;
     String::from_utf8(bytes)
         .ok()
         .filter(|name| is_pipe_name(name))
         .ok_or_else(|| refused("the socket file does not name a Loka pipe"))
+}
+
+fn marker_wait(error: io::Error, attempt: usize) -> io::Result<Duration> {
+    if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) && attempt + 1 < RENAME_MAX_ATTEMPTS {
+        return Ok(rename_backoff(attempt));
+    }
+    Err(error)
+}
+
+async fn read_marker(path: &Path) -> io::Result<String> {
+    let mut attempt = 0;
+    loop {
+        match try_read_marker(path) {
+            Ok(name) => return Ok(name),
+            Err(error) => tokio::time::sleep(marker_wait(error, attempt)?).await,
+        }
+        attempt += 1;
+    }
+}
+
+fn read_marker_blocking(path: &Path) -> io::Result<String> {
+    let mut attempt = 0;
+    loop {
+        match try_read_marker(path) {
+            Ok(name) => return Ok(name),
+            Err(error) => std::thread::sleep(marker_wait(error, attempt)?),
+        }
+        attempt += 1;
+    }
 }
 
 fn remove_marker(path: &Path, name: &str) -> io::Result<()> {
@@ -139,8 +169,8 @@ fn opened<P: AsRawHandle>(attempt: io::Result<P>) -> io::Result<Option<P>> {
     }
 }
 
-fn busy_wait(since: Instant) -> io::Result<Duration> {
-    if since.elapsed() >= BUSY_LIMIT {
+fn busy_wait(since: Instant, limit: Duration) -> io::Result<Duration> {
+    if since.elapsed() >= limit {
         return Err(io::Error::new(io::ErrorKind::TimedOut, "the pipe stayed busy"));
     }
     Ok(Duration::from_millis(1 + u64::from(Uuid::new_v4().as_bytes()[0] % 10)))
@@ -193,6 +223,9 @@ impl IpcListener {
 impl Drop for IpcListener {
     fn drop(&mut self) {
         let _ = remove_marker(&self.marker, &self.name);
+        if let Some(waiting) = self.waiting.get_mut() {
+            let _ = waiting.disconnect();
+        }
     }
 }
 
@@ -236,14 +269,14 @@ pub struct IpcStream {
 
 impl IpcStream {
     pub async fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
-        let name = read_marker(path.as_ref())?;
+        let name = read_marker(path.as_ref()).await?;
         let started = Instant::now();
         loop {
             let attempt = ClientOptions::new().security_qos_flags(SECURITY_IDENTIFICATION).open(&name);
             if let Some(client) = opened(attempt)? {
                 return Ok(Self { pipe: Pipe::Client(client), peer: PeerCred { pid: None } });
             }
-            tokio::time::sleep(busy_wait(started)?).await;
+            tokio::time::sleep(busy_wait(started, BUSY_LIMIT)?).await;
         }
     }
 
@@ -414,6 +447,17 @@ impl Shared {
 #[derive(Debug)]
 pub struct SyncIpcStream(Arc<Shared>);
 
+pub fn connect_within(path: impl AsRef<Path>, limit: Duration) -> io::Result<SyncIpcStream> {
+    let name = read_marker_blocking(path.as_ref())?;
+    let started = Instant::now();
+    loop {
+        if let Some(pipe) = opened(open_blocking(&name))? {
+            return SyncIpcStream::new(pipe);
+        }
+        std::thread::sleep(busy_wait(started, limit)?);
+    }
+}
+
 impl SyncIpcStream {
     fn new(pipe: OwnedHandle) -> io::Result<Self> {
         Ok(Self(Arc::new(Shared {
@@ -425,14 +469,7 @@ impl SyncIpcStream {
     }
 
     pub fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
-        let name = read_marker(path.as_ref())?;
-        let started = Instant::now();
-        loop {
-            if let Some(pipe) = opened(open_blocking(&name))? {
-                return Self::new(pipe);
-            }
-            std::thread::sleep(busy_wait(started)?);
-        }
+        connect_within(path, BUSY_LIMIT)
     }
 
     pub fn pair() -> io::Result<(Self, Self)> {

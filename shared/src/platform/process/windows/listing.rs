@@ -7,7 +7,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Threading::{PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
 use super::{
-    NtQueryInformationProcess, open_process_checked, process_start_from_handle, recorded_parent, snapshot_parents,
+    EXITED_PARENT_DEPTH, NtQueryInformationProcess, open_process_checked, process_start_from_handle, recorded_parent,
+    snapshot_parents,
 };
 use crate::platform::process::{ProcessList, ProcessLookup};
 
@@ -74,38 +75,72 @@ fn on_one_line(command: &str) -> String {
     command.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
-fn running_parent(pid: u32) -> ProcessLookup<Option<u64>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ancestor {
+    running: bool,
+    started_at: Option<u64>,
+    parent: Option<u32>,
+}
+
+fn ancestor(pid: u32) -> ProcessLookup<Ancestor> {
     match open_process_checked(pid, PROCESS_SYNCHRONIZE) {
-        ProcessLookup::Found(handle) if unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_OBJECT_0 => ProcessLookup::Missing,
-        ProcessLookup::Found(handle) => ProcessLookup::Found(process_start_from_handle(handle.0)),
+        ProcessLookup::Found(handle) => ProcessLookup::Found(Ancestor {
+            running: unsafe { WaitForSingleObject(handle.0, 0) } != WAIT_OBJECT_0,
+            started_at: process_start_from_handle(handle.0),
+            parent: recorded_parent(handle.0),
+        }),
         ProcessLookup::Denied => ProcessLookup::Denied,
         ProcessLookup::Missing => ProcessLookup::Missing,
     }
 }
 
-fn shown_parent(recorded: u32, child_start: Option<u64>, parent: &ProcessLookup<Option<u64>>) -> u32 {
-    match (parent, child_start) {
-        _ if recorded == 0 => 0,
-        (ProcessLookup::Missing, _) => ORPHAN_PARENT,
-        (ProcessLookup::Found(Some(parent_start)), Some(child_start)) if *parent_start > child_start => ORPHAN_PARENT,
-        _ => recorded,
+fn shown_parent(
+    recorded: u32,
+    child_start: Option<u64>,
+    own: u32,
+    mut look_up: impl FnMut(u32) -> ProcessLookup<Ancestor>,
+) -> u32 {
+    if recorded == 0 {
+        return 0;
     }
+    let (mut pid, mut child_start) = (recorded, child_start);
+    for _ in 0..EXITED_PARENT_DEPTH {
+        let found = match look_up(pid) {
+            ProcessLookup::Found(found) => found,
+            ProcessLookup::Denied => return recorded,
+            ProcessLookup::Missing => return ORPHAN_PARENT,
+        };
+        match (found.started_at, child_start) {
+            (Some(parent_start), Some(child_start)) if parent_start > child_start => return ORPHAN_PARENT,
+            (Some(_), Some(_)) => {}
+            _ => return recorded,
+        }
+        if found.running {
+            return if pid == own && pid != recorded { ORPHAN_PARENT } else { pid };
+        }
+        match found.parent {
+            Some(0) => return ORPHAN_PARENT,
+            Some(next) => (pid, child_start) = (next, found.started_at),
+            None => return recorded,
+        }
+    }
+    recorded
 }
 
-fn row(pid: u32, parents: &mut BTreeMap<u32, ProcessLookup<Option<u64>>>) -> Option<Row> {
+fn row(pid: u32, ancestors: &mut BTreeMap<u32, ProcessLookup<Ancestor>>) -> Option<Row> {
     let ProcessLookup::Found(handle) = open_process_checked(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
         return None;
     };
     let command = on_one_line(&command_line(handle.0)?);
     let started_at = process_start_from_handle(handle.0);
     let recorded = recorded_parent(handle.0)?;
-    let parent = parents.entry(recorded).or_insert_with(|| running_parent(recorded));
-    Some(Row { pid, parent: shown_parent(recorded, started_at, parent), started_at, command })
+    let parent = shown_parent(recorded, started_at, std::process::id(), |pid| ancestors.entry(pid).or_insert_with(|| ancestor(pid)).clone());
+    Some(Row { pid, parent, started_at, command })
 }
 
 fn rows() -> Option<Vec<Row>> {
-    let mut parents = BTreeMap::new();
-    Some(snapshot_parents()?.into_keys().filter_map(|pid| row(pid, &mut parents)).collect())
+    let mut ancestors = BTreeMap::new();
+    Some(snapshot_parents()?.into_keys().filter_map(|pid| row(pid, &mut ancestors)).collect())
 }
 
 fn age(started_at: u64, now: u64) -> String {
@@ -173,7 +208,7 @@ pub fn mentions(command: &str, dir: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::allow_only;
+    use super::super::tests::{allow_only, git_bash};
     use super::*;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
@@ -320,19 +355,130 @@ mod tests {
     #[test]
     fn the_shown_parent_covers_every_case() {
         use ProcessLookup::{Denied, Found, Missing};
-        for (recorded, child, parent, shown) in [
-            (50, Some(20), Found(Some(10)), 50),
-            (50, Some(20), Found(Some(20)), 50),
-            (50, Some(20), Found(Some(21)), ORPHAN_PARENT),
-            (50, Some(20), Missing, ORPHAN_PARENT),
-            (50, None, Missing, ORPHAN_PARENT),
-            (50, Some(20), Denied, 50),
-            (50, Some(20), Found(None), 50),
-            (50, None, Found(Some(10)), 50),
-            (0, Some(20), Missing, 0),
+        const OWN: u32 = 9;
+        let running = |start| Found(Ancestor { running: true, started_at: start, parent: Some(40) });
+        let exited = |start, parent| Found(Ancestor { running: false, started_at: start, parent });
+        for (name, recorded, child, parent, above, shown) in [
+            ("running", 50, Some(20), running(Some(10)), Missing, 50),
+            ("running, same tick", 50, Some(20), running(Some(20)), Missing, 50),
+            ("newer than the child", 50, Some(20), running(Some(21)), Missing, ORPHAN_PARENT),
+            ("gone", 50, Some(20), Missing, Missing, ORPHAN_PARENT),
+            ("gone, child unknown", 50, None, Missing, Missing, ORPHAN_PARENT),
+            ("denied", 50, Some(20), Denied, Missing, 50),
+            ("start unknown", 50, Some(20), running(None), Missing, 50),
+            ("child unknown", 50, None, running(Some(10)), Missing, 50),
+            ("no parent", 0, Some(20), Missing, Missing, 0),
+            ("exited under a running one", 50, Some(20), exited(Some(10), Some(40)), running(Some(5)), 40),
+            ("exited, the next is gone", 50, Some(20), exited(Some(10), Some(40)), Missing, ORPHAN_PARENT),
+            ("exited, the next is newer", 50, Some(20), exited(Some(10), Some(40)), running(Some(11)), ORPHAN_PARENT),
+            ("exited, the next is denied", 50, Some(20), exited(Some(10), Some(40)), Denied, 50),
+            ("exited, the next start unknown", 50, Some(20), exited(Some(10), Some(40)), running(None), 50),
+            ("exited, no parent above", 50, Some(20), exited(Some(10), Some(0)), Missing, ORPHAN_PARENT),
+            ("exited, parent unknown", 50, Some(20), exited(Some(10), None), Missing, 50),
+            ("exited, newer than the child", 50, Some(20), exited(Some(21), Some(40)), running(Some(5)), ORPHAN_PARENT),
+            ("exited, start unknown", 50, Some(20), exited(None, Some(40)), running(Some(5)), 50),
+            ("our own child", OWN, Some(20), running(Some(10)), Missing, OWN),
+            ("only we are left above", 50, Some(20), exited(Some(10), Some(OWN)), running(Some(5)), ORPHAN_PARENT),
         ] {
-            assert_eq!(shown_parent(recorded, child, &parent), shown, "{recorded} {child:?} {parent:?}");
+            let look_up = |pid: u32| if pid == recorded { parent.clone() } else { above.clone() };
+            assert_eq!(shown_parent(recorded, child, OWN, look_up), shown, "{name}");
         }
+        let endless = |pid: u32| exited(Some(10), Some(pid + 1));
+        assert_eq!(shown_parent(50, Some(20), OWN, endless), 50, "an endless chain");
+    }
+
+    struct Marked(String);
+
+    impl Marked {
+        fn rows(&self) -> Vec<Row> {
+            rows().unwrap().into_iter().filter(|row| row.command.contains(&self.0)).collect()
+        }
+
+        fn stop(&self, which: impl Fn(&Row) -> bool) {
+            let pids: Vec<u32> = self.rows().iter().filter(|row| which(row)).map(|row| row.pid).collect();
+            let targets = crate::platform::process::identify_processes(pids);
+            crate::platform::process::terminate_checked_blocking(&targets, Duration::ZERO);
+        }
+    }
+
+    impl Drop for Marked {
+        fn drop(&mut self) {
+            self.stop(|_| true);
+        }
+    }
+
+    #[test]
+    fn a_git_bash_program_belongs_to_the_nearest_shell_that_still_runs() {
+        let Some(bash) = git_bash() else {
+            eprintln!("skipped: Git Bash is not installed");
+            return;
+        };
+        let marked = Marked(format!("30.{}", 100_000 + uuid::Uuid::new_v4().as_u128() % 800_000));
+        let script = format!("bash -c 'sleep {}; true'; true", marked.0);
+        let mut command = Command::new(bash);
+        command.args(["-c", &script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let shell = Helper(command.spawn().unwrap());
+        let is_sleep = |row: &Row| !row.command.contains("true");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let sleep = loop {
+            let found: Vec<Row> = marked.rows().into_iter().filter(is_sleep).collect();
+            if let [row] = &found[..] {
+                break row.pid;
+            }
+            assert!(Instant::now() < deadline, "sleep did not start in time");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let ProcessLookup::Found(handle) = open_process_checked(sleep, PROCESS_QUERY_LIMITED_INFORMATION) else {
+            panic!("sleep must be readable");
+        };
+        let recorded = recorded_parent(handle.0).unwrap();
+        assert!(!crate::platform::process::is_process_alive(recorded), "Git Bash left no exited process in between");
+        let family = marked.rows();
+        let parent_of = |pid: u32| family.iter().find(|row| row.pid == pid).map(|row| row.parent);
+        let mut chain = vec![sleep];
+        while let Some(parent) = parent_of(chain[chain.len() - 1]).filter(|_| chain[chain.len() - 1] != shell.0.id()) {
+            chain.push(parent);
+        }
+        assert_eq!(chain.last(), Some(&shell.0.id()), "{chain:?}");
+        assert!(chain.len() >= 4, "sleep, the inner shell and the outer shells: {chain:?}");
+        marked.stop(|row| !is_sleep(row));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while marked.rows().iter().any(|row| row.parent != ORPHAN_PARENT) {
+            assert!(Instant::now() < deadline, "sleep is an orphan once no shell runs");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(marked.rows().iter().map(|row| row.pid).collect::<Vec<_>>(), [sleep]);
+    }
+
+    #[test]
+    fn a_git_bash_program_is_found_by_the_tmp_form_of_its_folder() {
+        let Some(bash) = git_bash() else {
+            eprintln!("skipped: Git Bash is not installed");
+            return;
+        };
+        let name = format!("loka-q-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let dir = std::env::temp_dir().join(&name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("log"), "").unwrap();
+        let marked = Marked(name);
+        let mut command = Command::new(bash);
+        command.args(["-c", r#"tail -f "$(cygpath -u "$LOKA_DIR")/log"; true"#]).env("LOKA_DIR", &dir);
+        let shell = Helper(command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let seen = loop {
+            let tails: Vec<Row> = marked.rows().into_iter().filter(|row| row.command.contains("-f")).collect();
+            if let [tail] = &tails[..] {
+                break tail.command.clone();
+            }
+            assert!(Instant::now() < deadline, "tail did not start in time");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let forms = crate::platform::path_aliases(&dir);
+        drop(marked);
+        drop(shell);
+        std::fs::remove_dir_all(&dir).unwrap();
+        println!("Git Bash wrote: {seen}");
+        assert!(forms.iter().any(|form| mentions(&seen, &form.display().to_string())), "{seen}: {forms:?}");
     }
 
     #[test]
@@ -350,6 +496,16 @@ mod tests {
             assert_eq!(age(1_000, 1_000 + seconds * TICKS_PER_SECOND), text);
         }
         assert_eq!(age(2_000, 1_000), "00:00", "a clock that went back");
+    }
+
+    #[test]
+    fn the_age_clock_and_process_start_times_count_from_the_same_moment() {
+        let before = now_ticks().unwrap();
+        let child = helper(&[]);
+        let started = crate::platform::process::process_start(child.0.id()).unwrap();
+        let after = now_ticks().unwrap();
+        let slack = TICKS_PER_SECOND;
+        assert!((before - slack..=after + slack).contains(&started), "{before} {started} {after}");
     }
 
     #[test]

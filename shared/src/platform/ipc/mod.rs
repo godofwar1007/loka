@@ -5,6 +5,7 @@ mod windows;
 
 #[cfg(unix)]
 pub use unix::{
+    connect_within,
     is_same_user,
     IpcListener,
     IpcStream,
@@ -12,6 +13,7 @@ pub use unix::{
 };
 #[cfg(windows)]
 pub use windows::{
+    connect_within,
     is_same_user,
     IpcListener,
     IpcStream,
