@@ -1,0 +1,43 @@
+name: Windows agent
+
+on:
+  push:
+    branches: ["ci/windows-agent"]
+
+concurrency:
+  group: windows-agent-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Check and Clippy on Windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: true
+      - name: Rust version
+        run: rustc --version --verbose
+      - name: Check
+        run: cargo check -p loka-agent --all-targets --locked --keep-going
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p loka-agent --all-targets --locked --keep-going
+
+  linux:
+    name: Check and Clippy on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy -p loka-agent -p loka-shared --all-targets --locked --keep-going
