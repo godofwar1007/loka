@@ -105,13 +105,14 @@ pub fn get() -> Option<&'static CmdHub> {
 }
 
 pub fn enabled() -> bool {
-    !matches!(
+    cfg!(unix) && !matches!(
         std::env::var("WORLD_CMD_HUB").map(|v| v.trim().to_ascii_lowercase()).as_deref(),
         Ok("off" | "0" | "false" | "no")
     )
 }
 
 pub async fn start(socket: PathBuf, shell_dir: PathBuf) -> Result<&'static CmdHub> {
+    anyhow::ensure!(cfg!(unix), "the command hub is not available on Windows yet");
     if let Some(hub) = get() {
         return Ok(hub);
     }
@@ -313,7 +314,8 @@ pub fn shield(cmd: &mut tokio::process::Command, granted: &BTreeMap<String, Stri
 }
 
 pub fn is_shell_invocation() -> bool {
-    std::env::args_os()
+    cfg!(unix)
+        && std::env::args_os()
         .next()
         .and_then(|arg| Path::new(&arg).file_name().map(|name| SHELL_NAMES.iter().any(|known| name == *known)))
         .unwrap_or(false)
@@ -424,8 +426,10 @@ fn relay(mut from: impl Read, mut to: impl Write, pairs: Vec<(String, String)>) 
     let _ = to.flush();
 }
 
+#[cfg(unix)]
 static CHILD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
+#[cfg(unix)]
 extern "C" fn forward_signal(signal: libc::c_int) {
     let pid = CHILD.load(std::sync::atomic::Ordering::SeqCst);
     if pid > 0 {
@@ -531,8 +535,17 @@ fn run_on_host(socket: &str, real: &Path, args: &[String], pairs: &[(String, Str
     }
 }
 
+#[cfg(unix)]
+fn ended_by_signal(status: &std::process::ExitStatus) -> i32 {
+    128 + std::os::unix::process::ExitStatusExt::signal(status).unwrap_or(1)
+}
+
+#[cfg(not(unix))]
+fn ended_by_signal(_status: &std::process::ExitStatus) -> i32 {
+    1
+}
+
 pub fn run_shell() -> ! {
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
     let me = std::env::current_exe().ok().and_then(|exe| std::fs::canonicalize(exe).ok());
     let real = std::env::var_os(REAL_SHELL_ENV)
         .map(PathBuf::from)
@@ -564,7 +577,7 @@ pub fn run_shell() -> ! {
         }
     }
     if pairs.is_empty() {
-        let error = command.exec();
+        let error = loka_shared::platform::exec(&mut command);
         eprintln!("loka shell: could not start {}: {error}", real.display());
         std::process::exit(127);
     }
@@ -576,7 +589,9 @@ pub fn run_shell() -> ! {
             std::process::exit(127);
         }
     };
+    #[cfg(unix)]
     CHILD.store(child.id() as i32, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(unix)]
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
         unsafe {
             libc::signal(signal, forward_signal as *const () as libc::sighandler_t);
@@ -591,7 +606,7 @@ pub fn run_shell() -> ! {
     let _ = out.join();
     let _ = err.join();
     match status {
-        Ok(status) => std::process::exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(1))),
+        Ok(status) => std::process::exit(status.code().unwrap_or_else(|| ended_by_signal(&status))),
         Err(_) => std::process::exit(1),
     }
 }
@@ -599,6 +614,14 @@ pub fn run_shell() -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_command_hub_is_off_on_windows() {
+        assert!(!enabled() && !is_shell_invocation());
+        let dir = std::env::temp_dir().join(format!("loka-hub-off-{}", uuid::Uuid::new_v4().simple()));
+        assert!(start(dir.join("hub.sock"), dir.join("shell")).await.is_err() && get().is_none() && !dir.exists());
+    }
 
     #[test]
     fn finds_placeholders_inside_text() {
@@ -619,6 +642,7 @@ mod tests {
         assert_eq!(String::from_utf8(out).unwrap(), "token=loka-secret-aa done loka-secret-aa\nhunter");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_hub_resolves_only_known_placeholders_and_the_shell_runs_with_real_values() {
         let dir = std::env::temp_dir().join(format!("cmd-hub-{}", std::process::id()));
