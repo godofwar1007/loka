@@ -82,6 +82,7 @@ pub async fn run_session(api: &RunnerApi, root: &Path, job: TerminalJob) -> Resu
             command.env(key, value);
         }
     }
+    #[cfg(unix)]
     if crate::cli::job_user().is_some() {
         command.umask(Some(crate::cli::JOB_UMASK));
     }
