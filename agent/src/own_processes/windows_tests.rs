@@ -2,7 +2,7 @@ use super::*;
 use crate::cli::{kill_recent_descendants, ProcessRoot};
 use crate::quest_storage::{dir_size, in_use, orphans_under, pids_under, process_listing, quest_run_ended, spellings as folder_spellings, stop_processes_in, Layout};
 use loka_shared::platform::process::{is_process_alive, parent_pid, terminate_checked_blocking};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -12,6 +12,7 @@ const NAME: &str = "own_processes::windows_tests::plays_its_part";
 const PART: &str = "TEST_PROCESS_PART";
 const REPORT_TO: &str = "TEST_REPORT_TO";
 const LONG: Duration = Duration::from_secs(60);
+const PATIENCE: Duration = Duration::from_secs(40);
 
 #[test]
 fn plays_its_part() {
@@ -85,10 +86,28 @@ fn command(part: &str, words: &[String]) -> Command {
 }
 
 fn first_line(server: &TcpListener) -> (String, TcpStream) {
-    let (stream, _) = server.accept().unwrap();
+    server.set_nonblocking(true).unwrap();
+    let until = Instant::now() + PATIENCE;
+    let stream = loop {
+        match server.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) => assert!(error.kind() == ErrorKind::WouldBlock && Instant::now() < until, "the helper did not report: {error}"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
     let mut line = String::new();
     BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
     (line, stream)
+}
+
+fn wait_until_ended(child: &mut Child) {
+    let until = Instant::now() + PATIENCE;
+    while child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < until, "process {} did not end", child.id());
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn numbers(line: &str, name: &str) -> Vec<u32> {
@@ -182,7 +201,7 @@ async fn a_leftover_program_is_stopped_in_every_spelling_and_a_neighbour_is_not(
 async fn a_program_whose_parent_ended_is_an_orphan_and_one_with_a_parent_is_not() {
     let folder = Folder::new();
     let mut ended = Helper::start("leaves a child", &[folder.text()]);
-    ended.child.wait().unwrap();
+    wait_until_ended(&mut ended.child);
     let living = Helper::start("has a child", &[folder.text()]);
     let listing = super::listing(true).unwrap();
     assert_eq!(orphans_under(&listing, &folder_spellings(&folder.0), std::process::id()), ended.pids, "{:?} have a parent", living.pids);
@@ -325,8 +344,8 @@ fn follow_a_log(folder: &Folder, before: &str) -> Option<(Bash, u32)> {
 #[tokio::test]
 async fn an_interrupted_program_under_an_older_git_bash_shell_is_stopped() {
     let folder = Folder::new();
-    let Some((bash, tail)) = follow_a_log(&folder, "sleep 3; ") else { return };
-    kill_recent_descendants(identify_processes([bash.child.id()])[0].into(), Duration::from_secs(1), &["no such program"]).await;
+    let Some((bash, tail)) = follow_a_log(&folder, "sleep 9; ") else { return };
+    kill_recent_descendants(identify_processes([bash.child.id()])[0].into(), Duration::from_secs(5), &["no such program"]).await;
     assert!(ends(tail), "{:?}", bash.rows());
 }
 
@@ -368,7 +387,7 @@ async fn a_server_left_in_the_background_by_git_bash_stops_with_everything_below
         }
     };
     let (mine, theirs) = (servers(&bash), servers(&other));
-    bash.child.wait().unwrap();
+    wait_until_ended(&mut bash.child);
     let orphans = orphans_under(&listing(true).unwrap(), &folder_spellings(&folder.0), std::process::id());
     assert!(!orphans.is_empty() && mine.iter().all(|pid| !orphans.contains(pid)), "Git Bash keeps a copy of itself above node: {:?}", bash.rows());
     quest_run_ended(&Layout::runner(&folder.0), folder.1).await;

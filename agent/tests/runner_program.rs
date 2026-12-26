@@ -118,7 +118,7 @@ impl Drop for Runner {
     }
 }
 
-fn wait_for(what: impl Fn() -> bool) -> bool {
+fn wait_for(mut what: impl FnMut() -> bool) -> bool {
     let until = Instant::now() + PATIENCE;
     while !what() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(20));
@@ -177,10 +177,19 @@ fn a_program_outside_every_run_gets_no_tools_from_a_real_runner() {
     let mut relay = place.agent(&["mcp", "runner"]).env("WORLD_RUNNER_SOCKET", &socket).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut input = relay.stdin.take().unwrap();
     writeln!(input, "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
-    let mut line = String::new();
-    BufReader::new(relay.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let (answered, answer) = std::sync::mpsc::channel();
+    let mut replies = BufReader::new(relay.stdout.take().unwrap());
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = answered.send(replies.read_line(&mut line).map(|_| line));
+    });
+    let line = answer.recv_timeout(PATIENCE);
     drop(input);
-    relay.wait().unwrap();
+    let ended = wait_for(|| relay.try_wait().unwrap().is_some());
+    let _ = relay.kill();
+    let _ = relay.wait();
+    let line = line.expect("the relay did not answer in time").unwrap();
+    assert!(ended, "the relay ends once nobody talks to it");
     let reply: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(reply["error"]["code"], -32000, "{reply}");
     assert!(wait_for(|| runner.text().contains("not part of a running job")), "{reply}\n{}", runner.text());
