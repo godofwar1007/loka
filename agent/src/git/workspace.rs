@@ -2199,7 +2199,7 @@ mod tests {
         let mut config = tokio::fs::read_to_string(&config_path).await?;
         config.push_str(&format!(
             "\n[remote \"origin\"]\n\turl = file://{}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
-            remote.0.display()
+            remote.0.display().to_string().replace('\\', "/")
         ));
         tokio::fs::write(&config_path, config).await?;
         Ok((remote, repo))
@@ -2802,6 +2802,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn signing_uses_the_configured_key_else_the_loka_key_and_ignores_every_other_key() -> Result<()> {
         let home = std::env::temp_dir().join(format!("loka-sign-home-{}", Uuid::new_v4()));
@@ -2902,6 +2903,7 @@ mod tests {
         assert!(!ssh_only.configured(std::env::var_os("PATH").as_deref()), "ssh signing needs a key");
     }
 
+    #[cfg(unix)]
     fn session_command(repo: &Path, home: &Path) -> tokio::process::Command {
         let mut command = tokio::process::Command::new("git");
         command
@@ -2915,6 +2917,7 @@ mod tests {
         command
     }
 
+    #[cfg(unix)]
     fn session_config(command: &tokio::process::Command) -> std::collections::BTreeMap<String, String> {
         let env: std::collections::BTreeMap<String, String> = command
             .as_std()
@@ -2969,14 +2972,14 @@ mod tests {
         tokio::fs::create_dir_all(home.join(".ssh")).await?;
         let key = home.join(".ssh/loka_signing");
         ssh_key(&key).await?;
-        let public = format!("{}.pub", key.display());
+        let public = format!("{}.pub", key.display()).replace('\\', "/");
         let signers = base.join("allowed_signers");
         tokio::fs::write(&signers, "").await?;
         tokio::fs::write(
             home.join(".gitconfig"),
             format!(
                 "[user]\n\tname = T\n\temail = t@example.com\n[gpg]\n\tformat = ssh\n[gpg \"ssh\"]\n\tallowedSignersFile = {}\n[user]\n\tsigningkey = {public}\n[commit]\n\tgpgsign = true\n",
-                signers.display()
+                signers.display().to_string().replace('\\', "/")
             ),
         )
         .await?;
@@ -3033,6 +3036,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn sessions_get_the_loka_key_only_when_nothing_else_is_configured() -> Result<()> {
         let repo = test_repo().await?;
@@ -3144,7 +3148,7 @@ mod tests {
         let signer = repo.0.join(".git/waiting-signer");
         tokio::fs::write(
             &signer,
-            format!("#!/bin/sh\nsleep 30 &\necho $! > '{}'\necho $$ > '{}'\nwait\n", helper_file.display(), pid_file.display()),
+            format!("#!/bin/sh\nnumber() {{ cat /proc/$1/winpid 2>/dev/null || echo $1; }}\nsleep 30 &\nhelper=$!\nsleep 0.5\nnumber $helper > '{}'\nnumber $$ > '{}'\nwait\n", helper_file.display(), pid_file.display()),
         )
         .await?;
         #[cfg(unix)]
@@ -3168,10 +3172,10 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(15));
         for file in [&pid_file, &helper_file] {
             let pid = tokio::fs::read_to_string(file).await?;
-            let pid: libc::pid_t = pid.trim().parse()?;
+            let pid: u32 = pid.trim().parse()?;
             let mut alive = true;
             for _ in 0..50 {
-                alive = unsafe { libc::kill(pid, 0) } == 0;
+                alive = loka_shared::platform::process::is_process_alive(pid);
                 if !alive {
                     break;
                 }
@@ -3761,15 +3765,16 @@ mod tests {
 
     #[test]
     fn workspace_tests_leave_the_home_they_run_under_untouched() {
-        use std::os::unix::fs::PermissionsExt;
         let base = temp_path("loka-sentinel");
         let home = base.join("home");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join(".gitconfig"), "[user]\n\tname = Sentinel\n\temail = sentinel@example.com\n").unwrap();
         let before = snapshot(&home);
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555)).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
         let subset = [
             "git::workspace::tests::a_quest_on_another_quests_branch_gets_its_own_worktree",
+            #[cfg(unix)]
             "git::workspace::tests::owner_identity_comes_from_gh_repo_level_only",
             "git::workspace::tests::missing_owner_identity_falls_back_without_global_writes",
             "git::workspace::tests::startup_never_rewrites_a_global_git_identity",
@@ -3780,11 +3785,13 @@ mod tests {
             .args(subset)
             .arg("--exact")
             .env("HOME", &home)
+            .env(loka_shared::platform::HOME_VAR, &home)
             .env_remove("GIT_CONFIG_GLOBAL")
             .env_remove("XDG_CONFIG_HOME")
             .output()
             .unwrap();
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let after = snapshot(&home);
         std::fs::remove_dir_all(&base).ok();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -3821,6 +3828,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn owner_identity_comes_from_gh_repo_level_only() -> Result<()> {
         let home = temp_path("loka-home");
@@ -3914,7 +3922,8 @@ mod tests {
     }
 
     async fn plant_logins(repo: &Path) -> Result<()> {
-        for dir in [".mcp-auth/owner/server", "nested/.mcp-auth", "***", "nested/***/deep"] {
+        let masked = ["***", "nested/***/deep"].into_iter().filter(|_| cfg!(unix));
+        for dir in [".mcp-auth/owner/server", "nested/.mcp-auth"].into_iter().chain(masked) {
             tokio::fs::create_dir_all(repo.join(dir)).await?;
             tokio::fs::write(repo.join(dir).join("tokens.json"), "secret").await?;
         }
@@ -3939,6 +3948,7 @@ mod tests {
     #[tokio::test]
     async fn detached_review_worktree_checks_out_exact_commit_isolates_author_and_cleans_up() -> Result<()> {
         let repo = test_repo().await?;
+        run_git(&repo.0, &["config", "core.autocrlf", "false"]).await?;
         let runner_root = repo.0.parent().unwrap().join("runner-root");
         let runner_layout = crate::quest_storage::Layout::runner(&runner_root);
         let quest_id = uuid::Uuid::new_v4();

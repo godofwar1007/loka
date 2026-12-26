@@ -979,6 +979,7 @@ mod tests {
     fn wait_working_dir_resolves_omitted_dot_repo_tail_and_relative_subpaths_and_rejects_traversal() {
         use loka_shared::script_schedules::resolve_script_cwd;
         let base = Some("tasks/0ae06d42-289e-42a8-9e10-0e83a8a008b6/world");
+        let absolute = if cfg!(windows) { "C:/abs/path" } else { "/abs/path" };
         assert_eq!(resolve_script_cwd(None, base).unwrap().as_deref(), base);
         assert_eq!(resolve_script_cwd(Some("   "), base).unwrap().as_deref(), base);
         assert_eq!(resolve_script_cwd(Some("."), base).unwrap().as_deref(), base);
@@ -997,8 +998,8 @@ mod tests {
             base
         );
         assert_eq!(
-            resolve_script_cwd(Some("/abs/path"), base).unwrap().as_deref(),
-            Some("/abs/path")
+            resolve_script_cwd(Some(absolute), base).unwrap().as_deref(),
+            Some(absolute)
         );
         assert!(resolve_script_cwd(Some("../escape"), base).is_err());
         assert!(resolve_script_cwd(Some("sub/../../escape"), base).is_err());

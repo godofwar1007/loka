@@ -1871,6 +1871,14 @@ mod tests {
 
     #[test]
     fn lean_turns_read_only_their_skill_files() {
+        let bare = lean_args(Vec::new(), false);
+        assert_eq!(after(&bare, "--tools"), Some(""));
+        assert!(bare.iter().any(|arg| arg == "--dangerously-skip-permissions"));
+        assert!(!bare.iter().any(|arg| arg == "--settings") || user_auth_settings().is_some());
+
+        if cfg!(windows) {
+            return;
+        }
         let skill = PathBuf::from("/runner/skills/session/atlas-notes.md");
         let args = lean_args(vec![skill, PathBuf::from("relative.md")], false);
         assert_eq!(after(&args, "--tools"), Some("Read"));
@@ -1880,11 +1888,6 @@ mod tests {
         assert_eq!(settings["permissions"]["allow"], serde_json::json!(["Read(//runner/skills/session/atlas-notes.md)"]));
         assert_eq!(after(&args, "--allowedTools"), Some("mcp__world"));
         assert_eq!(settings["permissions"]["deny"], serde_json::json!(["Read(//proc/**)", "Read(//tmp/**)"]));
-
-        let bare = lean_args(Vec::new(), false);
-        assert_eq!(after(&bare, "--tools"), Some(""));
-        assert!(bare.iter().any(|arg| arg == "--dangerously-skip-permissions"));
-        assert!(!bare.iter().any(|arg| arg == "--settings") || user_auth_settings().is_some());
 
         let fast = lean_args(vec![PathBuf::from("/tmp/skills/notes.md")], true);
         assert_eq!(fast.iter().filter(|arg| *arg == "--settings").count(), 1);
@@ -1951,6 +1954,10 @@ mod tests {
             .collect();
         assert_eq!(env["TMPDIR"], expected.to_string_lossy());
         assert_eq!(env["CLAUDE_CODE_TMPDIR"], expected.to_string_lossy());
+        if cfg!(windows) {
+            std::fs::remove_dir_all(&expected).unwrap();
+            return;
+        }
         let args: Vec<String> = cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         let settings: serde_json::Value = serde_json::from_str(after(&args, "--settings").unwrap()).unwrap();
         let write: Vec<&str> = settings["sandbox"]["filesystem"]["allowWrite"].as_array().unwrap().iter().filter_map(|p| p.as_str()).collect();
@@ -2110,7 +2117,7 @@ mod tests {
         let mut cmd = super::run_command(&opts, &launch).expect("command builds");
         let provided: Vec<&str> = process.iter().map(|(name, _)| *name).collect();
         strip_ambient_claude_auth(&mut cmd, &provided);
-        cmd.env_remove("CLAUDE_CONFIG_DIR").env("HOME", home);
+        cmd.env_remove("CLAUDE_CONFIG_DIR").env(loka_shared::platform::HOME_VAR, home);
         let source = super::user_settings(&opts);
         let sign_in = super::detect::SignIn::settle(&mut cmd, source, &launch);
         let settings = sign_in.settings(Some(serde_json::json!({}))).unwrap();
@@ -2489,12 +2496,14 @@ mod tests {
         assert!(unlimited.keep_open(start, cap), "no turn limit leaves only the wait cap");
     }
 
+    #[cfg(unix)]
     fn scratch() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("loka-fake-claude-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
+    #[cfg(unix)]
     fn fake_claude(dir: &Path, script: &str) -> tokio::process::Command {
         let path = dir.join("claude");
         std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
@@ -2504,10 +2513,12 @@ mod tests {
         cmd
     }
 
+    #[cfg(unix)]
     const FAKE_START: &str = r#"read first
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"s1","permissionMode":"auto"}'
 printf '%s\n' '{"type":"user","isReplay":true,"message":{"role":"user","content":"go"}}'"#;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_review_that_ends_while_its_tests_run_still_gives_its_verdict() {
         let dir = scratch();
@@ -2532,6 +2543,7 @@ read rest"#
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_normal_run_and_a_cli_that_exits_mid_wait_both_return_at_once() {
         let dir = scratch();

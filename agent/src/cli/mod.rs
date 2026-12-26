@@ -2382,6 +2382,7 @@ mod environment_tests {
             .collect()
     }
 
+    #[cfg(unix)]
     #[test]
     fn extra_writable_folders_never_reach_home_settings_or_the_runner() {
         let home = std::path::Path::new("/Users/sam");
@@ -2515,6 +2516,10 @@ mod environment_tests {
         assert_eq!(super::extra_readonly(&env), vec![mounted.clone()]);
         assert!(crate::test_env::from_quest_run(super::PRIOR_QUEST_DIR_ENV));
 
+        if cfg!(windows) {
+            std::fs::remove_dir_all(&root).unwrap();
+            return;
+        }
         let claude = crate::claude::sandbox::settings(crate::claude::sandbox::Mode::Auto, &env, None, &[], false).unwrap();
         let allow_read: Vec<&str> = claude["sandbox"]["filesystem"]["allowRead"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();
         let deny_write: Vec<&str> = claude["sandbox"]["filesystem"]["denyWrite"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();
@@ -2567,6 +2572,7 @@ mod environment_tests {
         let tests = [
             "claude::tests::quest_claude_runs_get_their_own_writable_temp_dir",
             "claude::sandbox::live_tests::owner_quest_branches_off_a_remote_branch_never_write_tracking_to_the_shared_config",
+            #[cfg(unix)]
             "git::workspace::tests::owner_identity_comes_from_gh_repo_level_only",
             "git::workspace::tests::missing_owner_identity_falls_back_without_global_writes",
             "test_env::tests::the_test_process_starts_without_quest_run_variables",
@@ -2637,6 +2643,7 @@ mod environment_tests {
         let _ = std::fs::remove_dir_all(&two);
     }
 
+    #[cfg(unix)]
     #[test]
     fn private_temp_roots_stay_short_enough_for_claude_shell_temp_and_unix_sockets() {
         use std::path::PathBuf;
@@ -2668,6 +2675,7 @@ mod environment_tests {
         assert!(room.ends_with(loka_shared::world::ROOM_ANSWER_WORKSPACE));
         assert!(!room.starts_with(&private_main));
         assert!(!room.ancestors().any(|parent| parent.join("CLAUDE.md").exists() || parent.join("AGENTS.md").exists()));
+        #[cfg(unix)]
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&room).unwrap().permissions()) & 0o777, 0o700);
         let _ = std::fs::remove_dir_all(super::private_temp_root().join(super::session_temp_name(session)));
         let _ = std::fs::remove_dir_all(private_main);
@@ -2680,15 +2688,21 @@ mod environment_tests {
         let fresh = base.join("fresh");
         super::ensure_private_dir(&fresh).unwrap();
         let loose = base.join("loose");
+        loka_shared::platform::create_dir_with_private_acl(&loose).unwrap();
+        #[cfg(unix)]
         std::fs::create_dir(&loose).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&loose, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         super::ensure_private_dir(&loose).unwrap();
-        let mode = |dir: &std::path::Path| std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(dir).unwrap().permissions()) & 0o777;
-        assert_eq!((mode(&fresh), mode(&loose)), (0o700, 0o700));
+        #[cfg(unix)]
+        {
+            let mode = |dir: &std::path::Path| std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(dir).unwrap().permissions()) & 0o777;
+            assert_eq!((mode(&fresh), mode(&loose)), (0o700, 0o700));
+        }
         let elsewhere = base.join("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
         let planted = base.join("planted");
-        std::os::unix::fs::symlink(&elsewhere, &planted).unwrap();
+        super::link_folder(&elsewhere, &planted);
         assert!(super::ensure_private_dir(&planted).is_err(), "a symlink planted at the name is refused");
         std::fs::remove_dir_all(base).ok();
     }
@@ -2710,6 +2724,14 @@ mod environment_tests {
         assert_eq!(env["CARGO_TARGET_DIR"].as_deref(), Some(dir.join(super::QUEST_TARGET_DIR).to_str().unwrap()));
         let grants = super::both_spellings(&dir);
         assert!(grants.contains(&dir) && grants.contains(&std::fs::canonicalize(&dir).unwrap()));
+        let (include, _) = super::shell_environment_patterns(&BTreeMap::new());
+        for name in ["TMPDIR", "TMP", "TEMP", "CARGO_TARGET_DIR"] {
+            assert!(include.iter().any(|kept| kept == name), "codex shells keep {name}");
+        }
+        if cfg!(windows) {
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
 
         let mut claude = json!({ "sandbox": { "filesystem": { "allowWrite": [] }, "network": {} } });
         crate::claude::sandbox::allow_private_dir(&mut claude, &dir);
@@ -2740,10 +2762,6 @@ mod environment_tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let roots = runtime.block_on(crate::codex::writable_roots(&cwd, &[]));
         assert!(grants.iter().all(|grant| roots.contains(grant)), "codex writes: {roots:?}");
-        let (include, _) = super::shell_environment_patterns(&BTreeMap::new());
-        for name in ["TMPDIR", "TMP", "TEMP", "CARGO_TARGET_DIR"] {
-            assert!(include.iter().any(|kept| kept == name), "codex shells keep {name}");
-        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2878,7 +2896,7 @@ mod environment_tests {
         assert_eq!(temp_vars(&command), vec![Some("/run/private".to_string()); 3]);
         assert_eq!(
             child_env(&command).get("TMPPREFIX").cloned().flatten().as_deref(),
-            Some("/run/private/zsh")
+            std::path::Path::new("/run/private").join("zsh").to_str()
         );
     }
 
@@ -3117,6 +3135,28 @@ fn shorten_path(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    const GRANDCHILD: &str = if cfg!(windows) { "ping -n 30" } else { "sleep 30" };
+
+    #[cfg(windows)]
+    async fn child_with_grandchild() -> (tokio::process::Child, super::ProcessId) {
+        let child = tokio::process::Command::new("cmd").args(["/d", "/c", &format!("{GRANDCHILD} 127.0.0.1 >nul & exit 0")]).spawn().unwrap();
+        let parent = child.id().unwrap();
+        for _ in 0..200 {
+            let parents = loka_shared::platform::process::process_parents().await.unwrap();
+            let pid = parents.iter().find(|(pid, above)| **above == parent && super::process_start(**pid).is_some()).map(|(pid, _)| *pid);
+            if let Some(pid) = pid {
+                return (child, super::ProcessId { pid, started_at: super::process_start(pid) });
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the grandchild did not start");
+    }
+
+    fn still_runs(process: &super::ProcessId) -> bool {
+        loka_shared::platform::process::is_process_alive(process.pid) && process.still_matches()
+    }
+
+    #[cfg(unix)]
     async fn child_with_grandchild() -> (tokio::process::Child, super::ProcessId) {
         use tokio::io::AsyncBufReadExt;
         let mut child = tokio::process::Command::new("sh")
@@ -3134,7 +3174,7 @@ mod tests {
         let (mut child, grandchild) = child_with_grandchild().await;
         super::kill_process_trees(super::ProcessRoot::of(&child).as_slice()).await;
         let ended = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
-        let left = grandchild.still_matches();
+        let left = still_runs(&grandchild);
         let _ = child.kill().await;
         loka_shared::platform::process::terminate_checked_blocking(&[grandchild], std::time::Duration::from_millis(100));
         assert!(ended.is_ok(), "the child was stopped");
@@ -3144,11 +3184,11 @@ mod tests {
     #[tokio::test]
     async fn an_interrupted_command_stops_but_its_server_and_skipped_or_older_programs_stay() {
         let within = std::time::Duration::from_secs(20);
-        for (within, skip, stops) in [(within, "no such program", true), (within, "sleep 30", false), (std::time::Duration::ZERO, "no such program", false)] {
+        for (within, skip, stops) in [(within, "no such program", true), (within, GRANDCHILD, false), (std::time::Duration::ZERO, "no such program", false)] {
             let (mut server, command) = child_with_grandchild().await;
             tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
             super::kill_recent_descendants(super::ProcessRoot::of(&server).unwrap(), within, &[skip]).await;
-            let left = loka_shared::platform::process::is_process_alive(command.pid) && command.still_matches();
+            let left = still_runs(&command);
             let server_exited_by_signal = server.try_wait().unwrap().is_some_and(|status| !status.success());
             let _ = server.kill().await;
             loka_shared::platform::process::terminate_checked_blocking(&[command], std::time::Duration::from_millis(100));
@@ -3164,15 +3204,17 @@ mod tests {
         let root = super::ProcessId { pid, started_at: super::process_start(pid).map(|started| started + 1) };
         super::kill_process_trees(&[root.into()]).await;
         let survived = stranger.try_wait().unwrap().is_none();
-        let child_survived = its_child.still_matches();
+        let child_survived = still_runs(&its_child);
         let _ = stranger.kill().await;
         loka_shared::platform::process::terminate_checked_blocking(&[its_child], std::time::Duration::from_millis(100));
         assert!(survived, "the stranger keeps running");
         assert!(child_survived, "the stranger's child keeps running");
     }
 
+    #[cfg(unix)]
     use std::path::Path;
 
+    #[cfg(unix)]
     #[test]
     fn runner_and_configured_device_logins_are_private() {
         use std::os::unix::fs::PermissionsExt;
@@ -3200,6 +3242,7 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn long_runner_roots_get_short_socket_paths() {
         let short = Path::new("/tmp/runner/leases/mcp.sock");
@@ -3216,6 +3259,7 @@ mod tests {
         let _ = std::fs::remove_file(&moved);
     }
 
+    #[cfg(unix)]
     #[test]
     fn gates_list_the_browser_socket_and_launcher_alias_in_both_spellings() {
         let gates = super::gate_fixture::listening();
@@ -3250,6 +3294,7 @@ mod tests {
         assert!(spellings.contains(&canonical), "missing canonical spelling {}: {spellings:?}", canonical.display());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_launcher_inside_an_app_folder_with_spaces_is_still_one_shell_word() {
         use std::os::unix::fs::PermissionsExt;
@@ -3283,9 +3328,10 @@ mod tests {
     }
 
     use super::{
-        collect_stderr, session_id_from_init, summarize_tool_output, JobUid,
-        FREE_JOB_UIDS, JOB_UID,
+        collect_stderr, session_id_from_init, summarize_tool_output,
     };
+    #[cfg(unix)]
+    use super::{JobUid, FREE_JOB_UIDS, JOB_UID};
 
     #[test]
     fn runtime_launchers_pass_but_other_reserved_names_do_not() {
@@ -3360,6 +3406,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn job_uids_return_to_the_pool_only_after_every_holder_lets_go() {
         FREE_JOB_UIDS.lock().unwrap().push(4242);
@@ -3887,6 +3934,14 @@ async fn relay(backend: &str, opts: CliOptions<'_>, mut steer: SteerReceiver) ->
 }
 
 #[cfg(test)]
+pub(crate) fn link_folder(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(link).arg(target).output().unwrap().status.success());
+}
+
+#[cfg(all(test, unix))]
 pub(crate) mod gate_fixture {
     use std::path::PathBuf;
 
@@ -3925,7 +3980,7 @@ pub(crate) mod gate_fixture {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod parent_pid_tests {
     #[test]
     fn parent_pid_matches_getppid() {
@@ -3988,7 +4043,7 @@ pub(crate) mod straddle {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod sandbox_github_gate_matrix_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -4205,7 +4260,7 @@ mod sandbox_github_gate_matrix_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod five_cli_contract_matrix_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
