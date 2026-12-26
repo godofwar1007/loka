@@ -355,12 +355,17 @@ pub(crate) fn job_uids() -> Option<std::ops::Range<u32>> {
     Some(base..base + id("WORLD_RUNNER_JOB_UIDS")?)
 }
 
+#[cfg(unix)]
 pub(crate) fn is_job_uid(uid: u32) -> bool {
     job_uids().is_some_and(|uids| uids.contains(&uid))
 }
 
 pub(crate) fn temp_dir() -> PathBuf {
     job_temp_dir().unwrap_or_else(std::env::temp_dir)
+}
+
+pub(crate) fn secret_temp_dir() -> std::io::Result<PathBuf> {
+    loka_shared::platform::private_files_dir(temp_dir())
 }
 
 pub(crate) const QUEST_TEMP_PREFIX: &str = "loka-q-";
@@ -1411,7 +1416,13 @@ const RUN_FILE_PREFIXES: [&str; 8] = [
 ];
 
 pub fn sweep_stale_run_files(older_than: std::time::Duration) -> usize {
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+    let temp = std::env::temp_dir();
+    let private = loka_shared::platform::private_files_dir(temp.clone()).ok().filter(|private| *private != temp);
+    std::iter::once(temp).chain(private).map(|dir| sweep_stale_run_files_in(&dir, older_than)).sum()
+}
+
+fn sweep_stale_run_files_in(dir: &Path, older_than: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
     let mut removed = 0;
@@ -2682,14 +2693,18 @@ mod environment_tests {
         super::ensure_private_dir(&fresh).unwrap();
         let loose = base.join("loose");
         std::fs::create_dir(&loose).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&loose, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         super::ensure_private_dir(&loose).unwrap();
-        let mode = |dir: &std::path::Path| std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(dir).unwrap().permissions()) & 0o777;
-        assert_eq!((mode(&fresh), mode(&loose)), (0o700, 0o700));
+        #[cfg(unix)]
+        {
+            let mode = |dir: &std::path::Path| std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(dir).unwrap().permissions()) & 0o777;
+            assert_eq!((mode(&fresh), mode(&loose)), (0o700, 0o700));
+        }
         let elsewhere = base.join("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
         let planted = base.join("planted");
-        std::os::unix::fs::symlink(&elsewhere, &planted).unwrap();
+        super::link_folder(&elsewhere, &planted);
         assert!(super::ensure_private_dir(&planted).is_err(), "a symlink planted at the name is refused");
         std::fs::remove_dir_all(base).ok();
     }
@@ -3172,6 +3187,7 @@ mod tests {
         assert!(child_survived, "the stranger's child keeps running");
     }
 
+    #[cfg(unix)]
     use std::path::Path;
 
     #[cfg(unix)]
@@ -4218,7 +4234,7 @@ mod sandbox_github_gate_matrix_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod five_cli_contract_matrix_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

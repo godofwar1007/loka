@@ -65,6 +65,17 @@ pub fn home_dir() -> Option<OsString> {
     std::env::home_dir().filter(|home| home.is_absolute()).map(PathBuf::into_os_string)
 }
 
+pub fn child_home(value: OsString) -> Option<PathBuf> {
+    Some(PathBuf::from(value)).filter(|home| home.is_absolute())
+}
+
+pub fn own_env(name: &str) -> Option<String> {
+    if name.eq_ignore_ascii_case(HOME_VAR) {
+        return home_dir()?.into_string().ok();
+    }
+    std::env::var(name).ok()
+}
+
 pub fn check_home() -> std::io::Result<()> {
     home_dir().map(|_| ()).ok_or_else(|| {
         std::io::Error::new(
@@ -173,6 +184,20 @@ pub const HOST_ENV: &[&str] = &[
     "PROCESSOR_ARCHITECTURE",
     "TEMP",
     "TMP",
+];
+
+pub const RESERVED_ENV: &[&str] = &[
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
 ];
 
 pub fn same_env_name(name: &str, other: &str) -> bool {
@@ -665,6 +690,16 @@ pub(crate) fn is_our_folder(is_dir: bool, is_link: bool, owner: &str, us: &str) 
     is_dir && !is_link && owner == us
 }
 
+pub fn private_files_dir(shared: PathBuf) -> std::io::Result<PathBuf> {
+    let dir = shared.join("loka-private");
+    create_dir_with_private_acl(&dir)?;
+    Ok(dir)
+}
+
+pub fn git_credentials_dir() -> std::io::Result<PathBuf> {
+    private_files_dir(std::env::temp_dir())
+}
+
 pub fn is_own_folder(dir: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
 
@@ -732,6 +767,34 @@ fn is_elevated() -> std::io::Result<bool> {
 
 pub fn is_private_owner_file(_meta: &std::fs::Metadata) -> bool {
     false
+}
+
+pub fn shell_path(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\\', "/").replace('\'', r"'\''"))
+}
+
+pub struct StopSignals {
+    ctrl_c: tokio::signal::windows::CtrlC,
+    ctrl_break: tokio::signal::windows::CtrlBreak,
+    close: tokio::signal::windows::CtrlClose,
+}
+
+impl StopSignals {
+    pub fn listen() -> std::io::Result<Self> {
+        Ok(Self {
+            ctrl_c: tokio::signal::windows::ctrl_c()?,
+            ctrl_break: tokio::signal::windows::ctrl_break()?,
+            close: tokio::signal::windows::ctrl_close()?,
+        })
+    }
+
+    pub async fn recv(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.ctrl_c.recv() => "Ctrl+C",
+            _ = self.ctrl_break.recv() => "Ctrl+Break",
+            _ = self.close.recv() => "a closed console window",
+        }
+    }
 }
 
 pub fn exec(_command: &mut std::process::Command) -> std::io::Error {

@@ -62,6 +62,7 @@ fn main() -> anyhow::Result<()> {
     }
     loka_shared::limits::hide_process_memory();
     cli::capture_host_secrets();
+    loka_shared::platform::check_home()?;
     match std::env::args().nth(1).as_deref() {
         Some("browser") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
@@ -104,7 +105,6 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn serve() -> anyhow::Result<()> {
-    loka_shared::platform::check_home()?;
     let service = if std::env::args().nth(1).as_deref() == Some("runner") { "runner" } else { "world" };
     {
         use tracing_subscriber::prelude::*;
@@ -164,6 +164,7 @@ async fn serve() -> anyhow::Result<()> {
     let sig_shutdown = shutdown.clone();
     let sig_notify = shutdown_notify.clone();
     tokio::spawn(async move {
+        #[cfg(unix)]
         let ctrl_c = tokio::signal::ctrl_c();
         #[cfg(unix)]
         {
@@ -177,8 +178,8 @@ async fn serve() -> anyhow::Result<()> {
         }
         #[cfg(not(unix))]
         {
-            ctrl_c.await.ok();
-            info!("Received SIGINT");
+            let mut signals = loka_shared::platform::StopSignals::listen().expect("failed to register the stop handler");
+            info!(signal = signals.recv().await, "Asked to stop");
         }
         sig_shutdown.store(true, Ordering::SeqCst);
         sig_notify.notify_waiters();

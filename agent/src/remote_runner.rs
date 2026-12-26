@@ -537,6 +537,7 @@ async fn update_requested() {
     notified.await
 }
 
+#[cfg(unix)]
 fn pause_for_update() {
     UPDATE_PAUSE.store(true, Ordering::Release);
     update_notify().notify_waiters();
@@ -634,7 +635,13 @@ pub async fn run() -> Result<()> {
         drain
     };
     #[cfg(not(unix))]
-    drop(stop_tx);
+    {
+        let mut signals = loka_shared::platform::StopSignals::listen()?;
+        tokio::spawn(async move {
+            info!(signal = signals.recv().await, "Runner was asked to stop");
+            let _ = stop_tx.send(()).await;
+        });
+    }
     let base_url = required_env("WORLD_RUNNER_URL")?
         .trim_end_matches('/')
         .to_string();
@@ -1313,6 +1320,7 @@ async fn runner_loop(
                             LeaseKeeperConfig {
                                 lease_id: job.lease_id,
                                 job_kind: job.kind.clone(),
+                                ruled_cli: (!job.lean && runs_an_agent(&job.kind)).then(|| job.cli.clone()),
                                 keys_version: job.keys_version.clone(),
                                 timeout_secs: job.timeout_secs,
                                 interval: HEARTBEAT_INTERVAL,
@@ -1872,9 +1880,27 @@ fn idle_wait_for(kinds_empty: bool, disk_low: bool, busy: bool) -> Duration {
     }
 }
 
+fn rules_stop_first<T>(result: Result<T>, stopped_for_rules: bool) -> Result<T> {
+    match result {
+        Err(_) if stopped_for_rules => Err(anyhow!(crate::cmd_hub::RULES_STOPPED)),
+        result => result,
+    }
+}
+
+fn runs_an_agent(kind: &str) -> bool {
+    ![
+        loka_shared::pr_actions::KIND,
+        loka_shared::script_schedules::KIND,
+        loka_shared::conditional_schedules::CHECK_RUN_KIND,
+        "publish",
+    ]
+    .contains(&kind)
+}
+
 struct LeaseKeeperConfig {
     lease_id: Uuid,
     job_kind: String,
+    ruled_cli: Option<String>,
     keys_version: Option<String>,
     timeout_secs: u64,
     interval: Duration,
@@ -1894,6 +1920,7 @@ struct LeaseKeeper {
     nudge: Arc<Notify>,
     timeout_rx: tokio::sync::watch::Receiver<u64>,
     stop_rx: tokio::sync::oneshot::Receiver<anyhow::Error>,
+    rules_stopped: Arc<AtomicBool>,
     _task: AbortOnDrop,
 }
 
@@ -1905,6 +1932,8 @@ impl LeaseKeeper {
         let delivered: Arc<Mutex<Vec<Uuid>>> = Arc::new(Mutex::new(Vec::new()));
         let (timeout_tx, timeout_rx) = tokio::sync::watch::channel(config.timeout_secs);
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let rules_stopped = Arc::new(AtomicBool::new(false));
+        let task_rules_stopped = rules_stopped.clone();
         let task_pids = pids.clone();
         let task_keys = keys_changed.clone();
         let task_steer = steer_slot.clone();
@@ -1970,6 +1999,12 @@ impl LeaseKeeper {
                             crate::github_gate::set_repo(config.lease_id, &repo, base_branch.as_deref());
                         }
                         if let Some(policy) = command_rules {
+                            if config.ruled_cli.as_deref().is_some_and(|cli| crate::cmd_hub::rules_unenforced(cli, &policy)) {
+                                task_rules_stopped.store(true, Ordering::SeqCst);
+                                terminate_processes(&task_pids).await;
+                                let _ = stop_tx.send(anyhow!(crate::cmd_hub::RULES_STOPPED));
+                                return;
+                            }
                             crate::cmd_hub::set_command_rules(config.lease_id, policy);
                         }
                         if let Some(on) = apps {
@@ -2074,7 +2109,7 @@ impl LeaseKeeper {
                 }
             }
         });
-        Self { pids, keys_changed, steer_slot, delivered, nudge, timeout_rx, stop_rx, _task: AbortOnDrop(handle) }
+        Self { pids, keys_changed, steer_slot, delivered, nudge, timeout_rx, stop_rx, rules_stopped, _task: AbortOnDrop(handle) }
     }
 }
 
@@ -2165,6 +2200,7 @@ async fn execute_job(
             }
         }
     };
+    let result = rules_stop_first(result, keeper.rules_stopped.load(Ordering::SeqCst));
     drop(keeper);
     drop(execution);
     finish_event_drain(&mut event_drain).await;
@@ -2524,6 +2560,9 @@ async fn execute_job_inner(
         let published = publish_job(root, job).await;
         stages.lock().unwrap().run_ms = Some(prepare_started.elapsed().as_millis());
         return published;
+    }
+    if !job.lean && job.command_rules.as_ref().is_some_and(|policy| crate::cmd_hub::rules_unenforced(&job.cli, policy)) {
+        bail!(crate::cmd_hub::RULES_NOT_STARTED);
     }
     let room_answer = job.room_answer || loka_shared::world::room_answer_workspace_key(&job.workspace.key);
     let own_device = cfg!(target_os = "macos") && storage.is_none();
@@ -5200,6 +5239,9 @@ async fn reconnect_delay() {
 }
 
 #[cfg(test)]
+mod together_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::remote_runner::outbox::{Batch, Deliver, Sent};
@@ -6302,6 +6344,7 @@ providers:
             LeaseKeeperConfig {
                 lease_id: Uuid::new_v4(),
                 job_kind: "followup".into(),
+                ruled_cli: None,
                 keys_version: None,
                 timeout_secs: 600,
                 interval: Duration::from_millis(35),
@@ -6323,6 +6366,126 @@ providers:
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(beats.load(Ordering::SeqCst), after_drop, "heartbeats must stop cleanly after drop");
         server.abort();
+    }
+
+    fn denying(command: &str) -> loka_shared::command_rules::Policy {
+        loka_shared::command_rules::Policy { deny: vec![vec![command.into()]], ..Default::default() }
+    }
+
+    async fn api_answering(body: String) -> (Arc<dyn RunnerTransport>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
+                });
+            }
+        });
+        let api = HttpRunnerTransport { client: Client::new(), stream_client: Client::new(), base_url: format!("http://127.0.0.1:{port}"), runner_id: Uuid::new_v4(), token: "tok".into() };
+        (Arc::new(api), server)
+    }
+
+    async fn run_with_a_process(cli: &str, rules: &loka_shared::command_rules::Policy) -> (LeaseKeeper, tokio::process::Child, tokio::task::JoinHandle<()>) {
+        let (api, server) = api_answering(json!({ "steers": [], "command_rules": rules }).to_string()).await;
+        let child = tokio::process::Command::new("sleep").arg("30").kill_on_drop(true).spawn().unwrap();
+        let pid = child.id().unwrap();
+        let pids: SpawnedPids = Arc::new(Mutex::new(vec![cli::ProcessId { pid, started_at: cli::process_start(pid) }.into()]));
+        let keeper = LeaseKeeper::start(
+            api,
+            std::env::temp_dir().join(format!("loka-keeper-{}", Uuid::new_v4().simple())),
+            LeaseKeeperConfig {
+                lease_id: Uuid::new_v4(),
+                job_kind: "task".into(),
+                ruled_cli: Some(cli.into()),
+                keys_version: None,
+                timeout_secs: 600,
+                interval: Duration::from_millis(35),
+                immediate_first_beat: true,
+                pids: pids.clone(),
+                progress: Arc::new(Mutex::new(RunProgress::new("tasks/rules/repo".into(), None, Redactor::new(std::iter::empty::<String>()), pids))),
+                persistent_mode: false,
+                persistent_deadline_at: None,
+                persistent_deadline_total_secs: None,
+            },
+            Arc::new(Notify::new()),
+        );
+        (keeper, child, server)
+    }
+
+    #[tokio::test]
+    async fn rules_that_arrive_during_a_run_stop_it_where_they_cannot_be_enforced() {
+        let (mut keeper, mut child, server) = run_with_a_process("claude", &denying("rm")).await;
+        let stopped = tokio::time::timeout(Duration::from_secs(if cfg!(unix) { 1 } else { 20 }), &mut keeper.stop_rx).await;
+        let flagged = keeper.rules_stopped.load(Ordering::SeqCst);
+        let ended = tokio::time::timeout(Duration::from_secs(if cfg!(unix) { 1 } else { 10 }), child.wait()).await.is_ok();
+        server.abort();
+        if cfg!(unix) {
+            assert!(stopped.is_err() && !flagged && !ended, "the command hub enforces the new rules, so the run goes on");
+        } else {
+            assert_eq!(stopped.unwrap().unwrap().to_string(), crate::cmd_hub::RULES_STOPPED);
+            assert!(flagged && ended, "flagged {flagged}, ended {ended}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_rules_or_rules_for_a_cli_that_ignores_them_never_stop_a_run() {
+        for (cli, rules) in [("claude", Default::default()), ("cursor", denying("rm"))] {
+            assert!(!rules.is_empty() || cli == "claude");
+            assert!(rules.is_empty() || !loka_shared::command_rules::enforced_for(cli), "{cli}");
+            let (mut keeper, mut child, server) = run_with_a_process(cli, &rules).await;
+            assert!(tokio::time::timeout(Duration::from_millis(500), &mut keeper.stop_rx).await.is_err(), "{cli}");
+            assert!(child.try_wait().unwrap().is_none(), "{cli}");
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn a_run_stopped_for_new_rules_says_so_even_when_its_cli_ended_first() {
+        let ended = || Err::<(), _>(anyhow!("the CLI exited with code 1"));
+        assert_eq!(rules_stop_first(ended(), true).unwrap_err().to_string(), crate::cmd_hub::RULES_STOPPED);
+        assert_eq!(rules_stop_first(ended(), false).unwrap_err().to_string(), "the CLI exited with code 1");
+        assert!(rules_stop_first(Ok(()), true).is_ok(), "a run that finished in time keeps its result");
+    }
+
+    #[test]
+    fn only_runs_with_an_agent_are_stopped_for_new_rules() {
+        for kind in ["turn", "task", "followup", "review", "quick", "aside", "direct"] {
+            assert!(runs_an_agent(kind), "{kind}");
+        }
+        for kind in [loka_shared::pr_actions::KIND, loka_shared::script_schedules::KIND, loka_shared::conditional_schedules::CHECK_RUN_KIND, "publish"] {
+            assert!(!runs_an_agent(kind), "{kind}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_run_with_rules_is_refused_before_its_workspace_is_made() {
+        let root = std::env::temp_dir().join(format!("loka-ruled-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        for (lean, rules, refused) in [(false, denying("rm"), true), (true, denying("rm"), false), (false, Default::default(), false)] {
+            let (keeper, _child, server) = run_with_a_process("claude", &Default::default()).await;
+            let (api, answering) = api_answering(json!({ "steers": [] }).to_string()).await;
+            let outbox = Outbox::open(&root, Arc::new(api.clone())).unwrap();
+            let mut job = quest_job("task");
+            job.lean = lean;
+            job.command_rules = Some(rules);
+            job.workspace.key = "../outside".into();
+            let progress = Arc::new(Mutex::new(RunProgress::new(job.workspace.key.clone(), None, Redactor::new(std::iter::empty::<String>()), Arc::new(Mutex::new(Vec::new())))));
+            let events = outbox.lane(job.lease_id).sink();
+            let done = execute_job(&api, &root, job, None, &Pool::new(0), keeper, events, Arc::default(), progress).await.unwrap();
+            let error = done.error.expect("no such run finishes");
+            assert_eq!(error.contains(crate::cmd_hub::RULES_NOT_STARTED), refused, "lean {lean}: {error}");
+            if refused {
+                assert!(!root.join("workspaces").exists(), "refused before anything was prepared");
+            }
+            server.abort();
+            answering.abort();
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

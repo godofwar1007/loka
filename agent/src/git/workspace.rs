@@ -36,11 +36,12 @@ impl GitHost {
         self.path.clone().or_else(|| std::env::var_os("PATH"))
     }
 
-    fn credentials(&self) -> PathBuf {
-        match &self.home {
-            Some(home) => home.join(".git-credentials"),
-            None => PathBuf::from("/tmp/.git-credentials"),
-        }
+    fn credentials(&self) -> std::io::Result<PathBuf> {
+        let dir = match &self.home {
+            Some(home) => home.clone(),
+            None => loka_shared::platform::git_credentials_dir()?,
+        };
+        Ok(dir.join(".git-credentials"))
     }
 
     fn author(&self, name: &str) -> Option<String> {
@@ -78,7 +79,7 @@ pub async fn configure_git_auth(github_token: &str, host: &GitHost) -> Result<()
     let home = host.home();
 
     if !github_token.is_empty() {
-        let cred_path = host.credentials();
+        let cred_path = host.credentials()?;
         tokio::fs::write(
             &cred_path,
             format!("https://x-access-token:{github_token}@github.com\n"),
@@ -98,7 +99,7 @@ pub async fn configure_git_auth(github_token: &str, host: &GitHost) -> Result<()
                 "config",
                 "--global",
                 "credential.helper",
-                &format!("store --file={}", cred_path.display()),
+                &format!("store --file={}", loka_shared::platform::shell_path(&cred_path)),
             ])
             .current_dir(&home)
             .output()
@@ -849,7 +850,7 @@ pub fn append_git_config(command: &mut tokio::process::Command, entries: &[(&str
 }
 
 pub fn sign_with_loka_key(command: &mut tokio::process::Command, dir: &Path) -> Signing {
-    let home = command_env(command.as_std(), loka_shared::platform::HOME_VAR).map(PathBuf::from);
+    let home = command_env(command.as_std(), loka_shared::platform::HOME_VAR).and_then(loka_shared::platform::child_home);
     let path = command_env(command.as_std(), "PATH").or_else(|| std::env::var_os("PATH"));
     let git = git_signing_for(Some(command.as_std()), dir);
     let choice = signing_choice(&git, home.as_deref(), path.as_deref());
@@ -3737,7 +3738,7 @@ mod tests {
         assert_eq!(tokio::fs::read_to_string(&credentials).await?, "https://x-access-token:test-token@github.com\n");
         assert_eq!(
             global_git_config(&host, "credential.helper").await,
-            Some(format!("store --file={}", credentials.display()))
+            Some(format!("store --file={}", loka_shared::platform::shell_path(&credentials)))
         );
         let _ = std::fs::remove_dir_all(&home);
         Ok(())
@@ -3798,8 +3799,12 @@ mod tests {
     #[test]
     fn the_running_process_keeps_its_own_git_home_and_credentials() {
         let host = GitHost::INHERITED;
-        assert_eq!(host.credentials(), Path::new("/tmp/.git-credentials"));
-        assert_eq!(host.home(), PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".to_string())));
+        #[cfg(unix)]
+        assert_eq!(host.credentials().unwrap(), Path::new("/tmp/.git-credentials"));
+        #[cfg(windows)]
+        assert_eq!(host.credentials().unwrap(), loka_shared::platform::private_files_dir(std::env::temp_dir()).unwrap().join(".git-credentials"));
+        let home = std::env::var(loka_shared::platform::HOME_VAR).unwrap_or_else(|_| "/root".to_string());
+        assert_eq!(host.home(), PathBuf::from(home));
         let mut command = Command::new("git");
         host.apply(&mut command);
         assert_eq!(command.as_std().get_envs().count(), 0, "production commands keep the environment they inherit");

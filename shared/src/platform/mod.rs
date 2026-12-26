@@ -9,14 +9,17 @@ mod windows;
 pub use unix::{
     HOME_VAR,
     HOST_ENV,
+    RESERVED_ENV,
     SHORT_SOCKET_PATHS,
     account_shell,
     check_home,
+    child_home,
     create_dir_with_private_acl,
     disk_bytes,
     disk_space,
     env_name_starts_with,
     exec,
+    git_credentials_dir,
     hide_process_memory,
     home_dir,
     host_name,
@@ -24,27 +27,33 @@ pub use unix::{
     is_private_owner_file,
     login_shell,
     open_files,
+    own_env,
     path_aliases,
+    private_files_dir,
     process_cpu_seconds,
     raise_open_files,
     resident_bytes,
     same_env_name,
+    shell_path,
     write_private_file,
 };
 #[cfg(windows)]
-pub use windows::is_same_file;
+pub use windows::{StopSignals, is_same_file};
 #[cfg(windows)]
 pub use windows::{
     HOME_VAR,
     HOST_ENV,
+    RESERVED_ENV,
     SHORT_SOCKET_PATHS,
     account_shell,
     check_home,
+    child_home,
     create_dir_with_private_acl,
     disk_bytes,
     disk_space,
     env_name_starts_with,
     exec,
+    git_credentials_dir,
     hide_process_memory,
     home_dir,
     host_name,
@@ -52,11 +61,14 @@ pub use windows::{
     is_private_owner_file,
     login_shell,
     open_files,
+    own_env,
     path_aliases,
+    private_files_dir,
     process_cpu_seconds,
     raise_open_files,
     resident_bytes,
     same_env_name,
+    shell_path,
     write_private_file,
 };
 
@@ -518,6 +530,33 @@ mod tests {
         assert!(!windows::is_our_folder(false, false, &us, &us));
         let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
         assert_eq!(create_dir_with_private_acl(&system).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn secret_files_get_a_private_folder_only_on_windows() {
+        let shared = std::env::temp_dir().join(format!("loka-shared-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir(&shared).unwrap();
+        let dir = private_files_dir(shared.clone()).unwrap();
+        #[cfg(unix)]
+        assert_eq!(dir, shared);
+        #[cfg(windows)]
+        {
+            assert_eq!(dir.parent(), Some(shared.as_path()));
+            assert!(only_we_and_the_system_have_access(&dir));
+            assert_eq!(private_files_dir(shared.clone()).unwrap(), dir, "the same folder is used again");
+        }
+        std::fs::remove_dir_all(&shared).unwrap();
+    }
+
+    #[test]
+    fn a_childs_home_counts_only_as_a_full_path_on_windows() {
+        for relative in ["", "somewhere", r"\no-drive"] {
+            assert_eq!(child_home(relative.into()).is_some(), cfg!(unix), "{relative}");
+        }
+        let full = std::env::temp_dir();
+        assert_eq!(child_home(full.clone().into_os_string()), Some(full));
+        assert_eq!(own_env(HOME_VAR).map(OsString::from), home_dir());
+        assert_eq!(own_env("LOKA_NOT_SET_ANYWHERE"), None);
     }
 
     #[test]

@@ -507,6 +507,7 @@ fn changed(before: &Fingerprint, after: &Fingerprint) -> String {
 mod tests {
     use super::Pool;
     use crate::cli::CliOptions;
+    #[cfg(unix)]
     use tokio::io::AsyncBufReadExt;
     use std::sync::Arc;
     use std::time::Duration;

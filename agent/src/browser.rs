@@ -2907,6 +2907,22 @@ mod tests {
         Grant { agent_id: place.agent_id, session_id: run, run_id: run, previous_run_id: None, reach: Reach::Loopback, quest }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_stranger_is_refused_even_when_windows_hides_the_programs_above_it() {
+        let hidden = |_: u32| crate::cli::ProcessLookup::Denied;
+        assert_eq!(runner_above_checked(50, 10, hidden, |_| AncestryCheck::Verified), AncestryCheck::SandboxDenied);
+        let root = std::env::temp_dir().join(format!("loka-stranger-{}", uuid::Uuid::new_v4().simple()));
+        let socket = root.join("leases").join("browser.sock");
+        assert!(!trusted_socket_path_for(&socket, Some(&root), Some(&socket), true), "no socket path is trusted on Windows");
+        assert!(!is_our_uid(0));
+        let mut stranger = std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let accepted = started_me_for(stranger.id(), Some(&socket), Some(0));
+        stranger.kill().unwrap();
+        stranger.wait().unwrap();
+        assert!(!accepted && !available());
+    }
+
     #[test]
     fn gives_each_agent_its_own_profile_and_session() {
         let root = Path::new("/runner");

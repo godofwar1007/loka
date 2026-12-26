@@ -2219,6 +2219,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn gh_api_stays_under_this_repository_and_changes_only_work_items_commits_branches_and_files() {
         for allowed in [

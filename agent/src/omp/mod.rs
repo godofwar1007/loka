@@ -606,7 +606,8 @@ pub(crate) async fn config_dir(custom: Option<&str>) -> Result<RunDir> {
 }
 
 async fn config_dir_from(custom: Option<&str>, source: &Path) -> Result<RunDir> {
-    let dir = RunDir(crate::cli::temp_dir().join(format!("loka-omp-{}", uuid::Uuid::new_v4())), None, None);
+    let temp = crate::cli::secret_temp_dir().context("Failed to open the folder for omp runs")?;
+    let dir = RunDir(temp.join(format!("loka-omp-{}", uuid::Uuid::new_v4())), None, None);
     let mut builder = tokio::fs::DirBuilder::new();
     builder.recursive(false);
     #[cfg(unix)]
@@ -2369,10 +2370,12 @@ async fn run_print(opts: CliOptions<'_>) -> Result<CliResult> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        build_command_in, local_auth_at_with_private_paths, local_auth_models_for, mcp_startup_timeout_ms_from,
+        build_command_in, mcp_startup_timeout_ms_from,
         merge_omp_config, message_text, omp_tools, resolve_model, run, run_mcp_json,
-        DEFAULT_MCP_STARTUP_TIMEOUT_MS, LocalVertexAuth, Totals,
+        DEFAULT_MCP_STARTUP_TIMEOUT_MS, Totals,
     };
+    #[cfg(unix)]
+    use super::{local_auth_at_with_private_paths, local_auth_models_for, LocalVertexAuth};
     use crate::cli::CliOptions;
 
     #[test]

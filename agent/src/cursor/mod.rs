@@ -108,7 +108,8 @@ impl Drop for TempPlugin {
 
 async fn write_mcp_plugin(mcp_json: &str) -> Result<TempPlugin> {
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let root = std::env::temp_dir().join(format!("loka-cursor-plugin-{id}"));
+    let dir = loka_shared::platform::private_files_dir(std::env::temp_dir()).context("Failed to open the folder for Cursor plugins")?;
+    let root = dir.join(format!("loka-cursor-plugin-{id}"));
     let path = root.join(PLUGIN_NAME);
     let manifest_dir = path.join(".cursor-plugin");
     tokio::fs::create_dir_all(&path).await.with_context(|| {

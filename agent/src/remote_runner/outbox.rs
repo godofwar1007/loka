@@ -231,6 +231,8 @@ impl LeaseLock {
                 return None;
             }
         }
+        #[cfg(not(unix))]
+        file.try_lock().ok()?;
         Some(Self { path, _file: file })
     }
 
@@ -666,6 +668,42 @@ mod tests {
         assert!(!dir.join(format!("{lease}.jsonl")).exists());
     }
 
+    const HOLDER: &str = "LOKA_TEST_LOCK_HOLDER";
+
+    #[test]
+    fn holds_a_lease_lock_until_it_is_told_to_stop() {
+        let Some(dir) = std::env::var_os(HOLDER).map(PathBuf::from) else { return };
+        let _lock = LeaseLock::try_acquire(&dir, Uuid::nil()).expect("the first process gets the lock");
+        std::fs::write(dir.join("held"), "").unwrap();
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+
+    #[test]
+    fn a_lease_another_process_holds_is_refused_until_that_process_ends() {
+        let dir = root();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "remote_runner::outbox::tests::holds_a_lease_lock_until_it_is_told_to_stop"])
+            .env(HOLDER, &dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(20);
+        while !dir.join("held").exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let held = dir.join("held").exists();
+        let refused = LeaseLock::try_acquire(&dir, Uuid::nil()).is_none();
+        drop(holder.stdin.take());
+        assert!(holder.wait().unwrap().success());
+        assert!(held && refused, "held {held}, refused {refused}");
+        let lock = LeaseLock::try_acquire(&dir, Uuid::nil()).expect("the lock is free once its holder ended");
+        lock.remove();
+        assert!(!LeaseLock::path(&dir, Uuid::nil()).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn stale_events_still_let_the_completion_through_and_completions_are_kept_once() {
         let root = root();
@@ -679,7 +717,6 @@ mod tests {
         assert_eq!(*fake.sent.lock().unwrap(), vec!["done:first".to_string()]);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn concurrent_worker_outbox_recovery_skips_leases_owned_by_draining_worker() {
         let root = root();

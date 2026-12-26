@@ -251,7 +251,7 @@ fn newest_nvm_bin(nvm: &Path) -> Option<PathBuf> {
 
 pub(crate) fn search_dirs(env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = env("PATH").map(|path| std::env::split_paths(&path).collect()).unwrap_or_default();
-    let home = env(loka_shared::platform::HOME_VAR).filter(|home| !home.is_empty()).map(PathBuf::from);
+    let home = env(loka_shared::platform::HOME_VAR).filter(|home| !home.is_empty()).and_then(|home| loka_shared::platform::child_home(home.into()));
     let mut extra: Vec<PathBuf> = env("PNPM_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).into_iter().collect();
     for name in ["VOLTA_HOME", "BUN_INSTALL"] {
         extra.extend(env(name).filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join("bin")));
@@ -295,7 +295,7 @@ pub(crate) fn locate_with(env: &dyn Fn(&str) -> Option<String>) -> Option<(PathB
 }
 
 pub(crate) fn locate() -> Option<(PathBuf, Option<OsString>)> {
-    locate_with(&|name| std::env::var(name).ok())
+    locate_with(&loka_shared::platform::own_env)
 }
 
 pub(crate) fn installed() -> bool {

@@ -102,7 +102,8 @@ impl Drop for TempMcpConfig {
 }
 
 pub(crate) async fn write_mcp_config_temp_file(mcp_json: &str) -> Result<TempMcpConfig> {
-    let path = crate::cli::temp_dir().join(format!("loka-claude-mcp-{}.json", uuid::Uuid::new_v4()));
+    let dir = crate::cli::secret_temp_dir().context("Failed to open the folder for Claude MCP configs")?;
+    let path = dir.join(format!("loka-claude-mcp-{}.json", uuid::Uuid::new_v4()));
     let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -246,11 +247,11 @@ pub(crate) fn config_dir_from(value: &dyn Fn(&str) -> Option<String>) -> Option<
     value("CLAUDE_CONFIG_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| value(loka_shared::platform::HOME_VAR).filter(|v| !v.is_empty()).map(|home| PathBuf::from(home).join(".claude")))
+        .or_else(|| value(loka_shared::platform::HOME_VAR).filter(|v| !v.is_empty()).and_then(|home| loka_shared::platform::child_home(home.into())).map(|home| home.join(".claude")))
 }
 
 fn user_settings_path() -> Option<PathBuf> {
-    Some(config_dir_from(&|name| std::env::var(name).ok())?.join("settings.json"))
+    Some(config_dir_from(&loka_shared::platform::own_env)?.join("settings.json"))
 }
 
 pub(crate) fn trusted_settings_file(path: &Path) -> bool {
