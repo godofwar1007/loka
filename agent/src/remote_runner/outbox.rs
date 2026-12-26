@@ -696,7 +696,9 @@ mod tests {
         let held = dir.join("held").exists();
         let refused = LeaseLock::try_acquire(&dir, Uuid::nil()).is_none();
         drop(holder.stdin.take());
-        let ended = holder.wait_with_output().unwrap();
+        let (done, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(holder.wait_with_output()));
+        let ended = end.recv_timeout(Duration::from_secs(60)).expect("the holder did not end in time").unwrap();
         assert!(ended.status.success() && held && refused, "held {held}, refused {refused}, {ended:?}");
         let lock = LeaseLock::try_acquire(&dir, Uuid::nil()).expect("the lock is free once its holder ended");
         lock.remove();
