@@ -118,6 +118,14 @@ impl Drop for Runner {
     }
 }
 
+fn wait_for(what: impl Fn() -> bool) -> bool {
+    let until = Instant::now() + PATIENCE;
+    while !what() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    what()
+}
+
 fn ask_worker(socket: &Path, op: &str) -> Option<Value> {
     let limit = Duration::from_secs(2);
     let mut stream: SyncIpcStream = connect_within(socket, limit).ok()?;
@@ -165,6 +173,7 @@ fn a_program_outside_every_run_gets_no_tools_from_a_real_runner() {
     let place = Place::new();
     let runner = place.runner(&api);
     let socket = place.root().join("leases").join(format!("mcp-{}.sock", runner.child.id()));
+    assert!(wait_for(|| socket.exists()), "{}", runner.text());
     let mut relay = place.agent(&["mcp", "runner"]).env("WORLD_RUNNER_SOCKET", &socket).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut input = relay.stdin.take().unwrap();
     writeln!(input, "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
@@ -174,7 +183,7 @@ fn a_program_outside_every_run_gets_no_tools_from_a_real_runner() {
     relay.wait().unwrap();
     let reply: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(reply["error"]["code"], -32000, "{reply}");
-    assert!(runner.text().contains("not part of a running job"), "{}", runner.text());
+    assert!(wait_for(|| runner.text().contains("not part of a running job")), "{reply}\n{}", runner.text());
 }
 
 #[cfg(windows)]

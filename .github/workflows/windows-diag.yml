@@ -37,10 +37,7 @@ jobs:
         shell: bash
         run: |
           set +e +o pipefail
-          exe=$(ls -t target/debug/build/loka-agent/*/out/loka_agent-*.exe | head -1)
+          exe=$(realpath $(ls -t target/debug/build/loka-agent/*/out/loka_agent-*.exe | head -1)); cd agent
           ok=0; bad=0
-          for i in $(seq 40); do if TEST_PART=speed timeout 60 "$exe" --exact remote_runner::together_tests::plays_its_part --nocapture < /dev/null > out.txt 2>&1; then ok=$((ok+1)); else bad=$((bad+1)); grep -a 'no answer' out.txt | head -1; fi; done
-          echo "RESULT ${{ matrix.tokio }} relay: $ok passed, $bad stalled"; grep -a '^one ' out.txt
-          ok=0; bad=0
-          for i in $(seq 40); do if timeout 60 "$exe" --exact mcp_hub::tests::hub_end_to_end --nocapture < /dev/null > out.txt 2>&1; then ok=$((ok+1)); else bad=$((bad+1)); grep -a 'no answer\|panicked' out.txt | head -2; fi; done
-          echo "RESULT ${{ matrix.tokio }} hub: $ok passed, $bad stalled"
+          for i in $(seq 40); do if timeout 45 "$exe" git::api_commits > ../out.txt 2>&1; then ok=$((ok+1)); else bad=$((bad+1)); echo "round $i"; grep -a 'FAILED\|panicked\|over 60' ../out.txt | head -4; tail -n 2 ../out.txt; taskkill //F //IM git.exe > /dev/null 2>&1; fi; done
+          echo "RESULT ${{ matrix.tokio }} git publish tests: $ok passed, $bad not"; grep -a '^test result' ../out.txt

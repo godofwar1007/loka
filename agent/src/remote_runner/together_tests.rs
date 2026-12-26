@@ -242,7 +242,8 @@ async fn prove_it() {
 }
 
 async fn time_it() {
-    let socket = listen_for_mcp_at(an_api_that_repeats_who_asked().await, new_socket("speed")).await.unwrap();
+    let api = an_api_that_repeats_who_asked().await;
+    let socket = listen_for_mcp_at(api.clone(), new_socket("speed")).await.unwrap();
     let quest = Quest::open("speed");
     let mut program = quest.start(&["mcp".into(), "runner".into()], &socket);
     let mut times = Vec::new();
@@ -254,6 +255,15 @@ async fn time_it() {
     let mut times = times.split_off(20);
     times.sort();
     println!("one tool call through the relay: median {:?}, 95% {:?}, slowest {:?}", times[100], times[190], times[199]);
+    let mut direct = Vec::new();
+    for id in 0..200 {
+        let request = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {} });
+        let asked = Instant::now();
+        assert!(matches!(api.mcp(quest.lease, &quest.token, &request).await, Ok(McpReply::Body(_))));
+        direct.push(asked.elapsed());
+    }
+    direct.sort();
+    println!("of that, the call to the API: median {:?}, 95% {:?}", direct[100], direct[190]);
     let mut lookups: Vec<Duration> = (0..200)
         .map(|_| {
             let asked = Instant::now();
