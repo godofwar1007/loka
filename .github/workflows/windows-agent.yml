@@ -71,28 +71,84 @@ jobs:
         run: cargo test -p loka-agent --test mcp_shim_index --test runner_program --locked --no-fail-fast
 
   repeat-windows:
-    name: New tests 20 times on Windows
+    name: Older tests, 3 copies side by side (${{ matrix.part }})
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: repeat
+      - name: Build
+        shell: bash
+        run: |
+          cargo test -p loka-agent --bin loka-agent --test runner_program --locked --no-run 2>&1 | tee build.txt
+          test "${PIPESTATUS[0]}" = 0
+      - name: Repeat
+        shell: bash
+        run: |
+          pick() { grep -a "$1" build.txt | sed 's/.*(\(.*\)).*/\1/;s#\\#/#g'; }
+          top=$PWD
+          e="$top/$(pick 'unittests src.main.rs')"; p="$top/$(pick 'runner_program.rs')"
+          ls -l "$e" "$p"
+          cd agent
+          worker() {
+            good=0; bad=0
+            for i in $(seq 40); do
+              f="$top/w$1.txt"; ok=1
+              timeout 180 "$e" windows_tests together_tests hub_end_to_end outbox::tests on_windows rules_that no_rules_or a_run_is_refused a_run_stopped a_run_with_rules only_runs_with agents_md_is a_link_left an_agents_md swept a_stranger full_path test_env kill_process_trees an_interrupted > "$f" 2>&1 || { ok=0; echo "BAD copy $1 round $i exit $?"; grep -aE 'FAILED|panicked|assertion|left:|right:' -A2 "$f" | head -40; }
+              if [ "$1" = 1 ]; then timeout 180 "$p" > "$f" 2>&1 || { ok=0; echo "BAD program round $i"; grep -aE 'FAILED|panicked' -A5 "$f" | head -40; }; fi
+              if [ $ok = 1 ]; then good=$((good+1)); else bad=$((bad+1)); fi
+            done
+            echo "copy $1: $good good, $bad bad"; echo $bad > "$top/bad$1"
+          }
+          worker 1 & worker 2 & worker 3 & wait
+          grep -ah '^test result' "$top"/w2.txt
+          test "$(cat "$top"/bad? | paste -sd+ | bc 2>/dev/null || cat "$top"/bad? | awk '{s+=$1} END {print s}')" = 0
+
+  undone:
+    name: Each fix undone alone
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build
-        shell: bash
-        run: cargo test -p loka-agent --bin loka-agent --test runner_program --locked --no-run
-      - name: Repeat
+      - name: Process tests 20 times
         shell: bash
         run: |
           failed=0
-          for i in $(seq 20); do
-            echo "round $i"
-            cargo test -p loka-agent --bin loka-agent --locked -- windows_tests together_tests outbox::tests on_windows hub_end_to_end rules_that no_rules_or a_run_is_refused a_run_stopped a_run_with_rules only_runs_with agents_md_is a_link_left an_agents_md swept a_stranger full_path test_env kill_process_trees an_interrupted > out.txt 2>&1 || { failed=1; grep -E 'FAILED|panicked|no answer|assertion' -A3 out.txt; }
-            grep '^test result' out.txt
-            cargo test -p loka-agent --test runner_program --locked > out.txt 2>&1 || { failed=1; grep -E 'FAILED|panicked' -A5 out.txt; }
-            grep '^test result' out.txt
-          done
+          cargo test -p loka-shared --lib --locked --no-run
+          for i in $(seq 20); do cargo test -p loka-shared --lib --locked -- platform::process > out.txt 2>&1 || { failed=1; echo "round $i"; grep -aE 'FAILED|panicked' -A6 out.txt; }; grep -a '^test result' out.txt; done
           exit $failed
+      - name: Undo one at a time
+        if: ${{ !cancelled() }}
+        shell: python
+        run: |
+          import subprocess, re, sys
+          W='shared/src/platform/process/windows.rs'; L='shared/src/platform/process/windows/listing.rs'
+          undo=[
+            ('grace ignored',W,'grace.max(LEAST_GRACE)','LEAST_GRACE'),
+            ('no least grace',W,'grace.max(LEAST_GRACE)','grace'),
+            ('one deadline per program',W,'if ended_before(&handle, deadline)','if ended_before(&handle, Instant::now() + grace.max(LEAST_GRACE))'),
+            ('closing counts as running',L,' && command_line(handle.0) != CommandLine::Ending',''),
+            ('every refusal counts as ended',L,'if status == STATUS_PROCESS_IS_TERMINATING {','if status < 0 {'),
+          ]
+          bad=0
+          for name,file,old,new in undo:
+              text=open(file,encoding='utf8',newline='').read(); assert text.count(old)==1,(name,text.count(old))
+              open(file,'w',encoding='utf8',newline='').write(text.replace(old,new))
+              out=subprocess.run(['cargo','test','-p','loka-shared','--lib','--locked','--','platform::process'],capture_output=True,text=True,errors='replace')
+              open(file,'w',encoding='utf8',newline='').write(text)
+              names=sorted(set(re.findall(r'^test (\S+) \.\.\. FAILED',out.stdout,re.M)))
+              print(name,'->',names or 'NOT CAUGHT', '' if 'test result' in out.stdout else out.stderr[-1500:],flush=True)
+              bad|=not names
+          sys.exit(bad)
 
   house-rules:
     name: House rules

@@ -7,7 +7,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
@@ -23,7 +23,7 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, GetProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    CREATE_SUSPENDED, GetProcessId, GetProcessTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 
@@ -395,31 +395,40 @@ fn open_verified_kill_handles(targets: &[ProcessId]) -> (Vec<(u32, WinHandle)>, 
     (verified, refused)
 }
 
-fn terminate_now(targets: &[ProcessId]) -> Termination {
+const LEAST_GRACE: Duration = Duration::from_millis(200);
+
+fn ended_before(handle: &WinHandle, deadline: Instant) -> bool {
+    let left = deadline.saturating_duration_since(Instant::now()).as_millis();
+    let left = u32::try_from(left).unwrap_or(INFINITE).min(INFINITE - 1);
+    unsafe { WaitForSingleObject(handle.0, left) != WAIT_TIMEOUT }
+}
+
+fn terminate_now(targets: &[ProcessId], grace: Duration) -> Termination {
     let (handles, mut still_running) = open_verified_kill_handles(targets);
     for (_, handle) in &handles {
         unsafe {
             TerminateProcess(handle.0, 1);
         }
     }
+    let deadline = Instant::now() + grace.max(LEAST_GRACE);
     let mut forced = Vec::with_capacity(handles.len());
     for (pid, handle) in handles {
-        if unsafe { WaitForSingleObject(handle.0, 200) } == WAIT_TIMEOUT {
-            still_running.push(pid);
-        } else {
+        if ended_before(&handle, deadline) {
             forced.push(pid);
+        } else {
+            still_running.push(pid);
         }
     }
     Termination { forced, still_running }
 }
 
-pub fn terminate_checked_blocking(targets: &[ProcessId], _grace: Duration) -> Vec<u32> {
-    terminate_now(targets).still_running
+pub fn terminate_checked_blocking(targets: &[ProcessId], grace: Duration) -> Vec<u32> {
+    terminate_now(targets, grace).still_running
 }
 
-pub async fn terminate_checked(targets: &[ProcessId], _grace: Duration) -> Termination {
+pub async fn terminate_checked(targets: &[ProcessId], grace: Duration) -> Termination {
     let owned = targets.to_vec();
-    let ended = tokio::task::spawn_blocking(move || terminate_now(&owned)).await.unwrap_or_default();
+    let ended = tokio::task::spawn_blocking(move || terminate_now(&owned, grace)).await.unwrap_or_default();
     for pid in &ended.still_running {
         tracing::warn!(pid, "Could not stop a process, so it is still running");
     }
@@ -534,7 +543,7 @@ mod tests {
     use super::*;
     use std::path::Path;
     use std::process::Stdio;
-    use std::time::Instant;
+    use std::sync::mpsc;
     use uuid::Uuid;
 
     struct KillPidOnDrop(u32, Option<u64>);
@@ -839,6 +848,93 @@ mod tests {
         }
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    pub(super) struct HeldExit {
+        pub(super) closing: mpsc::Receiver<()>,
+        release: Option<mpsc::Sender<()>>,
+        debugger: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for HeldExit {
+        fn drop(&mut self) {
+            drop(self.release.take());
+            let _ = self.debugger.take().map(std::thread::JoinHandle::join);
+        }
+    }
+
+    pub(super) fn hold_the_exit_of(pid: u32, hold: Duration) -> HeldExit {
+        use windows_sys::Win32::Foundation::DBG_CONTINUE;
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            CREATE_PROCESS_DEBUG_EVENT, ContinueDebugEvent, DEBUG_EVENT, DebugActiveProcess, EXIT_PROCESS_DEBUG_EVENT,
+            LOAD_DLL_DEBUG_EVENT, WaitForDebugEvent,
+        };
+
+        let (attached, is_attached) = mpsc::channel();
+        let (closes, closing) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let debugger = std::thread::spawn(move || unsafe {
+            attached.send(DebugActiveProcess(pid) != 0).unwrap();
+            let mut event = DEBUG_EVENT::default();
+            while WaitForDebugEvent(&mut event, 60_000) != 0 {
+                match event.dwDebugEventCode {
+                    CREATE_PROCESS_DEBUG_EVENT => drop(WinHandle(event.u.CreateProcessInfo.hFile)),
+                    LOAD_DLL_DEBUG_EVENT => drop(WinHandle(event.u.LoadDll.hFile)),
+                    EXIT_PROCESS_DEBUG_EVENT => {
+                        let _ = closes.send(());
+                        let _ = released.recv_timeout(hold);
+                    }
+                    _ => {}
+                }
+                ContinueDebugEvent(event.dwProcessId, event.dwThreadId, DBG_CONTINUE);
+                if event.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT {
+                    return;
+                }
+            }
+        });
+        let held = HeldExit { closing, release: Some(release), debugger: Some(debugger) };
+        assert!(is_attached.recv().unwrap(), "could not hold process {pid}");
+        held
+    }
+
+    fn slow_to_end(hold: Duration) -> (std::process::Child, HeldExit, ProcessId) {
+        let child = std::process::Command::new("ping.exe")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let target = ProcessId { pid: child.id(), started_at: process_start(child.id()) };
+        let held = hold_the_exit_of(target.pid, hold);
+        (child, held, target)
+    }
+
+    #[tokio::test]
+    async fn a_process_that_needs_a_moment_to_end_is_not_reported_as_still_running() {
+        let (moment, grace) = (Duration::from_millis(700), Duration::from_secs(20));
+        let (_first, _held, target) = slow_to_end(moment);
+        let started = Instant::now();
+        assert!(terminate_checked_blocking(&[target], grace).is_empty());
+        assert!((moment / 2..grace).contains(&started.elapsed()), "{:?}", started.elapsed());
+        let (_second, _held, target) = slow_to_end(moment);
+        let started = Instant::now();
+        assert_eq!(terminate_checked(&[target], grace).await, Termination { forced: vec![target.pid], still_running: Vec::new() });
+        assert!((moment / 2..grace).contains(&started.elapsed()), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn all_processes_share_one_deadline_of_at_least_200_ms() {
+        let grace = Duration::from_secs(3);
+        let slow = [(); 3].map(|()| slow_to_end(Duration::from_secs(60)));
+        let targets: Vec<ProcessId> = slow.iter().map(|(_, _, target)| *target).collect();
+        let mut pids: Vec<u32> = targets.iter().map(|target| target.pid).collect();
+        pids.sort_unstable();
+        for (grace, range) in [(grace, grace / 2..grace * 2), (Duration::ZERO, LEAST_GRACE / 2..grace / 2)] {
+            let started = Instant::now();
+            assert_eq!(terminate_checked_blocking(&targets, grace), pids);
+            assert!(range.contains(&started.elapsed()), "{grace:?}: {:?}", started.elapsed());
+        }
     }
 
     #[derive(Clone, Default)]
