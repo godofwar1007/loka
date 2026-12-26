@@ -32,6 +32,8 @@ pub use unix::{
     write_private_file,
 };
 #[cfg(windows)]
+pub use windows::is_same_file;
+#[cfg(windows)]
 pub use windows::{
     HOME_VAR,
     HOST_ENV,
@@ -548,6 +550,21 @@ mod tests {
         assert!(windows::is_our_owner(administrators, &us, true));
         assert!(!windows::is_our_owner(administrators, &us, false), "another administrator could have made it");
         assert!(!windows::is_our_owner("S-1-5-18", &us, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn two_names_of_one_file_are_the_same_file_and_a_copy_is_not() {
+        let base = std::env::temp_dir().join(format!("loka-same-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir(&base).unwrap();
+        let (file, link, copy) = (base.join("file"), base.join("link"), base.join("copy"));
+        std::fs::write(&file, "text").unwrap();
+        std::fs::hard_link(&file, &link).unwrap();
+        std::fs::copy(&file, &copy).unwrap();
+        assert!(is_same_file(&file, &link).unwrap());
+        assert!(!is_same_file(&file, &copy).unwrap());
+        assert!(is_same_file(&file, &base.join("missing")).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

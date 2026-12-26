@@ -4461,6 +4461,8 @@ async fn prepare_root(root: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o711)).await?;
     }
+    #[cfg(not(unix))]
+    let _ = tmp;
     Ok(())
 }
 
@@ -5851,6 +5853,7 @@ mod tests {
         assert!(!crate::screen::wanted("turn") && !crate::browser::wanted("turn"));
     }
 
+    #[cfg(unix)]
     fn private_page(job: &RunnerJob, spoof: &str) -> Vec<String> {
         let mut args = vec![job.agent_id.to_string()];
         args.extend((!spoof.is_empty()).then(|| spoof.to_string()));
@@ -5858,12 +5861,15 @@ mod tests {
         args
     }
 
+    #[cfg(unix)]
     fn refused_for(reach: crate::browser::Reach) -> std::result::Result<crate::browser::Answer, crate::browser::Refusal> {
         Err(crate::browser::check_url("http://192.168.1.9/", reach).unwrap_err())
     }
 
+    #[cfg(unix)]
     struct ResetBrowserSocket;
 
+    #[cfg(unix)]
     impl Drop for ResetBrowserSocket {
         fn drop(&mut self) {
             let mut state = BROWSER_SOCKET_STATE.lock().unwrap();
@@ -5873,6 +5879,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_browser_socket_the_runner_listens_on_is_the_one_jobs_are_given() {
         let _browser_fixture = BROWSER_FIXTURES.lock().await;
@@ -5968,6 +5975,7 @@ mod tests {
         clean_up();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_runner_decides_the_browser_reach_of_every_run_kind() {
         let _browser_fixture = BROWSER_FIXTURES.lock().await;

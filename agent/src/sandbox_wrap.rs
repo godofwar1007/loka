@@ -407,6 +407,7 @@ fn run_temp(working_dir: &Path) -> Result<RunTemp> {
     }
     let dir = crate::cli::temp_dir().join(format!("loka-sandbox-tmp-{}", uuid::Uuid::new_v4().simple()));
     let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(&dir).context("Failed to create the sandbox temp dir")?;
@@ -659,6 +660,7 @@ mod tests {
         assert!(!hides(false));
     }
 
+    #[cfg(unix)]
     #[test]
     fn omp_and_opencode_reach_every_gate_but_never_write_it() {
         let gates = crate::cli::gate_fixture::listening();
@@ -686,6 +688,7 @@ mod tests {
         assert!(!joined.contains(&format!("--bind {0} {0}", socket.display())), "{joined}");
     }
 
+    #[cfg(unix)]
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore]

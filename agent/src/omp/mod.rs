@@ -9,7 +9,7 @@ use tokio::process::Command;
 use tracing::{debug, info, warn};
 
 use crate::cli::{
-    announce_spawn, configure_child_environment, give_to_job_user, job_command, job_user, stderr_tail,
+    announce_spawn, configure_child_environment, give_to_job_user, job_command, stderr_tail,
     summarize_tool_output,
     CliOptions, CliResult, StreamEvent, Usage,
 };
@@ -310,7 +310,7 @@ async fn read_config(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    if job_user().is_some() {
+    if crate::cli::job_user().is_some() {
         options.custom_flags(libc::O_NOFOLLOW);
     }
     let mut contents = Vec::new();
@@ -608,6 +608,7 @@ pub(crate) async fn config_dir(custom: Option<&str>) -> Result<RunDir> {
 async fn config_dir_from(custom: Option<&str>, source: &Path) -> Result<RunDir> {
     let dir = RunDir(crate::cli::temp_dir().join(format!("loka-omp-{}", uuid::Uuid::new_v4())), None, None);
     let mut builder = tokio::fs::DirBuilder::new();
+    builder.recursive(false);
     #[cfg(unix)]
     {
         builder.mode(0o700);
@@ -2716,6 +2717,7 @@ pub(crate) mod tests {
         assert!(!super::shield_provider(proxy, &mut cmd, &mut missing, "openrouter"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn local_vertex_auth_is_scoped_and_only_projects_proxy_placeholders() {
         #[cfg(unix)]
@@ -3753,6 +3755,7 @@ providers:
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn prepare_run_dir_merges_existing_config_yml_and_verifies_world_mcp_in_rpc_state() {
         use std::os::unix::fs::PermissionsExt;

@@ -41,3 +41,37 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
         run: cargo clippy -p loka-agent -p loka-shared --all-targets --locked --keep-going
+
+  tests-windows:
+    name: Tests on Windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Shared tests
+        run: cargo test -p loka-shared --locked --no-fail-fast
+      - name: Agent tests
+        if: ${{ !cancelled() }}
+        run: cargo test -p loka-agent --lib --bins --locked --no-fail-fast
+      - name: Agent shim test
+        if: ${{ !cancelled() }}
+        run: cargo test -p loka-agent --test mcp_shim_index --locked
+
+  tests-linux:
+    name: Tests on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Shared tests
+        run: cargo test -p loka-shared --locked --no-fail-fast
+      - name: Agent tests
+        if: ${{ !cancelled() }}
+        run: cargo test -p loka-agent --lib --bins --locked --no-fail-fast
+      - name: Agent shim test
+        if: ${{ !cancelled() }}
+        run: cargo test -p loka-agent --test mcp_shim_index --locked

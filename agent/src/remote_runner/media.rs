@@ -411,9 +411,12 @@ mod tests {
         std::fs::write(ssh.join("id_rsa"), b"x").unwrap();
         std::fs::write(config.join("secret.png"), b"x").unwrap();
         std::fs::write(base.join("secret.png"), b"x").unwrap();
-        std::os::unix::fs::symlink(base.join("secret.png"), work.join("link.png")).unwrap();
-        std::os::unix::fs::symlink(ssh.join("id_rsa"), outputs.join("escape.png")).unwrap();
-        std::os::unix::fs::symlink(config.join("secret.png"), private_tmp.join("escape.png")).unwrap();
+        #[cfg(unix)]
+        for (target, link) in [(base.join("secret.png"), work.join("link.png")), (ssh.join("id_rsa"), outputs.join("escape.png")), (config.join("secret.png"), private_tmp.join("escape.png"))] {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        crate::cli::link_folder(&ssh, &outputs.join("escape"));
+        crate::cli::link_folder(&config, &private_tmp.join("escape"));
         let roots = MediaRoots {
             work: work.clone(),
             upload_dir: Some(shots.clone()),
@@ -430,6 +433,8 @@ mod tests {
         assert!(resolve_with_home("link.png", &roots, Some(&home)).is_err());
         assert!(resolve_with_home(outputs.join("escape.png").to_str().unwrap(), &roots, Some(&home)).is_err());
         assert!(resolve_with_home(private_tmp.join("escape.png").to_str().unwrap(), &roots, Some(&home)).is_err());
+        assert!(resolve_with_home(outputs.join("escape").join("id_rsa").to_str().unwrap(), &roots, Some(&home)).is_err());
+        assert!(resolve_with_home(private_tmp.join("escape").join("secret.png").to_str().unwrap(), &roots, Some(&home)).is_err());
         assert!(resolve_with_home("~/.ssh/id_rsa", &roots, Some(&home)).is_err());
         assert!(resolve_with_home("~/.config/secret.png", &roots, Some(&home)).is_err());
         assert!(resolve_with_home(base.join("secret.png").to_str().unwrap(), &roots, Some(&home)).is_err());

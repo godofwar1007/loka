@@ -2522,6 +2522,7 @@ mod tests {
         assert!(wants_stdin(&words("pr comment 3 --body-file -")) && wants_stdin(&words("api x -F body=@-")) && !wants_stdin(&words("pr list")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn files_given_to_gh_must_stay_inside_the_quest_and_its_temp_folder() {
         let base = std::env::temp_dir().join(format!("github-gate-{}", Uuid::new_v4().simple()));
@@ -2622,6 +2623,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn git_clone_works_for_attached_repo_and_refuses_unattached_or_unsafe_clones() {
         let parsed = parse_clone(&words("--depth 1 -b main https://github.com/acme/widgets checkout")).unwrap();
@@ -2816,6 +2818,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn give_shims_preserves_git_shim_ahead_of_macos_login_shell_path_helper() {
         let base = std::env::temp_dir().join(format!("github-gate-zdot-{}", Uuid::new_v4().simple()));

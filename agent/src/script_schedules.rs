@@ -250,6 +250,7 @@ mod tests {
         assert_eq!(result.exit_code, -1);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn script_run_with_captures_output_env_and_relative_cwd_under_sandbox() {
         let base = std::env::temp_dir().join(format!("loka-script-test-{}", uuid::Uuid::new_v4().simple()));

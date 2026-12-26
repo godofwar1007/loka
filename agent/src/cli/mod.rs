@@ -664,6 +664,8 @@ fn reset_slot_dir(uid: u32, gid: u32) -> std::io::Result<()> {
         std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
         return std::os::unix::fs::chown(&dir, Some(uid), Some(gid));
     }
+    #[cfg(not(unix))]
+    let _ = (uid, gid);
     Ok(())
 }
 
@@ -891,6 +893,8 @@ pub(crate) fn give_to_job_user(path: &Path) -> std::io::Result<()> {
     if let Some((uid, gid)) = job_user() {
         return std::os::unix::fs::lchown(path, Some(uid), Some(gid));
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -901,6 +905,8 @@ pub(crate) fn share_with_jobs(path: &Path, mode: u32) -> std::io::Result<()> {
         std::os::unix::fs::lchown(path, Some(runner_uid()), Some(gid))?;
         return std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
     }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
     Ok(())
 }
 
@@ -2375,6 +2381,7 @@ mod environment_tests {
             .collect()
     }
 
+    #[cfg(unix)]
     #[test]
     fn extra_writable_folders_never_reach_home_settings_or_the_runner() {
         let home = std::path::Path::new("/Users/sam");
@@ -2661,6 +2668,7 @@ mod environment_tests {
         assert!(room.ends_with(loka_shared::world::ROOM_ANSWER_WORKSPACE));
         assert!(!room.starts_with(&private_main));
         assert!(!room.ancestors().any(|parent| parent.join("CLAUDE.md").exists() || parent.join("AGENTS.md").exists()));
+        #[cfg(unix)]
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&room).unwrap().permissions()) & 0o777, 0o700);
         let _ = std::fs::remove_dir_all(super::private_temp_root().join(super::session_temp_name(session)));
         let _ = std::fs::remove_dir_all(private_main);
@@ -3166,6 +3174,7 @@ mod tests {
 
     use std::path::Path;
 
+    #[cfg(unix)]
     #[test]
     fn runner_and_configured_device_logins_are_private() {
         use std::os::unix::fs::PermissionsExt;
@@ -3193,6 +3202,7 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn long_runner_roots_get_short_socket_paths() {
         let short = Path::new("/tmp/runner/leases/mcp.sock");
@@ -3209,6 +3219,7 @@ mod tests {
         let _ = std::fs::remove_file(&moved);
     }
 
+    #[cfg(unix)]
     #[test]
     fn gates_list_the_browser_socket_and_launcher_alias_in_both_spellings() {
         let gates = super::gate_fixture::listening();
@@ -3243,6 +3254,7 @@ mod tests {
         assert!(spellings.contains(&canonical), "missing canonical spelling {}: {spellings:?}", canonical.display());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_launcher_inside_an_app_folder_with_spaces_is_still_one_shell_word() {
         use std::os::unix::fs::PermissionsExt;
@@ -3880,6 +3892,14 @@ async fn relay(backend: &str, opts: CliOptions<'_>, mut steer: SteerReceiver) ->
 }
 
 #[cfg(test)]
+pub(crate) fn link_folder(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(link).arg(target).output().unwrap().status.success());
+}
+
+#[cfg(all(test, unix))]
 pub(crate) mod gate_fixture {
     use std::path::PathBuf;
 
@@ -3918,7 +3938,7 @@ pub(crate) mod gate_fixture {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod parent_pid_tests {
     #[test]
     fn parent_pid_matches_getppid() {
@@ -3981,7 +4001,7 @@ pub(crate) mod straddle {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod sandbox_github_gate_matrix_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

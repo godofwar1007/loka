@@ -1022,8 +1022,8 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         let repo = base.join("task").join("app");
         std::fs::create_dir_all(&repo).unwrap();
-        std::os::unix::fs::symlink(&outside, repo.join("node_modules")).unwrap();
-        std::os::unix::fs::symlink(&outside, base.join("task").join("linked-repo")).unwrap();
+        crate::cli::link_folder(&outside, &repo.join("node_modules"));
+        crate::cli::link_folder(&outside, &base.join("task").join("linked-repo"));
         assert!(rebuildable_dirs(&base.join("task")).is_empty());
         std::fs::remove_dir_all(&base).unwrap();
     }

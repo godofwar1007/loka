@@ -3011,6 +3011,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_browser_counts_as_running_only_while_chrome_holds_its_profile() {
         let root = scratch();
@@ -3358,6 +3359,7 @@ mod tests {
         assert!(admit(&[], public).is_err());
     }
 
+    #[cfg(unix)]
     fn stub_runner(reply: Option<&'static str>) -> (std::os::unix::net::UnixStream, std::thread::JoinHandle<Option<Vec<String>>>) {
         let (gate, runner) = std::os::unix::net::UnixStream::pair().unwrap();
         let server = std::thread::spawn(move || {
@@ -3372,6 +3374,7 @@ mod tests {
         (gate, server)
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_gate_takes_its_answer_only_from_the_runner_that_started_it_and_writes_nothing_itself() {
         let me = std::process::id();
@@ -3420,6 +3423,7 @@ mod tests {
         assert!(crate::cli::process_exe(me).and_then(|exe| exe.canonicalize().ok()) == std::env::current_exe().ok().and_then(|exe| exe.canonicalize().ok()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn sandbox_eperm_process_lookup_falls_back_only_to_trusted_runner_socket() {
         use std::os::unix::fs::PermissionsExt;
@@ -3485,6 +3489,7 @@ mod tests {
         dir.canonicalize().unwrap()
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_gate_trusts_only_runner_folders_of_the_loka_apps() {
         let base = scratch();
@@ -3620,6 +3625,7 @@ mod tests {
         assert!(merge_pins(Vec::new(), &[pin("a,b", &["8.8.8.8"]), pin("empty.test", &[])], 1).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn pins_are_saved_beside_the_profile() {
         let root = scratch();
@@ -3937,9 +3943,8 @@ mod tests {
     }
 
     fn lock_free(place: &Place) -> bool {
-        use std::os::unix::io::AsRawFd;
         let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(place.lock_file()).unwrap();
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+        file.try_lock().is_ok()
     }
 
     #[test]
@@ -4035,6 +4040,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_host_daemon_gets_its_close_even_after_its_chrome_died() {
         let (root, place) = place_scratch();
@@ -4121,11 +4127,13 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(unix)]
     struct Stray {
         pid: i32,
         reaped: std::thread::JoinHandle<()>,
     }
 
+    #[cfg(unix)]
     fn stray_process() -> Stray {
         let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
         let pid = child.id() as i32;
@@ -4135,6 +4143,7 @@ mod tests {
         Stray { pid, reaped }
     }
 
+    #[cfg(unix)]
     fn leave_behind(place: &Place, holder: i32, started: Option<u64>) {
         std::fs::create_dir_all(place.profile()).unwrap();
         let mark = place.profile().join(CHROME_RUNNING_MARK);
@@ -4144,6 +4153,7 @@ mod tests {
         std::fs::write(place.launch_file(), render_launched(&launched)).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn startup_stops_the_chrome_a_crashed_runner_left_and_never_a_reused_or_busy_pid() {
         let started = |pid: i32| crate::cli::process_start(pid as u32);
@@ -4627,6 +4637,7 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_browser_an_older_version_started_closes_once_and_its_logins_stay() {
         let root = scratch();

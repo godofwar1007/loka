@@ -79,8 +79,8 @@ fn me() -> Pids {
 }
 
 struct Client {
-    lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
-    writer: tokio::net::unix::OwnedWriteHalf,
+    lines: tokio::io::Lines<BufReader<Box<dyn tokio::io::AsyncRead + Send + Unpin>>>,
+    writer: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
 }
 
 impl Client {
@@ -88,7 +88,8 @@ impl Client {
         let stream = IpcStream::connect(&hub.socket).await.unwrap();
         let (reader, mut writer) = stream.into_split();
         writer.write_all(format!("{}\n", json!({ "server": name })).as_bytes()).await.unwrap();
-        Self { lines: BufReader::new(reader).lines(), writer }
+        let reader: Box<dyn tokio::io::AsyncRead + Send + Unpin> = Box::new(reader);
+        Self { lines: BufReader::new(reader).lines(), writer: Box::new(writer) }
     }
 
     async fn call(&mut self, message: Value) -> Value {

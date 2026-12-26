@@ -987,6 +987,7 @@ mod tests {
         assert!(owner_cache_roots(None).is_empty());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn codex_never_gets_a_gate_as_a_writable_root() {
         let gates = crate::cli::gate_fixture::listening();

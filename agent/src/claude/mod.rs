@@ -2495,6 +2495,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn fake_claude(dir: &Path, script: &str) -> tokio::process::Command {
         let path = dir.join("claude");
         std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
@@ -2508,6 +2509,7 @@ mod tests {
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"s1","permissionMode":"auto"}'
 printf '%s\n' '{"type":"user","isReplay":true,"message":{"role":"user","content":"go"}}'"#;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_review_that_ends_while_its_tests_run_still_gives_its_verdict() {
         let dir = scratch();
@@ -2532,6 +2534,7 @@ read rest"#
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_normal_run_and_a_cli_that_exits_mid_wait_both_return_at_once() {
         let dir = scratch();

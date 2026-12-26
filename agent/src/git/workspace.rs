@@ -1917,6 +1917,57 @@ pub async fn work_summary(worktree_path: &Path, base_branch: &str) -> Option<Str
     Some(parts.join("\n\n"))
 }
 
+#[cfg(windows)]
+const AGENTS_MD_HIDDEN: &str = "/AGENTS.md";
+
+#[cfg(windows)]
+pub async fn ensure_agents_md_symlink(repo_path: &Path) {
+    if let Err(error) = link_agents_md(repo_path).await {
+        warn!(path = %repo_path.display(), error = %format!("{error:#}"), "AGENTS.md could not be linked to CLAUDE.md, so CLIs that only read AGENTS.md miss the project's instructions");
+    }
+}
+
+#[cfg(windows)]
+async fn link_agents_md(repo_path: &Path) -> Result<()> {
+    let (claude_md, agents_md) = (repo_path.join("CLAUDE.md"), repo_path.join("AGENTS.md"));
+    if !claude_md.is_file() || !run_git_checked_output(repo_path, &["ls-files", "--", "AGENTS.md"]).await?.is_empty() {
+        return Ok(());
+    }
+    let exclude = repo_path.join(run_git_checked_output(repo_path, &["rev-parse", "--git-path", "info/exclude"]).await?.trim());
+    let hidden = match tokio::fs::read_to_string(&exclude).await {
+        Ok(hidden) => hidden,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error).with_context(|| format!("could not read {}", exclude.display())),
+    };
+    let ours = hidden.lines().any(|line| line == AGENTS_MD_HIDDEN);
+    match tokio::fs::symlink_metadata(&agents_md).await {
+        Ok(found) => {
+            if !ours || !found.is_file() || loka_shared::platform::is_same_file(&claude_md, &agents_md)? || !git_holds(repo_path, "AGENTS.md").await? {
+                return Ok(());
+            }
+            tokio::fs::remove_file(&agents_md).await?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    if !ours {
+        if let Some(parent) = exclude.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let separator = if hidden.is_empty() || hidden.ends_with('\n') { "" } else { "\n" };
+        tokio::fs::write(&exclude, format!("{hidden}{separator}{AGENTS_MD_HIDDEN}\n")).await?;
+    }
+    tokio::fs::hard_link(&claude_md, &agents_md).await?;
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn git_holds(repo_path: &Path, file: &str) -> Result<bool> {
+    let hash = run_git_checked_output(repo_path, &["hash-object", "--", file]).await?;
+    Ok(run_git_checked_output(repo_path, &["cat-file", "-t", hash.trim()]).await.is_ok_and(|kind| kind.trim() == "blob"))
+}
+
+#[cfg(not(windows))]
 pub async fn ensure_agents_md_symlink(repo_path: &Path) {
     let claude_md = repo_path.join("CLAUDE.md");
     let agents_md = repo_path.join("AGENTS.md");
@@ -3093,7 +3144,7 @@ mod tests {
         let signer = repo.0.join(".git/waiting-signer");
         tokio::fs::write(
             &signer,
-            format!("#!/bin/sh\nsleep 30 &\necho $! > '{}'\necho $$ > '{}'\nwait\n", helper_file.display(), pid_file.display()),
+            format!("#!/bin/sh\nnumber() {{ cat /proc/$1/winpid 2>/dev/null || echo $1; }}\nsleep 30 &\nhelper=$!\nsleep 0.5\nnumber $helper > '{}'\nnumber $$ > '{}'\nwait\n", helper_file.display(), pid_file.display()),
         )
         .await?;
         #[cfg(unix)]
@@ -3117,10 +3168,10 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(15));
         for file in [&pid_file, &helper_file] {
             let pid = tokio::fs::read_to_string(file).await?;
-            let pid: libc::pid_t = pid.trim().parse()?;
+            let pid: u32 = pid.trim().parse()?;
             let mut alive = true;
             for _ in 0..50 {
-                alive = unsafe { libc::kill(pid, 0) } == 0;
+                alive = loka_shared::platform::process::is_process_alive(pid);
                 if !alive {
                     break;
                 }
@@ -3606,6 +3657,67 @@ mod tests {
         Ok(repo)
     }
 
+    #[cfg(windows)]
+    async fn repo_with_claude_md() -> Result<TestRepo> {
+        let repo = empty_repo("loka-agents-md").await?;
+        std::fs::write(repo.0.join("CLAUDE.md"), "first\n")?;
+        run_git(&repo.0, &["add", "CLAUDE.md"]).await?;
+        run_git(&repo.0, &["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "docs: add"]).await?;
+        Ok(repo)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn agents_md_is_the_same_file_as_claude_md_and_stays_out_of_commits() -> Result<()> {
+        let repo = repo_with_claude_md().await?;
+        let agents = repo.0.join("AGENTS.md");
+        ensure_agents_md_symlink(&repo.0).await;
+        ensure_agents_md_symlink(&repo.0).await;
+        std::fs::write(&agents, "written through AGENTS.md\n")?;
+        assert_eq!(std::fs::read_to_string(repo.0.join("CLAUDE.md"))?, "written through AGENTS.md\n");
+        run_git(&repo.0, &["add", "-A"]).await?;
+        assert_eq!(run_git_checked_output(&repo.0, &["diff", "--cached", "--name-only"]).await?.trim(), "CLAUDE.md");
+        let hidden = std::fs::read_to_string(repo.0.join(".git/info/exclude"))?;
+        assert_eq!(hidden.lines().filter(|line| *line == AGENTS_MD_HIDDEN).count(), 1);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_link_left_behind_by_git_is_made_again() -> Result<()> {
+        let repo = repo_with_claude_md().await?;
+        let (claude, agents) = (repo.0.join("CLAUDE.md"), repo.0.join("AGENTS.md"));
+        ensure_agents_md_symlink(&repo.0).await;
+        std::fs::remove_file(&claude)?;
+        std::fs::write(&claude, "second\n")?;
+        assert_eq!(std::fs::read_to_string(&agents)?, "first\n", "the old link kept the old text");
+        ensure_agents_md_symlink(&repo.0).await;
+        assert_eq!(std::fs::read_to_string(&agents)?, "second\n");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_agents_md_that_is_not_our_link_is_left_alone() -> Result<()> {
+        let repo = repo_with_claude_md().await?;
+        let agents = repo.0.join("AGENTS.md");
+        std::fs::write(&agents, "first\n")?;
+        std::fs::write(repo.0.join("CLAUDE.md"), "second\n")?;
+        ensure_agents_md_symlink(&repo.0).await;
+        assert_eq!(std::fs::read_to_string(&agents)?, "first\n", "a file somebody else made");
+        std::fs::remove_file(&agents)?;
+        ensure_agents_md_symlink(&repo.0).await;
+        std::fs::remove_file(&agents)?;
+        std::fs::write(&agents, "text that is nowhere else\n")?;
+        ensure_agents_md_symlink(&repo.0).await;
+        assert_eq!(std::fs::read_to_string(&agents)?, "text that is nowhere else\n", "work git does not hold");
+        std::fs::write(&agents, "first\n")?;
+        run_git(&repo.0, &["add", "-f", "AGENTS.md"]).await?;
+        ensure_agents_md_symlink(&repo.0).await;
+        assert_eq!(std::fs::read_to_string(&agents)?, "first\n", "a file the project keeps itself");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn startup_never_rewrites_a_global_git_identity() -> Result<()> {
         let home = temp_path("loka-home");
@@ -3649,13 +3761,13 @@ mod tests {
 
     #[test]
     fn workspace_tests_leave_the_home_they_run_under_untouched() {
-        use std::os::unix::fs::PermissionsExt;
         let base = temp_path("loka-sentinel");
         let home = base.join("home");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join(".gitconfig"), "[user]\n\tname = Sentinel\n\temail = sentinel@example.com\n").unwrap();
         let before = snapshot(&home);
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555)).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
         let subset = [
             "git::workspace::tests::a_quest_on_another_quests_branch_gets_its_own_worktree",
             "git::workspace::tests::owner_identity_comes_from_gh_repo_level_only",
@@ -3668,11 +3780,13 @@ mod tests {
             .args(subset)
             .arg("--exact")
             .env("HOME", &home)
+            .env(loka_shared::platform::HOME_VAR, &home)
             .env_remove("GIT_CONFIG_GLOBAL")
             .env_remove("XDG_CONFIG_HOME")
             .output()
             .unwrap();
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let after = snapshot(&home);
         std::fs::remove_dir_all(&base).ok();
         let stdout = String::from_utf8_lossy(&output.stdout);

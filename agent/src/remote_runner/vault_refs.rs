@@ -104,7 +104,7 @@ fn explain(stderr: &str) -> &'static str {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use loka_shared::cli_errors::{classify, FailureKind};
