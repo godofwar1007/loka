@@ -565,6 +565,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn seatbelt_covers_both_spellings_of_private_dirs() {
         let paths = Paths { hidden: vec![PathBuf::from("/private/var/folders/x/T")], readable: vec![], writable: vec![], ..Paths::default() };
@@ -595,6 +596,7 @@ mod tests {
         assert!(!joined.contains(".aws"), "missing paths are skipped: {joined}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn read_only_runs_write_only_their_state() {
         let dir = std::env::temp_dir().join(format!("wrap-ro-{}", uuid::Uuid::new_v4().simple()));
@@ -610,6 +612,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn task_sandbox_hides_local_settings_and_the_app_session() {
         std::env::set_var("LOKA_APP_SESSION_FILE", "/run/loka-session/app-session.key");
@@ -650,6 +653,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_run_that_may_not_use_the_owners_github_login_cannot_read_it() {
         let hides = |hide_github_logins| {
@@ -660,6 +664,7 @@ mod tests {
         assert!(!hides(false));
     }
 
+    #[cfg(unix)]
     #[test]
     fn omp_and_opencode_reach_every_gate_but_never_write_it() {
         let gates = crate::cli::gate_fixture::listening();
@@ -687,6 +692,7 @@ mod tests {
         assert!(!joined.contains(&format!("--bind {0} {0}", socket.display())), "{joined}");
     }
 
+    #[cfg(unix)]
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore]
@@ -723,6 +729,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn owner_runs_read_only_signing_keys_in_ssh_and_keep_teleport() {
         let spec = Spec {
@@ -756,6 +763,7 @@ mod tests {
         assert_eq!(split_job_prefix(&plain).1, "opencode");
     }
 
+    #[cfg(unix)]
     #[test]
     fn approved_write_roots_and_own_quest_temp_dirs_are_scoped_in_seatbelt() {
         let quest_a = uuid::Uuid::new_v4();
@@ -1036,6 +1044,7 @@ for line in sys.stdin:
         drop(result);
     }
 
+    #[cfg(unix)]
     #[test]
     fn seatbelt_profile_denies_vertex_adc_and_hidden_paths_without_read_exception() {
         let work = scratch("adc-deny");

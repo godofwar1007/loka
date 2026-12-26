@@ -690,7 +690,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         if !stopped {
-            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            loka_shared::platform::process::terminate_checked_blocking(&identify_processes([pid]), Duration::from_millis(100));
         }
         drop(guard);
         assert!(stopped, "the run ended, so its test database was stopped");
