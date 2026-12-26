@@ -17,6 +17,7 @@ pub use unix::{
     disk_space,
     env_name_starts_with,
     exec,
+    git_credentials_dir,
     hide_process_memory,
     home_dir,
     host_name,
@@ -25,10 +26,12 @@ pub use unix::{
     login_shell,
     open_files,
     path_aliases,
+    private_files_dir,
     process_cpu_seconds,
     raise_open_files,
     resident_bytes,
     same_env_name,
+    shell_path,
     write_private_file,
 };
 #[cfg(windows)]
@@ -45,6 +48,7 @@ pub use windows::{
     disk_space,
     env_name_starts_with,
     exec,
+    git_credentials_dir,
     hide_process_memory,
     home_dir,
     host_name,
@@ -53,10 +57,12 @@ pub use windows::{
     login_shell,
     open_files,
     path_aliases,
+    private_files_dir,
     process_cpu_seconds,
     raise_open_files,
     resident_bytes,
     same_env_name,
+    shell_path,
     write_private_file,
 };
 
@@ -518,6 +524,22 @@ mod tests {
         assert!(!windows::is_our_folder(false, false, &us, &us));
         let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
         assert_eq!(create_dir_with_private_acl(&system).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn secret_files_get_a_private_folder_only_on_windows() {
+        let shared = std::env::temp_dir().join(format!("loka-shared-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir(&shared).unwrap();
+        let dir = private_files_dir(shared.clone()).unwrap();
+        #[cfg(unix)]
+        assert_eq!(dir, shared);
+        #[cfg(windows)]
+        {
+            assert_eq!(dir.parent(), Some(shared.as_path()));
+            assert!(only_we_and_the_system_have_access(&dir));
+            assert_eq!(private_files_dir(shared.clone()).unwrap(), dir, "the same folder is used again");
+        }
+        std::fs::remove_dir_all(&shared).unwrap();
     }
 
     #[test]

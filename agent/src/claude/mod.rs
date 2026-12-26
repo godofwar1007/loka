@@ -102,7 +102,8 @@ impl Drop for TempMcpConfig {
 }
 
 pub(crate) async fn write_mcp_config_temp_file(mcp_json: &str) -> Result<TempMcpConfig> {
-    let path = crate::cli::temp_dir().join(format!("loka-claude-mcp-{}.json", uuid::Uuid::new_v4()));
+    let dir = crate::cli::secret_temp_dir().context("Failed to open the folder for Claude MCP configs")?;
+    let path = dir.join(format!("loka-claude-mcp-{}.json", uuid::Uuid::new_v4()));
     let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
