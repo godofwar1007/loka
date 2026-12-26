@@ -857,6 +857,7 @@ mod tests {
         assert!(env.contains(&"CODEX_API_KEY"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn browser_and_screen_sockets_are_reachable_inside_claude_sandbox_only_when_granted() {
         let dir = std::env::temp_dir().join(format!("loka-claude-sock-{}", uuid::Uuid::new_v4().simple()));
@@ -896,6 +897,7 @@ mod tests {
         read || tool
     }
 
+    #[cfg(unix)]
     #[test]
     fn desktop_runner_workspace_stays_open_while_its_secrets_stay_hidden() {
         let s = settings(Mode::Auto, &BTreeMap::new(), Some(Path::new("/tmp/mcp.json")), &["/x/repo/.git".to_string()], false).unwrap();
@@ -957,6 +959,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn approved_write_roots_and_own_temp_dirs_reach_claude_sandbox_without_blocking_repo_config() {
         let granted = BTreeMap::from([(

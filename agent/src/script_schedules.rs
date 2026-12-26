@@ -229,7 +229,7 @@ async fn run_command(mut cmd: Command, timeout: Duration, reported_timeout_secs:
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::time::Instant;

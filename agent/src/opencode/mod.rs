@@ -768,7 +768,7 @@ pub(crate) fn parse_contract_stream(lines: &[String]) -> (Vec<StreamEvent>, Opti
     (events, turn.session_id, turn.usage)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn contract_mount_world_mcp(mcp_json: &str) -> Result<serde_json::Value> {
     equipped_mcp(mcp_json)
 }
