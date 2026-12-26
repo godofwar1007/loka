@@ -459,7 +459,8 @@ mod tests {
         let us = windows::current_user_sid().unwrap();
         let holders: Vec<&str> = sddl.split('(').skip(1).map(|rule| rule.trim_end_matches(')').rsplit(';').next().unwrap()).collect();
         let full = sddl.split('(').skip(1).all(|rule| rule.starts_with("A;") && rule.contains(";FA;"));
-        full && holders.len() == 2 && holders.contains(&us.as_str()) && holders.contains(&"SY")
+        let ours = holders.contains(&us.as_str()) || (us.ends_with("-500") && holders.contains(&"LA"));
+        full && holders.len() == 2 && ours && holders.contains(&"SY")
     }
 
     #[cfg(windows)]
@@ -486,6 +487,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("loka-open-{}", Uuid::new_v4().simple()));
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("old"), "secret").unwrap();
+        let us = format!("*{}", windows::current_user_sid().unwrap());
+        let owned = std::process::Command::new("icacls").arg(&dir).args(["/setowner", &us]).output().unwrap();
+        assert!(owned.status.success(), "{owned:?}");
         let everyone = std::process::Command::new("icacls").arg(&dir).args(["/grant", "*S-1-1-0:(OI)(CI)F"]).output().unwrap();
         assert!(everyone.status.success(), "{everyone:?}");
         assert!(!only_we_and_the_system_have_access(&dir) && !only_we_and_the_system_have_access(&dir.join("old")));
