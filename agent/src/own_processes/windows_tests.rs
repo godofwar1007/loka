@@ -1,6 +1,6 @@
 use super::*;
 use crate::cli::{kill_recent_descendants, ProcessRoot};
-use crate::quest_storage::{dir_size, in_use, orphans_under, pids_under, process_listing, spellings as folder_spellings, stop_processes_in};
+use crate::quest_storage::{dir_size, in_use, orphans_under, pids_under, process_listing, quest_run_ended, spellings as folder_spellings, stop_processes_in, Layout};
 use loka_shared::platform::process::{is_process_alive, parent_pid, terminate_checked_blocking};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -133,7 +133,7 @@ impl Drop for Helper {
     }
 }
 
-struct Folder(PathBuf);
+struct Folder(PathBuf, uuid::Uuid);
 
 impl Folder {
     fn new() -> Self {
@@ -141,7 +141,7 @@ impl Folder {
         let dir = std::env::temp_dir().join(crate::cli::quest_temp_name(id));
         std::fs::create_dir(&dir).unwrap();
         crate::cli::mark_private_temp_owner(&dir, id, &dir).unwrap();
-        Self(dir)
+        Self(dir, id)
     }
 
     fn text(&self) -> String {
@@ -340,6 +340,40 @@ fn a_program_is_an_orphan_only_once_its_git_bash_shell_ended() {
     stop_all(shells.iter().copied());
     assert!(shells.into_iter().all(ends));
     assert_eq!(orphans(), [tail]);
+}
+
+#[tokio::test]
+async fn a_server_left_in_the_background_by_git_bash_stops_with_everything_below_it() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipped: node is not installed");
+        return;
+    }
+    let (folder, neighbour) = (Folder::new(), Folder::new());
+    let start = |folder: &Folder| {
+        let place = folder.slashed();
+        let server = "require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', process.argv[2]], { stdio: 'ignore' }); setInterval(() => {}, 1000)";
+        std::fs::write(folder.0.join("server.js"), server).unwrap();
+        Bash::run(&format!("node {place}/server.js {place} & exit 0"), &place, &[])
+    };
+    let (Some(mut bash), Some(other)) = (start(&folder), start(&neighbour)) else { return };
+    let servers = |bash: &Bash| {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let found = bash.find("node");
+            if found.len() == 2 {
+                return found;
+            }
+            assert!(Instant::now() < until, "{:?}", bash.rows());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let (mine, theirs) = (servers(&bash), servers(&other));
+    bash.child.wait().unwrap();
+    let orphans = orphans_under(&listing(true).unwrap(), &folder_spellings(&folder.0), std::process::id());
+    assert!(!orphans.is_empty() && mine.iter().all(|pid| !orphans.contains(pid)), "Git Bash keeps a copy of itself above node: {:?}", bash.rows());
+    quest_run_ended(&Layout::runner(&folder.0), folder.1).await;
+    assert!(mine.into_iter().all(ends), "{:?}", bash.rows());
+    assert!(theirs.into_iter().all(is_process_alive), "another quest's server was stopped");
 }
 
 #[test]

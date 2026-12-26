@@ -167,6 +167,34 @@ pub async fn process_trees(roots: &[ProcessRoot]) -> Vec<ProcessId> {
     found
 }
 
+#[cfg(unix)]
+pub async fn leftover_trees(orphans: Vec<ProcessId>) -> Vec<ProcessId> {
+    orphans
+}
+
+#[cfg(windows)]
+pub async fn leftover_trees(orphans: Vec<ProcessId>) -> Vec<ProcessId> {
+    if orphans.is_empty() {
+        return orphans;
+    }
+    leftovers_in(orphans, process_parents().await, std::process::id())
+}
+
+#[cfg(windows)]
+fn leftovers_in(orphans: Vec<ProcessId>, parents: Option<BTreeMap<u32, u32>>, own: u32) -> Vec<ProcessId> {
+    let Some(parents) = parents else {
+        return Vec::new();
+    };
+    let mut found: Vec<ProcessId> = orphans
+        .into_iter()
+        .filter(|orphan| orphan.pid != own && !descendants_of(&[orphan.pid], parents.clone()).contains(&own))
+        .filter(ProcessId::can_be_stopped)
+        .collect();
+    let roots: Vec<u32> = found.iter().map(|orphan| orphan.pid).collect();
+    found.extend(identify_processes(descendants_of(&roots, parents)));
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,5 +442,38 @@ mod tests {
         assert!(survivors.is_empty());
         #[cfg(unix)]
         let _ = survivors;
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn everything_below_an_orphan_is_left_over_but_never_what_is_above_us() {
+        const OWN: u32 = 4_000_001;
+        const BETWEEN: u32 = 4_000_005;
+        let mut running: Vec<std::process::Child> = (0..4).map(|_| sleep_std_command().spawn().unwrap()).collect();
+        let ids = identify_processes(running.iter().map(std::process::Child::id));
+        let [orphan, below, further, other] = ids[..] else { panic!("four children") };
+        let tree = [(orphan.pid, 0), (below.pid, orphan.pid), (further.pid, below.pid), (other.pid, 0)];
+        let with = |more: &[(u32, u32)]| Some(tree.iter().chain(more).copied().collect::<BTreeMap<u32, u32>>());
+        let found = |orphans: &[ProcessId], parents, own| {
+            let mut found: Vec<u32> = leftovers_in(orphans.to_vec(), parents, own).iter().map(|id| id.pid).collect();
+            found.sort_unstable();
+            found
+        };
+        let mut all = vec![orphan.pid, below.pid, further.pid];
+        all.sort_unstable();
+        let reused = ProcessId { pid: orphan.pid, started_at: orphan.started_at.map(|started| started + 1) };
+        let results = [
+            found(&[orphan], with(&[(OWN, 0)]), OWN),
+            found(&[orphan, other], with(&[(OWN, further.pid)]), OWN),
+            found(&[orphan, other], with(&[(OWN, BETWEEN), (BETWEEN, orphan.pid)]), OWN),
+            found(&[reused], with(&[(OWN, 0)]), OWN),
+            found(&[orphan], with(&[]), orphan.pid),
+            found(&[orphan], None, OWN),
+        ];
+        for child in &mut running {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert_eq!(results, [all, vec![other.pid], vec![other.pid], vec![], vec![], vec![]]);
     }
 }
