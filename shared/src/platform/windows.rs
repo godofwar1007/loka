@@ -64,6 +64,17 @@ pub fn home_dir() -> Option<OsString> {
     std::env::home_dir().filter(|home| home.is_absolute()).map(PathBuf::into_os_string)
 }
 
+pub fn child_home(value: OsString) -> Option<PathBuf> {
+    Some(PathBuf::from(value)).filter(|home| home.is_absolute())
+}
+
+pub fn own_env(name: &str) -> Option<String> {
+    if name.eq_ignore_ascii_case(HOME_VAR) {
+        return home_dir()?.into_string().ok();
+    }
+    std::env::var(name).ok()
+}
+
 pub fn check_home() -> std::io::Result<()> {
     home_dir().map(|_| ()).ok_or_else(|| {
         std::io::Error::new(

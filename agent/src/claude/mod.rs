@@ -247,11 +247,11 @@ pub(crate) fn config_dir_from(value: &dyn Fn(&str) -> Option<String>) -> Option<
     value("CLAUDE_CONFIG_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| value(loka_shared::platform::HOME_VAR).filter(|v| !v.is_empty()).map(|home| PathBuf::from(home).join(".claude")))
+        .or_else(|| value(loka_shared::platform::HOME_VAR).filter(|v| !v.is_empty()).and_then(|home| loka_shared::platform::child_home(home.into())).map(|home| home.join(".claude")))
 }
 
 fn user_settings_path() -> Option<PathBuf> {
-    Some(config_dir_from(&|name| std::env::var(name).ok())?.join("settings.json"))
+    Some(config_dir_from(&loka_shared::platform::own_env)?.join("settings.json"))
 }
 
 pub(crate) fn trusted_settings_file(path: &Path) -> bool {
