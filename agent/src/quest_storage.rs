@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use loka_shared::platform::disk_bytes;
 pub(crate) use loka_shared::platform::process::mentions;
-use loka_shared::platform::process::{ProcessId, identify_processes, list_commands, list_commands_with_parent};
+use loka_shared::platform::process::{ProcessId, identify_processes, leftover_trees, list_commands, list_commands_with_parent};
 use loka_shared::run_recording::LOW_DISK_BYTES;
 use tracing::warn;
 use uuid::Uuid;
@@ -424,7 +424,8 @@ pub(crate) async fn quest_run_ended(layout: &Layout, quest: Uuid) {
     let Some(listing) = orphan_listing().await else {
         return;
     };
-    terminate(identify_processes(orphans_under(&listing, &temps, std::process::id())), "its run ended").await;
+    let orphans = identify_processes(orphans_under(&listing, &temps, std::process::id()));
+    terminate(leftover_trees(orphans).await, "its run ended").await;
 }
 
 pub(crate) fn quest_folders(layout: &Layout) -> Vec<QuestFolder> {
