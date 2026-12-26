@@ -38,7 +38,7 @@ pub use unix::{
     write_private_file,
 };
 #[cfg(windows)]
-pub use windows::is_same_file;
+pub use windows::{StopSignals, is_same_file};
 #[cfg(windows)]
 pub use windows::{
     HOME_VAR,
