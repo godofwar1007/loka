@@ -23,6 +23,7 @@ jobs:
       - name: Look
         shell: bash
         run: |
+          set +e +o pipefail
           exe=$(ls -t target/debug/build/loka-agent/*/out/loka_agent-*.exe target/debug/deps/loka_agent-*.exe 2>/dev/null | head -1)
           echo "exe $exe"; where python3; python3 --version
           for i in 1 2 3 4 5 6; do
