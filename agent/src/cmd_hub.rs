@@ -278,6 +278,14 @@ pub const HOST_NOTE: &str = "When a command you need fails only because your san
 pub const HEADLESS_HOST_NOTE: &str = "Pre-approved host commands run outside your sandbox in plain form (program and arguments, joined with &&, optionally starting with cd into your quest folder, with no pipes, redirections, variables, wildcards or ~). Interactive ask_to_run approval is unavailable in this run: if a command is blocked by the sandbox, use an allowed in-sandbox path or finish independent work and note the blocked command in your final report or verdict.";
 
 pub const RULES_NOTE: &str = "Your owner limits which shell commands you may run here. A blocked command fails with a message that starts with Loka blocked this command. When that happens, do not look for another way to run it or wait on interactive terminal input: use an allowed alternative, or finish independent work and record which command you needed and why in your final report's followups.";
+pub const RULES_NOT_STARTED: &str = "Command rules are not enforced on Windows yet, so this run did not start. Remove the rules for this agent or run it on another device.";
+
+pub const RULES_STOPPED: &str = "Command rules are not enforced on Windows yet, so this run was stopped when rules were added. Remove the rules for this agent or run it on another device.";
+
+pub fn rules_unenforced(backend: &str, policy: &loka_shared::command_rules::Policy) -> bool {
+    cfg!(not(unix)) && !policy.is_empty() && loka_shared::command_rules::enforced_for(backend)
+}
+
 pub fn rules_note(backend: &str) -> Option<&'static str> {
     get()?;
     loka_shared::command_rules::enforced_for(backend).then_some(RULES_NOTE)
@@ -621,6 +629,23 @@ mod tests {
         assert!(!enabled() && !is_shell_invocation());
         let dir = std::env::temp_dir().join(format!("loka-hub-off-{}", uuid::Uuid::new_v4().simple()));
         assert!(start(dir.join("hub.sock"), dir.join("shell")).await.is_err() && get().is_none() && !dir.exists());
+    }
+
+    #[test]
+    fn a_run_is_refused_only_for_rules_loka_would_enforce_on_another_system() {
+        let rules = loka_shared::command_rules::Policy { deny: vec![vec!["rm".into()]], ..Default::default() };
+        assert_eq!(rules_unenforced("claude", &rules), cfg!(not(unix)));
+        assert_eq!(rules_unenforced("opencode", &rules), cfg!(not(unix)));
+        assert!(!rules_unenforced("cursor", &rules), "Loka enforces no rules for Cursor anywhere");
+        assert!(!rules_unenforced("claude", &Default::default()));
+        #[cfg(windows)]
+        for text in [RULES_NOT_STARTED, RULES_STOPPED] {
+            for turns in [0, 5] {
+                let end = loka_shared::run_causes::RunEnd { kind: "task", error: Some(text), output: "", turns, timed_out: false };
+                let reason = loka_shared::run_causes::diagnose(&end).reason;
+                assert!(reason.contains("Command rules are not enforced on Windows yet"), "the owner reads why: {reason}");
+            }
+        }
     }
 
     #[test]
