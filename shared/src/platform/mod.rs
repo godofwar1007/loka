@@ -20,6 +20,8 @@ pub use unix::{
     hide_process_memory,
     home_dir,
     host_name,
+    is_own_folder,
+    is_private_owner_file,
     login_shell,
     open_files,
     path_aliases,
@@ -44,6 +46,8 @@ pub use windows::{
     hide_process_memory,
     home_dir,
     host_name,
+    is_own_folder,
+    is_private_owner_file,
     login_shell,
     open_files,
     path_aliases,
@@ -512,6 +516,47 @@ mod tests {
         assert!(!windows::is_our_folder(false, false, &us, &us));
         let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
         assert_eq!(create_dir_with_private_acl(&system).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_folder_we_made_is_our_own_and_a_file_or_a_missing_one_is_not() {
+        let base = std::env::temp_dir().join(format!("loka-own-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir(&base).unwrap();
+        std::fs::write(base.join("file"), "x").unwrap();
+        assert!(is_own_folder(&base));
+        assert!(!is_own_folder(&base.join("file")));
+        assert!(!is_own_folder(&base.join("missing")));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_or_a_folder_of_another_owner_is_not_our_own() {
+        let base = std::env::temp_dir().join(format!("loka-own-{}", Uuid::new_v4().simple()));
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let junction = base.join("junction");
+        let made = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(&junction).arg(&elsewhere).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(is_own_folder(&elsewhere) && !is_own_folder(&junction));
+        std::fs::remove_dir(&junction).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(!is_own_folder(&std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32")));
+
+        let (us, administrators) = (windows::current_user_sid().unwrap(), "S-1-5-32-544");
+        assert!(windows::is_our_owner(&us, &us, false));
+        assert!(windows::is_our_owner(administrators, &us, true));
+        assert!(!windows::is_our_owner(administrators, &us, false), "another administrator could have made it");
+        assert!(!windows::is_our_owner("S-1-5-18", &us, true));
+    }
+
+    #[test]
+    fn a_private_owner_file_is_only_accepted_where_it_can_be_checked() {
+        let path = std::env::temp_dir().join(format!("loka-owner-file-{}", Uuid::new_v4().simple()));
+        write_private_file(&path, b"secret").unwrap();
+        assert_eq!(is_private_owner_file(&std::fs::symlink_metadata(&path).unwrap()), cfg!(unix));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!is_private_owner_file(&std::fs::symlink_metadata(std::env::temp_dir()).unwrap()));
     }
 
     #[test]
