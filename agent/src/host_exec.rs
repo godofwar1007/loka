@@ -473,8 +473,7 @@ fn host_path(roots: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 fn lookup(name: &str, path: &[PathBuf]) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let found = |file: &Path| std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    let found = crate::shell::is_executable_file;
     if name.contains('/') {
         let wanted = std::fs::canonicalize(name).ok()?;
         let bare = Path::new(name).file_name()?.to_str()?;
