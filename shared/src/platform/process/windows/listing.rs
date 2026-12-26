@@ -2,12 +2,13 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{
-    HANDLE, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING, WAIT_OBJECT_0,
+    HANDLE, NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, STATUS_PROCESS_IS_TERMINATING,
+    UNICODE_STRING, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Threading::{PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
 use super::{
-    EXITED_PARENT_DEPTH, NtQueryInformationProcess, open_process_checked, process_start_from_handle, recorded_parent,
+    EXITED_PARENT_DEPTH, NtQueryInformationProcess, WinHandle, open_process_checked, process_start_from_handle, recorded_parent,
     snapshot_parents,
 };
 use crate::platform::process::{ProcessList, ProcessLookup};
@@ -45,7 +46,14 @@ fn text_in(buffer: &[u64], written: usize) -> Option<String> {
     Some(String::from_utf16_lossy(units))
 }
 
-fn command_line(handle: HANDLE) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+enum CommandLine {
+    Text(String),
+    Ending,
+    Unreadable,
+}
+
+fn command_line(handle: HANDLE) -> CommandLine {
     let mut size = 1024usize;
     for _ in 0..COMMAND_LINE_TRIES {
         let mut buffer = vec![0u64; size.div_ceil(8)];
@@ -61,14 +69,18 @@ fn command_line(handle: HANDLE) -> Option<String> {
             )
         };
         if status >= 0 {
-            return text_in(&buffer, needed as usize);
+            return text_in(&buffer, needed as usize).map_or(CommandLine::Unreadable, CommandLine::Text);
         }
         if ![STATUS_INFO_LENGTH_MISMATCH, STATUS_BUFFER_TOO_SMALL, STATUS_BUFFER_OVERFLOW].contains(&status) {
-            return None;
+            return refused(status);
         }
         size = (needed as usize).max(capacity * 2);
     }
-    None
+    CommandLine::Unreadable
+}
+
+fn refused(status: NTSTATUS) -> CommandLine {
+    if status == STATUS_PROCESS_IS_TERMINATING { CommandLine::Ending } else { CommandLine::Unreadable }
 }
 
 fn on_one_line(command: &str) -> String {
@@ -85,7 +97,7 @@ struct Ancestor {
 fn ancestor(pid: u32) -> ProcessLookup<Ancestor> {
     match open_process_checked(pid, PROCESS_SYNCHRONIZE) {
         ProcessLookup::Found(handle) => ProcessLookup::Found(Ancestor {
-            running: unsafe { WaitForSingleObject(handle.0, 0) } != WAIT_OBJECT_0,
+            running: unsafe { WaitForSingleObject(handle.0, 0) } != WAIT_OBJECT_0 && command_line(handle.0) != CommandLine::Ending,
             started_at: process_start_from_handle(handle.0),
             parent: recorded_parent(handle.0),
         }),
@@ -127,11 +139,24 @@ fn shown_parent(
     recorded
 }
 
-fn row(pid: u32, ancestors: &mut BTreeMap<u32, ProcessLookup<Ancestor>>) -> Option<Row> {
+struct Listed {
+    pid: u32,
+    handle: WinHandle,
+    command: String,
+}
+
+fn with_command_line(pid: u32) -> Option<Listed> {
     let ProcessLookup::Found(handle) = open_process_checked(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
         return None;
     };
-    let command = on_one_line(&command_line(handle.0)?);
+    let CommandLine::Text(command) = command_line(handle.0) else {
+        return None;
+    };
+    Some(Listed { pid, handle, command: on_one_line(&command) })
+}
+
+fn row(process: Listed, ancestors: &mut BTreeMap<u32, ProcessLookup<Ancestor>>) -> Option<Row> {
+    let Listed { pid, handle, command } = process;
     let started_at = process_start_from_handle(handle.0);
     let recorded = recorded_parent(handle.0)?;
     let parent = shown_parent(recorded, started_at, std::process::id(), |pid| ancestors.entry(pid).or_insert_with(|| ancestor(pid)).clone());
@@ -139,8 +164,9 @@ fn row(pid: u32, ancestors: &mut BTreeMap<u32, ProcessLookup<Ancestor>>) -> Opti
 }
 
 fn rows() -> Option<Vec<Row>> {
+    let listed: Vec<Listed> = snapshot_parents()?.into_keys().filter_map(with_command_line).collect();
     let mut ancestors = BTreeMap::new();
-    Some(snapshot_parents()?.into_keys().filter_map(|pid| row(pid, &mut ancestors)).collect())
+    Some(listed.into_iter().filter_map(|process| row(process, &mut ancestors)).collect())
 }
 
 fn age(started_at: u64, now: u64) -> String {
@@ -212,9 +238,14 @@ mod tests {
     use super::*;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, PROCESS_TERMINATE, TerminateProcess};
 
     const HELPER: &str = "platform::process::windows::listing::tests::a_helper_process_waits";
     const HELPER_ENV: &str = "LOKA_LISTING_HELPER";
+    const SLOW_HELPER: &str = "platform::process::windows::listing::tests::a_helper_process_that_takes_long_to_close";
+    const SLOW_HELPER_ENV: &str = "LOKA_SLOW_LISTING_HELPER";
+    const HANDLES_TO_CLOSE: usize = 2_000_000;
 
     struct Helper(Child);
 
@@ -338,6 +369,69 @@ mod tests {
         drop(cmd);
         assert_ne!(shown(ping.pid), Some(gone));
         assert_eq!(shown(ping.pid), Some(ORPHAN_PARENT));
+    }
+
+    #[test]
+    #[ignore]
+    fn a_helper_process_that_takes_long_to_close() {
+        let Some(mark) = std::env::var_os(SLOW_HELPER_ENV) else { return };
+        let (own, mut copy) = (unsafe { GetCurrentProcess() }, std::ptr::null_mut());
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        for _ in 0..HANDLES_TO_CLOSE {
+            assert_ne!(unsafe { DuplicateHandle(own, event, own, &mut copy, 0, 0, DUPLICATE_SAME_ACCESS) }, 0);
+        }
+        let _child = helper(&["below", mark.to_str().unwrap()]);
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    fn parents_while_the_middle_one_closes() -> Option<[Option<u32>; 3]> {
+        let mark = format!("loka-{}", uuid::Uuid::new_v4().simple());
+        let mut command = Command::new("cmd.exe");
+        command.args(["/D", "/C"]).arg(std::env::current_exe().unwrap()).args(["--exact", SLOW_HELPER, "--ignored"]);
+        command.env(SLOW_HELPER_ENV, &mark).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let outer = Helper(command.spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let below = loop {
+            if let Some(row) = rows().unwrap().into_iter().find(|row| row.command.contains(&mark)) {
+                break row;
+            }
+            assert!(Instant::now() < deadline, "the helpers did not start in time");
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let _ping = Ping { mark, pid: below.pid };
+        let ProcessLookup::Found(middle) = open_process_checked(below.parent, PROCESS_TERMINATE | PROCESS_SYNCHRONIZE) else {
+            panic!("the middle one runs");
+        };
+        let shown = || {
+            let rows = rows().unwrap();
+            [below.pid, below.parent].map(|pid| rows.iter().find(|row| row.pid == pid).map(|row| row.parent))
+        };
+        assert_eq!(shown(), [Some(below.parent), Some(outer.0.id())]);
+        assert_ne!(unsafe { TerminateProcess(middle.0, 1) }, 0);
+        loop {
+            let seen = (command_line(middle.0) == CommandLine::Ending).then(&shown);
+            if unsafe { WaitForSingleObject(middle.0, 0) } == WAIT_OBJECT_0 {
+                return None;
+            }
+            if let Some([child, closing]) = seen {
+                return Some([child, closing, Some(outer.0.id())]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_program_whose_parent_is_just_closing_belongs_to_the_next_one_above() {
+        let seen = (0..5).find_map(|_| parents_while_the_middle_one_closes());
+        let [child, closing, outer] = seen.expect("the middle one closed before it could be listed");
+        assert_eq!((child, closing), (outer, None));
+    }
+
+    #[test]
+    fn only_the_answer_of_a_closing_process_counts_as_ended() {
+        assert_eq!(refused(0xC000_010A_u32 as i32), CommandLine::Ending);
+        for other in [0xC000_0022_u32, 0xC000_0008, 0xC000_0005, 0xC000_0001] {
+            assert_eq!(refused(other as i32), CommandLine::Unreadable, "{other:#x}");
+        }
     }
 
     #[test]

@@ -77,7 +77,7 @@ jobs:
         run: cargo test -p loka-shared -p loka-api --locked
 
       - name: Test (agent)
-        run: cargo test -p loka-agent --lib --bins --locked
+        run: cargo test -p loka-agent --lib --bins --test runner_program --test mcp_shim_index --locked
 
   frontend:
     name: Frontend (Next.js)
