@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use loka_shared::platform::process::{ProcessId, identify_processes};
+use loka_shared::platform::disk_bytes;
+pub(crate) use loka_shared::platform::process::mentions;
+use loka_shared::platform::process::{ProcessId, identify_processes, list_commands, list_commands_with_parent};
 use loka_shared::run_recording::LOW_DISK_BYTES;
 use tracing::warn;
 use uuid::Uuid;
@@ -215,19 +216,11 @@ pub(crate) fn rebuildable_dirs(folder: &Path) -> Vec<PathBuf> {
 }
 
 pub(crate) async fn process_listing() -> Option<String> {
-    let output = tokio::process::Command::new("ps").args(["-axo", "pid=,command="]).output().await.ok()?;
-    (output.status.success() && !output.stdout.is_empty()).then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    list_commands().await?.into_complete()
 }
 
 pub(crate) fn in_use(listing: &str, dir: &Path) -> bool {
-    let mut dirs = vec![dir.to_string_lossy().into_owned()];
-    if let Ok(real) = std::fs::canonicalize(dir) {
-        let real = real.to_string_lossy().into_owned();
-        if !dirs.contains(&real) {
-            dirs.push(real);
-        }
-    }
-    !pids_under(listing, &dirs, std::process::id()).is_empty()
+    !pids_under(listing, &spellings(dir), std::process::id()).is_empty()
 }
 
 pub(crate) struct Rebuildable {
@@ -333,13 +326,13 @@ pub(crate) fn dir_size(path: &Path) -> u64 {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            total += meta.blocks() * 512;
+            total += disk_bytes(&meta);
             if meta.is_dir() {
                 stack.push(entry.path());
             }
         }
     }
-    total + std::fs::symlink_metadata(path).map(|meta| meta.blocks() * 512).unwrap_or(0)
+    total + std::fs::symlink_metadata(path).map(|meta| disk_bytes(&meta)).unwrap_or(0)
 }
 
 pub(crate) async fn remove_temp_dir(dir: PathBuf) -> Option<u64> {
@@ -358,12 +351,6 @@ pub(crate) async fn remove_temp_dir(dir: PathBuf) -> Option<u64> {
             None
         }
     }
-}
-
-pub(crate) fn mentions(command: &str, dir: &str) -> bool {
-    command.match_indices(dir).any(|(at, _)| {
-        command[at + dir.len()..].chars().next().is_none_or(|next| next == '/' || next == '"' || next == '\'' || next.is_whitespace())
-    })
 }
 
 pub(crate) fn pids_under(listing: &str, dirs: &[String], own: u32) -> Vec<u32> {
@@ -385,12 +372,12 @@ pub(crate) fn alive(pid: u32) -> bool {
 
 fn spellings(dir: &Path) -> Vec<String> {
     let mut dirs = vec![dir.to_string_lossy().into_owned()];
-    if let Ok(real) = std::fs::canonicalize(dir) {
-        for form in [dir.to_path_buf(), real.clone()].iter().flat_map(|known| loka_shared::platform::path_aliases(known)).chain([real]) {
-            let form = form.to_string_lossy().into_owned();
-            if !dirs.contains(&form) {
-                dirs.push(form);
-            }
+    let real = std::fs::canonicalize(dir).ok();
+    let aliases = [Some(dir), real.as_deref()].into_iter().flatten().flat_map(loka_shared::platform::path_aliases);
+    for form in aliases.chain(real.clone()) {
+        let form = form.to_string_lossy().into_owned();
+        if !dirs.contains(&form) {
+            dirs.push(form);
         }
     }
     dirs
@@ -403,10 +390,10 @@ async fn terminate(targets: Vec<ProcessId>, reason: &str) {
 }
 
 pub(crate) async fn stop_processes_in(dir: &Path) {
-    let Ok(output) = tokio::process::Command::new("ps").args(["-axo", "pid=,command="]).output().await else {
+    let Some(listing) = list_commands().await else {
         return;
     };
-    let found = pids_under(&String::from_utf8_lossy(&output.stdout), &spellings(dir), std::process::id());
+    let found = pids_under(&listing.text, &spellings(dir), std::process::id());
     terminate(identify_processes(found), "its folder is being removed").await;
 }
 
@@ -423,8 +410,7 @@ pub(crate) fn orphans_under(listing: &str, dirs: &[String], own: u32) -> Vec<u32
 }
 
 async fn orphan_listing() -> Option<String> {
-    let output = tokio::process::Command::new("ps").args(["axewwo", "pid=,ppid=,command="]).output().await.ok()?;
-    (output.status.success() && !output.stdout.is_empty()).then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    list_commands_with_parent().await?.into_complete()
 }
 
 pub(crate) async fn quest_run_ended(layout: &Layout, quest: Uuid) {
@@ -527,6 +513,21 @@ mod tests {
     fn room_while(quests: &[PathBuf]) -> impl Fn() -> f64 + Send + Sync {
         let apps: Vec<PathBuf> = quests.to_vec();
         move || if apps.iter().all(|app| !app.join("target").exists() && !app.join("node_modules").exists()) { 20.0e9 } else { 1.0e9 }
+    }
+
+    #[test]
+    fn a_deleted_folder_keeps_the_other_forms_of_its_name() {
+        let dir = std::env::temp_dir().join(format!("loka-q-{}", &Uuid::new_v4().simple().to_string()[..12]));
+        std::fs::create_dir(&dir).unwrap();
+        let before = spellings(&dir);
+        std::fs::remove_dir(&dir).unwrap();
+        let after = spellings(&dir);
+        assert_eq!(after[0], dir.to_string_lossy());
+        for form in loka_shared::platform::path_aliases(&dir) {
+            let form = form.to_string_lossy().into_owned();
+            assert!(before.contains(&form) && after.contains(&form), "{form}: {before:?} {after:?}");
+        }
+        assert_eq!(after.len(), 1 + loka_shared::platform::path_aliases(&dir).len(), "{after:?}");
     }
 
     #[tokio::test]

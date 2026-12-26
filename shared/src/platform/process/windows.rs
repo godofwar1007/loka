@@ -1,3 +1,6 @@
+mod listing;
+mod ports;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -7,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
     WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -25,6 +28,12 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::{ProcessId, ProcessLookup, ProcessRoot, Termination};
+
+pub use listing::{
+    CLEANS_UP_WITHOUT_PROCESS_LIST, list_commands, list_commands_with_age, list_commands_with_parent,
+    list_commands_with_parent_blocking, mentions,
+};
+pub use ports::port_listeners;
 
 const EXITED_PARENT_DEPTH: usize = 64;
 
@@ -281,7 +290,7 @@ fn exited_parent(pid: u32) -> Option<u32> {
     }
 }
 
-fn process_parents_blocking() -> Option<BTreeMap<u32, u32>> {
+fn snapshot_parents() -> Option<BTreeMap<u32, u32>> {
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if raw.is_null() || raw == INVALID_HANDLE_VALUE {
         return None;
@@ -301,6 +310,12 @@ fn process_parents_blocking() -> Option<BTreeMap<u32, u32>> {
             break;
         }
     }
+    let ended = std::io::Error::last_os_error().raw_os_error() == Some(ERROR_NO_MORE_FILES as i32);
+    ended.then_some(map)
+}
+
+fn process_parents_blocking() -> Option<BTreeMap<u32, u32>> {
+    let mut map = snapshot_parents()?;
     add_exited_parents(&mut map, exited_parent);
     Some(filter_stale_parent_edges(map, process_start))
 }
@@ -762,7 +777,7 @@ mod tests {
         child.wait().unwrap();
     }
 
-    fn allow_only(child: &std::process::Child, access: &str) {
+    pub(super) fn allow_only(child: &std::process::Child, access: &str) {
         use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Authorization::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -1042,7 +1057,7 @@ mod tests {
         }
     }
 
-    fn git_bash() -> Option<PathBuf> {
+    pub(super) fn git_bash() -> Option<PathBuf> {
         let path = std::env::var_os("PATH")?;
         std::env::split_paths(&path)
             .filter(|dir| dir.join("git.exe").is_file())

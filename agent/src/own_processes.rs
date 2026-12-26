@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use loka_shared::platform::process::{ProcessId, identify_processes};
+use loka_shared::platform::process::{ProcessId, identify_processes, list_commands_with_parent_blocking, port_listeners};
 
 pub const SUBCOMMAND: &str = "stop";
 
@@ -123,20 +122,7 @@ fn targets(args: &[String]) -> Result<Vec<Target>, String> {
 }
 
 fn listing(with_env: bool) -> Option<String> {
-    let flags = if with_env { "axewwo" } else { "axwwo" };
-    let output = Command::new("/bin/ps").args([flags, "pid=,ppid=,command="]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-    (output.status.success() && !output.stdout.is_empty()).then(|| String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-fn listeners(port: u16) -> Vec<u32> {
-    let lsof = ["/usr/sbin/lsof", "/usr/bin/lsof"].into_iter().find(|path| Path::new(path).is_file());
-    let Some(lsof) = lsof else {
-        return Vec::new();
-    };
-    let Ok(output) = Command::new(lsof).args(["-nP", "-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"]).stdin(Stdio::null()).stderr(Stdio::null()).output() else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| line.trim().parse().ok()).collect()
+    list_commands_with_parent_blocking(with_env)?.into_complete()
 }
 
 fn alive(pid: u32) -> bool {
@@ -185,7 +171,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     for target in wanted {
         let (label, pids) = match target {
             Target::Pid(pid) => (format!("process {pid}"), vec![pid]),
-            Target::Port(port) => (format!("port {port}"), listeners(port)),
+            Target::Port(port) => (format!("port {port}"), port_listeners(port)),
         };
         if pids.is_empty() {
             println!("Nothing is running for {label}.");
@@ -221,6 +207,7 @@ fn run(args: &[String]) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Command, Stdio};
 
     const DIR: &str = "/tmp/loka-q-0123456789ab";
 

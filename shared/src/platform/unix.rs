@@ -42,6 +42,10 @@ pub fn disk_space(path: &Path) -> Option<(f64, f64)> {
     Some((stats.f_bavail as f64 * block, stats.f_blocks as f64 * block))
 }
 
+pub fn disk_bytes(meta: &std::fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::blocks(meta) * 512
+}
+
 pub fn raise_open_files() -> Option<u64> {
     let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {

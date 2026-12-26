@@ -36,6 +36,18 @@ pub struct Termination {
     pub still_running: Vec<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessList {
+    pub complete: bool,
+    pub text: String,
+}
+
+impl ProcessList {
+    pub fn into_complete(self) -> Option<String> {
+        (self.complete && !self.text.is_empty()).then_some(self.text)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessRoot {
     pub id: ProcessId,
@@ -70,10 +82,17 @@ use unix::{identify_child, process_start as process_start_to_stop};
 use windows::{identify_child, process_start_to_stop};
 #[cfg(unix)]
 pub use unix::{
+    CLEANS_UP_WITHOUT_PROCESS_LIST,
     ProcessTreeGuard,
     is_process_alive,
+    list_commands,
+    list_commands_with_age,
+    list_commands_with_parent,
+    list_commands_with_parent_blocking,
+    mentions,
     parent_pid_checked,
     physical_memory_bytes,
+    port_listeners,
     process_exe_checked,
     process_parents,
     process_start,
@@ -82,10 +101,17 @@ pub use unix::{
 };
 #[cfg(windows)]
 pub use windows::{
+    CLEANS_UP_WITHOUT_PROCESS_LIST,
     ProcessTreeGuard,
     is_process_alive,
+    list_commands,
+    list_commands_with_age,
+    list_commands_with_parent,
+    list_commands_with_parent_blocking,
+    mentions,
     parent_pid_checked,
     physical_memory_bytes,
+    port_listeners,
     process_exe_checked,
     process_parents,
     process_start,
@@ -229,6 +255,11 @@ mod tests {
         let expected_ppid = parent_pid(me).expect("parent_pid for self");
         let map = process_parents().await.expect("process_parents");
         assert_eq!(map.get(&me), Some(&expected_ppid));
+    }
+
+    #[test]
+    fn only_unix_may_clean_up_without_a_process_list() {
+        assert_eq!(CLEANS_UP_WITHOUT_PROCESS_LIST, cfg!(unix));
     }
 
     #[test]

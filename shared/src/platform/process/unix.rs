@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use super::{ProcessId, ProcessLookup, ProcessRoot, Termination};
+use super::{ProcessId, ProcessList, ProcessLookup, ProcessRoot, Termination};
 
 #[cfg(target_os = "macos")]
 pub fn parent_pid_checked(pid: u32) -> ProcessLookup<u32> {
@@ -160,6 +161,50 @@ pub async fn process_parents() -> Option<BTreeMap<u32, u32>> {
             })
             .collect(),
     )
+}
+
+pub const CLEANS_UP_WITHOUT_PROCESS_LIST: bool = true;
+
+fn process_list(output: Output) -> ProcessList {
+    ProcessList { complete: output.status.success(), text: String::from_utf8_lossy(&output.stdout).into_owned() }
+}
+
+pub async fn list_commands() -> Option<ProcessList> {
+    let output = tokio::process::Command::new("ps").args(["-axo", "pid=,command="]).output().await.ok()?;
+    Some(process_list(output))
+}
+
+pub async fn list_commands_with_age() -> Option<ProcessList> {
+    let output = tokio::process::Command::new("ps").args(["-axo", "pid=,ppid=,etime=,command="]).output().await.ok()?;
+    Some(process_list(output))
+}
+
+pub async fn list_commands_with_parent() -> Option<ProcessList> {
+    let output = tokio::process::Command::new("ps").args(["axewwo", "pid=,ppid=,command="]).output().await.ok()?;
+    Some(process_list(output))
+}
+
+pub fn list_commands_with_parent_blocking(with_env: bool) -> Option<ProcessList> {
+    let flags = if with_env { "axewwo" } else { "axwwo" };
+    let output = Command::new("/bin/ps").args([flags, "pid=,ppid=,command="]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    Some(process_list(output))
+}
+
+pub fn mentions(command: &str, dir: &str) -> bool {
+    command.match_indices(dir).any(|(at, _)| {
+        command[at + dir.len()..].chars().next().is_none_or(|next| next == '/' || next == '"' || next == '\'' || next.is_whitespace())
+    })
+}
+
+pub fn port_listeners(port: u16) -> Vec<u32> {
+    let lsof = ["/usr/sbin/lsof", "/usr/bin/lsof"].into_iter().find(|path| Path::new(path).is_file());
+    let Some(lsof) = lsof else {
+        return Vec::new();
+    };
+    let Ok(output) = Command::new(lsof).args(["-nP", "-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"]).stdin(Stdio::null()).stderr(Stdio::null()).output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| line.trim().parse().ok()).collect()
 }
 
 pub fn is_process_alive(pid: u32) -> bool {

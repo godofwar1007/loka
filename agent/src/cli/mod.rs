@@ -1321,15 +1321,11 @@ fn elapsed_secs(etime: &str) -> Option<u64> {
 }
 
 pub async fn kill_recent_descendants(root: ProcessRoot, within: Duration, skip: &[&str]) {
-    let Ok(output) = tokio::process::Command::new("ps")
-        .args(["-axo", "pid=,ppid=,etime=,command="])
-        .output()
-        .await
-    else {
+    let Some(listing) = loka_shared::platform::process::list_commands_with_age().await else {
         return;
     };
     let mut rows = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in listing.text.lines() {
         let mut fields = line.split_whitespace();
         let (Some(pid), Some(parent), Some(etime)) = (fields.next(), fields.next(), fields.next()) else {
             continue;
@@ -1342,7 +1338,6 @@ pub async fn kill_recent_descendants(root: ProcessRoot, within: Duration, skip: 
     if !root.id.can_be_stopped() {
         return;
     }
-    let started = identify_processes(rows.iter().map(|row| row.0));
     let root = root.id.pid;
     let mut tree = vec![root];
     let mut index = 0;
@@ -1351,6 +1346,7 @@ pub async fn kill_recent_descendants(root: ProcessRoot, within: Duration, skip: 
         tree.extend(rows.iter().filter(|row| row.1 == parent).map(|row| row.0));
         index += 1;
     }
+    let started = identify_processes(tree.iter().copied().filter(|pid| *pid != root));
     let recent: Vec<u32> = rows
         .iter()
         .filter(|row| row.0 != root && tree.contains(&row.0))
@@ -3136,6 +3132,22 @@ mod tests {
         loka_shared::platform::process::terminate_checked_blocking(&[grandchild], std::time::Duration::from_millis(100));
         assert!(ended.is_ok(), "the child was stopped");
         assert!(!left, "the grandchild was stopped");
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_command_stops_but_its_server_and_skipped_or_older_programs_stay() {
+        let within = std::time::Duration::from_secs(20);
+        for (within, skip, stops) in [(within, "no such program", true), (within, "sleep 30", false), (std::time::Duration::ZERO, "no such program", false)] {
+            let (mut server, command) = child_with_grandchild().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            super::kill_recent_descendants(super::ProcessRoot::of(&server).unwrap(), within, &[skip]).await;
+            let left = loka_shared::platform::process::is_process_alive(command.pid) && command.still_matches();
+            let server_exited_by_signal = server.try_wait().unwrap().is_some_and(|status| !status.success());
+            let _ = server.kill().await;
+            loka_shared::platform::process::terminate_checked_blocking(&[command], std::time::Duration::from_millis(100));
+            assert_eq!(left, !stops, "within {within:?}, skipping {skip}");
+            assert!(!server_exited_by_signal, "the server itself is never stopped");
+        }
     }
 
     #[tokio::test]

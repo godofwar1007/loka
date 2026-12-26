@@ -13,6 +13,7 @@ pub use unix::{
     account_shell,
     check_home,
     create_dir_with_private_acl,
+    disk_bytes,
     disk_space,
     env_name_starts_with,
     hide_process_memory,
@@ -35,6 +36,7 @@ pub use windows::{
     account_shell,
     check_home,
     create_dir_with_private_acl,
+    disk_bytes,
     disk_space,
     env_name_starts_with,
     hide_process_memory,
@@ -55,6 +57,20 @@ mod tests {
     use super::*;
     use std::path::Path;
     use uuid::Uuid;
+
+    #[test]
+    fn disk_bytes_counts_what_a_file_holds() {
+        let dir = std::env::temp_dir().join(format!("loka-bytes-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("big.bin"), vec![1u8; 2_000_000]).unwrap();
+        std::fs::write(dir.join("empty"), b"").unwrap();
+        let bytes = |path: &Path| disk_bytes(&std::fs::symlink_metadata(path).unwrap());
+        let (big, empty, folder) = (bytes(&dir.join("big.bin")), bytes(&dir.join("empty")), bytes(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!((2_000_000..2_200_000).contains(&big), "{big}");
+        assert_eq!(empty, 0);
+        assert!(folder < 200_000, "{folder}");
+    }
 
     #[test]
     fn disk_space_reports_dirs_files_canonical_paths_and_rejects_missing() {
@@ -311,9 +327,10 @@ mod tests {
         assert!(!has(&forms, dir.to_str().unwrap()), "the given form is not repeated: {forms:?}");
         for form in &forms {
             let text = form.to_str().unwrap();
-            let native = match text.strip_prefix('/') {
-                Some(rest) => format!("{}:{}", &rest[..1], &rest[1..]),
-                None => text.to_string(),
+            let native = match (text.strip_prefix("/tmp/"), text.strip_prefix('/')) {
+                (Some(rest), _) => format!(r"{}\{rest}", std::env::temp_dir().display()),
+                (_, Some(rest)) => format!("{}:{}", &rest[..1], &rest[1..]),
+                _ => text.to_string(),
             };
             assert_eq!(std::fs::canonicalize(&native).unwrap(), dir, "{text} names another folder");
         }
@@ -331,10 +348,70 @@ mod tests {
                 assert!(has(&missing, &format!(r"{short}\not there yet.sock")), "{missing:?}");
                 let back = path_aliases(Path::new(short));
                 assert!(has(&back, &bash(short)), "{back:?}");
+                let deleted = path_aliases(&Path::new(short).join("deleted"));
+                let long = format!(r"{long}\deleted");
+                assert!(has(&deleted, &long) && has(&deleted, &bash(&long)), "{deleted:?}");
             }
             None => eprintln!("skipped: this drive makes no 8.3 names"),
         }
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn alias_child() {
+        for form in path_aliases(Path::new(&std::env::var_os("LOKA_ALIAS_OF").unwrap())) {
+            println!("form={}", form.display());
+        }
+    }
+
+    #[cfg(windows)]
+    fn aliases_seen_with_temp(dir: &Path, temp: &Path) -> Vec<String> {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "platform::tests::alias_child", "--ignored", "--nocapture"]).env("LOKA_ALIAS_OF", dir);
+        for name in ["TEMP", "TMP", "TMPDIR"] {
+            child.env(name, temp);
+        }
+        let output = child.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().lines().filter_map(|line| Some(line.split_once("form=")?.1.to_string())).collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_in_the_temp_folder_is_known_by_the_tmp_form_of_git_bash() {
+        let id = Uuid::new_v4().simple().to_string();
+        let usual = Path::new(&std::env::var_os("LOCALAPPDATA").unwrap()).join("Temp");
+        let quest = usual.join(format!("loka-q-{}", &id[..12]));
+        let chosen = usual.join(format!("loka chosen temp {id}"));
+        let inside = chosen.join("Some Quest").join("sub");
+        std::fs::create_dir(&quest).unwrap();
+        std::fs::create_dir_all(&inside).unwrap();
+        let has = |forms: &[String], wanted: &str| forms.iter().any(|form| form == wanted);
+
+        let in_the_quest = aliases_seen_with_temp(&quest, &quest);
+        assert!(has(&in_the_quest, &format!("/tmp/loka-q-{}", &id[..12])), "a quest has itself as its temp folder: {in_the_quest:?}");
+        assert!(!has(&in_the_quest, "/tmp"), "{in_the_quest:?}");
+
+        let shouted = std::path::PathBuf::from(chosen.to_str().unwrap().to_uppercase());
+        let short_form = |dir: &Path| path_aliases(dir).into_iter().find(|form| form.to_str().unwrap().contains(":\\") && !form.to_str().unwrap().contains(' '));
+        let short = short_form(&chosen);
+        if let Some(inside) = short_form(&inside) {
+            let forms = aliases_seen_with_temp(&inside, &chosen);
+            assert!(has(&forms, "/tmp/Some Quest/sub"), "{}: {forms:?}", inside.display());
+        }
+        if short.is_none() {
+            eprintln!("skipped the short form: this drive makes no 8.3 names");
+        }
+        for temp in [chosen.clone(), shouted].into_iter().chain(short) {
+            let forms = aliases_seen_with_temp(&inside, &temp);
+            assert!(has(&forms, "/tmp/Some Quest/sub"), "{}: {forms:?}", temp.display());
+            let above = aliases_seen_with_temp(&usual, &temp);
+            assert!(above.iter().all(|form| !form.starts_with("/tmp")), "{}: {above:?}", temp.display());
+        }
+        std::fs::remove_dir(&quest).unwrap();
+        std::fs::remove_dir_all(&chosen).unwrap();
     }
 
     #[cfg(windows)]
