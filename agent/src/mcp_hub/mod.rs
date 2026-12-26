@@ -768,7 +768,6 @@ impl Hub {
             if message.get("method").and_then(Value::as_str) == Some("initialize") {
                 init = message.get("params").cloned().unwrap_or_default();
             }
-            eprintln!("diag {:?} {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 1000000, format!("hub got from client {message}"));
             let request_id = message.get("method").and(message.get("id")).filter(|id| !id.is_null()).cloned();
             let instance = match self.reg_for_pid(pid).await {
                 Some(reg) => self.instance_for(reg, &name, client).await,
@@ -867,7 +866,6 @@ async fn spawn(key: String, spec: Arc<Spec>, dir: &Path, uid: Option<JobUid>) ->
     })
     .await?;
     let pid = child.id();
-    eprintln!("diag {:?} {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 1000000, format!("hub started server {pid:?}"));
     let root = cli::ProcessRoot::of(&child);
     let mut stdin = child.stdin.take().context("MCP server has no stdin")?;
     let stdout = child.stdout.take().context("MCP server has no stdout")?;
@@ -900,7 +898,7 @@ async fn spawn(key: String, spec: Arc<Spec>, dir: &Path, uid: Option<JobUid>) ->
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                eprintln!("diag {:?} {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 1000000, format!("server stderr {line}"));
+                debug!(server = %name, line = %secrets.clip(&line, 500), "MCP server stderr");
             }
         });
     }
@@ -915,7 +913,6 @@ async fn spawn(key: String, spec: Arc<Spec>, dir: &Path, uid: Option<JobUid>) ->
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
-            eprintln!("diag {:?} {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 1000000, format!("hub got from server {}", buffer.trim()));
             let Ok(message) = serde_json::from_str::<Value>(buffer.trim()) else {
                 continue;
             };

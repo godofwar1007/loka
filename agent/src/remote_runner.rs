@@ -4042,7 +4042,6 @@ const MAX_MCP_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
 
 async fn relay_mcp(api: &Arc<dyn RunnerTransport>, stream: IpcStream) -> Result<()> {
     let pid = stream.peer_cred()?.pid().context("runner MCP peer has no pid")?;
-    eprintln!("diag {:?} {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 1000000, format!("server accepted {pid}"));
     let mut lease = None;
     for attempt in 0..10 {
         if let Some(found) = lease_for_process(pid as u32).await {
@@ -4053,7 +4052,6 @@ async fn relay_mcp(api: &Arc<dyn RunnerTransport>, stream: IpcStream) -> Result<
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     }
-    eprintln!("diag {:?} {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 1000000, format!("server found lease {}", lease.is_some()));
     let (lease_id, token, roots, delivery) = lease.context("runner MCP peer is not part of a running job")?;
     let (reader, mut writer) = stream.into_split();
     let mut line = String::new();
@@ -4062,7 +4060,6 @@ async fn relay_mcp(api: &Arc<dyn RunnerTransport>, stream: IpcStream) -> Result<
         bail!("runner MCP request is larger than {MAX_MCP_REQUEST_BYTES} bytes");
     }
     let mut request: Value = serde_json::from_str(&line)?;
-    eprintln!("diag {:?} {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 1000000, format!("server read request {request}"));
     delivery.stamp(&mut request);
     crate::world::tool_catalog::unwrap_use_tool(&mut request);
     if media::wants_upload(&request) {
@@ -4099,7 +4096,6 @@ async fn relay_mcp(api: &Arc<dyn RunnerTransport>, stream: IpcStream) -> Result<
             ensure_success(status, "runner MCP")?;
         }
         McpReply::Body(body) => {
-            eprintln!("diag {:?} {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 1000000, "server has the answer");
             if !fresh_uploads.is_empty() && media::mcp_call_failed(&body) {
                 media::rollback_fresh(api.as_ref(), lease_id, &token, &fresh_uploads).await;
             }
@@ -4406,7 +4402,6 @@ async fn forward_mcp_request(socket: &Path, request: &Value) -> Result<Option<Ve
     let mut stream = IpcStream::connect(socket)
         .await
         .context("runner MCP socket is gone")?;
-    eprintln!("diag {:?} {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 1000000, "client connected");
     stream.write_all(format!("{request}\n").as_bytes()).await?;
     let mut body = Vec::new();
     stream.read_to_end(&mut body).await?;
