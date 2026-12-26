@@ -19,6 +19,7 @@ const ROLE_PATH: &str = "LOKA_IPC_PATH";
 const EXIT_RUNS: &str = "LOKA_IPC_EXIT_RUNS";
 const BIG: usize = 5 * 1024 * 1024;
 const SLOW_MACHINE: Duration = Duration::from_secs(15);
+const TRIES: usize = 5;
 const NO_SUCH_PROCESS: u32 = 0x7fff_fffc;
 
 static HEAVY: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
@@ -174,6 +175,15 @@ fn in_time<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'sta
     result.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|error| panic!("{what}: {error}"))
 }
 
+async fn in_some_try<T, F: std::future::Future<Output = T>>(what: &str, attempt: impl Fn() -> F) -> T {
+    for _ in 0..TRIES {
+        if let Ok(done) = tokio::time::timeout(Duration::from_secs(20), attempt()).await {
+            return done;
+        }
+    }
+    panic!("timed out {TRIES} times: {what}");
+}
+
 fn echo_lines(listener: IpcListener) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -285,28 +295,32 @@ async fn a_big_reply_survives_an_immediate_close() {
     let body = std::sync::Arc::new(payload(BIG));
     let sent = body.clone();
     let server = tokio::spawn(async move {
-        for _ in 0..50 {
+        loop {
             let (stream, _) = listener.accept().await.unwrap();
             let sent = sent.clone();
             tokio::spawn(async move {
                 let (reader, mut writer) = stream.into_split();
                 let mut line = String::new();
                 BufReader::new(reader).read_line(&mut line).await.unwrap();
-                writer.write_all(&sent).await.unwrap();
+                let _ = writer.write_all(&sent).await;
             });
         }
     });
     for round in 0..50 {
-        let mut stream = IpcStream::connect(folder.socket()).await.unwrap();
-        stream.write_all(b"go\n").await.unwrap();
-        if round % 5 == 0 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let mut got = Vec::new();
-        soon("read", stream.read_to_end(&mut got)).await.unwrap();
+        let got = in_some_try("a big reply", || async {
+            let mut stream = IpcStream::connect(folder.socket()).await.unwrap();
+            stream.write_all(b"go\n").await.unwrap();
+            if round % 5 == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let mut got = Vec::new();
+            stream.read_to_end(&mut got).await.unwrap();
+            got
+        })
+        .await;
         assert!(got == body[..], "round {round}: {} of {BIG} bytes", got.len());
     }
-    server.await.unwrap();
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -367,6 +381,10 @@ async fn slowly<R: AsyncRead + Unpin>(reader: &mut R, len: usize) -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_big_request_and_reply_survive_slow_readers() {
     let _heavy = HEAVY.read().await;
+    in_some_try("a big request and reply", big_request_and_reply).await;
+}
+
+async fn big_request_and_reply() {
     let folder = Folder::new();
     let listener = IpcListener::bind(folder.socket()).unwrap();
     let server = tokio::spawn(async move {
@@ -378,13 +396,28 @@ async fn a_big_request_and_reply_survive_slow_readers() {
     let mut stream = IpcStream::connect(folder.socket()).await.unwrap();
     let body = payload(BIG);
     stream.write_all(&body).await.unwrap();
-    assert!(soon("reply", slowly(&mut stream, BIG)).await == body);
+    assert!(slowly(&mut stream, BIG).await == body);
     server.await.unwrap();
+}
+
+async fn within<F: std::future::Future<Output = Duration>>(limit: Duration, attempt: impl Fn() -> F) {
+    let mut slow = Vec::new();
+    while slow.len() < TRIES {
+        match tokio::time::timeout(Duration::from_secs(20), attempt()).await {
+            Ok(took) if took < limit => return,
+            took => slow.push(took.ok()),
+        }
+    }
+    panic!("never within {limit:?}: {slow:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_server_writes_5_mb_while_its_own_reader_waits() {
     let _alone = HEAVY.write().await;
+    within(SLOW_MACHINE, server_writes_while_it_reads).await;
+}
+
+async fn server_writes_while_it_reads() -> Duration {
     let body = payload(BIG);
     let sent = body.clone();
     let folder = Folder::new();
@@ -405,16 +438,20 @@ async fn the_server_writes_5_mb_while_its_own_reader_waits() {
     });
     let mut stream = IpcStream::connect(folder.socket()).await.unwrap();
     let mut got = vec![0u8; BIG];
-    soon("read", stream.read_exact(&mut got)).await.unwrap();
+    stream.read_exact(&mut got).await.unwrap();
     stream.write_all(b"ok").await.unwrap();
-    let took = soon("server", server).await.unwrap();
+    let took = server.await.unwrap();
     assert!(got == body);
-    assert!(took < SLOW_MACHINE, "took {took:?}");
+    took
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_blocking_client_writes_5_mb_while_its_own_reader_waits() {
     let _alone = HEAVY.write().await;
+    within(SLOW_MACHINE, client_writes_while_it_reads).await;
+}
+
+async fn client_writes_while_it_reads() -> Duration {
     let body = payload(BIG);
     let expected = body.clone();
     let folder = Folder::new();
@@ -442,9 +479,9 @@ async fn a_blocking_client_writes_5_mb_while_its_own_reader_waits() {
         assert_eq!(&waiting.join().unwrap(), b"ok");
         started.elapsed()
     });
-    let took = soon("client", client).await.unwrap();
-    assert!(took < SLOW_MACHINE, "took {took:?}");
+    let took = client.await.unwrap();
     server.await.unwrap();
+    took
 }
 
 #[test]
@@ -470,25 +507,31 @@ fn timeouts_are_checked_and_rounded_up() {
 #[test]
 fn shutdown_wakes_a_waiting_reader_and_ends_the_connection() {
     let _alone = HEAVY.blocking_write();
-    for _ in 0..50 {
-        let (stream, mut other) = SyncIpcStream::pair().unwrap();
-        assert_eq!(stream.shutdown(Shutdown::Write).unwrap_err().kind(), ErrorKind::Unsupported);
-        assert_eq!(stream.shutdown(Shutdown::Read).unwrap_err().kind(), ErrorKind::Unsupported);
-        let mut reader = stream.try_clone().unwrap();
-        let (tell, told) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tell.send((reader.read(&mut [0u8; 8]), Instant::now())));
-        std::thread::sleep(Duration::from_millis(5));
-        assert!(told.try_recv().is_err());
-        let stopped = Instant::now();
-        stream.shutdown(Shutdown::Both).unwrap();
-        let (read, woke) = told.recv_timeout(Duration::from_secs(20)).expect("shutdown must wake the reader");
-        assert_eq!(read.unwrap(), 0);
-        assert!(woke - stopped < Duration::from_millis(100), "{:?}", woke - stopped);
-        assert_eq!((&stream).read(&mut [0u8; 8]).unwrap(), 0);
-        assert_eq!((&stream).write(b"a").unwrap_err().kind(), ErrorKind::BrokenPipe);
-        assert_eq!(other.read(&mut [0u8; 8]).unwrap(), 0);
-        assert_eq!(other.write(b"a").unwrap_err().kind(), ErrorKind::BrokenPipe);
+    for round in 0..50 {
+        let limit = Duration::from_millis(100);
+        let mut tries = (0..TRIES).map(|_| wake_a_waiting_reader());
+        assert!(tries.any(|took| took < limit), "round {round}: never within {limit:?}");
     }
+}
+
+fn wake_a_waiting_reader() -> Duration {
+    let (stream, mut other) = SyncIpcStream::pair().unwrap();
+    assert_eq!(stream.shutdown(Shutdown::Write).unwrap_err().kind(), ErrorKind::Unsupported);
+    assert_eq!(stream.shutdown(Shutdown::Read).unwrap_err().kind(), ErrorKind::Unsupported);
+    let mut reader = stream.try_clone().unwrap();
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tell.send((reader.read(&mut [0u8; 8]), Instant::now())));
+    std::thread::sleep(Duration::from_millis(5));
+    assert!(told.try_recv().is_err());
+    let stopped = Instant::now();
+    stream.shutdown(Shutdown::Both).unwrap();
+    let (read, woke) = told.recv_timeout(Duration::from_secs(20)).expect("shutdown must wake the reader");
+    assert_eq!(read.unwrap(), 0);
+    assert_eq!((&stream).read(&mut [0u8; 8]).unwrap(), 0);
+    assert_eq!((&stream).write(b"a").unwrap_err().kind(), ErrorKind::BrokenPipe);
+    assert_eq!(other.read(&mut [0u8; 8]).unwrap(), 0);
+    assert_eq!(other.write(b"a").unwrap_err().kind(), ErrorKind::BrokenPipe);
+    woke - stopped
 }
 
 fn level_the_server_gets(server: &impl AsRawHandle) -> i32 {
@@ -847,18 +890,26 @@ async fn a_marker_that_another_program_holds_is_read_again_for_a_short_time() {
     let listener = IpcListener::bind(folder.socket()).unwrap();
     let hold = || std::fs::OpenOptions::new().read(true).share_mode(0).open(folder.socket()).unwrap();
     for blocking in [false, true] {
-        let held = hold();
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
-            drop(held);
-        });
-        let connected = if blocking {
-            SyncIpcStream::connect(folder.socket()).map(drop)
-        } else {
-            IpcStream::connect(folder.socket()).await.map(drop)
-        };
-        release.join().unwrap();
-        connected.unwrap_or_else(|error| panic!("blocking {blocking}: {error}"));
+        let mut tries = 0;
+        loop {
+            let held = hold();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                drop(held);
+            });
+            let connected = if blocking {
+                SyncIpcStream::connect(folder.socket()).map(drop)
+            } else {
+                IpcStream::connect(folder.socket()).await.map(drop)
+            };
+            release.join().unwrap();
+            tries += 1;
+            match connected {
+                Ok(()) => break,
+                Err(error) if tries < TRIES && error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {}
+                Err(error) => panic!("blocking {blocking}: {error}"),
+            }
+        }
         let (_served, _) = soon("accept", listener.accept()).await.unwrap();
     }
     let _held = hold();

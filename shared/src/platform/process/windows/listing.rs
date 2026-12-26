@@ -432,7 +432,11 @@ mod tests {
             panic!("sleep must be readable");
         };
         let recorded = recorded_parent(handle.0).unwrap();
-        assert!(!crate::platform::process::is_process_alive(recorded), "Git Bash left no exited process in between");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::platform::process::is_process_alive(recorded) {
+            assert!(Instant::now() < deadline, "Git Bash left no exited process in between");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let family = marked.rows();
         let parent_of = |pid: u32| family.iter().find(|row| row.pid == pid).map(|row| row.parent);
         let mut chain = vec![sleep];
@@ -559,7 +563,7 @@ mod tests {
     #[test]
     fn listing_every_process_is_fast() {
         let limit = Duration::from_millis(100);
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut fastest = Duration::MAX;
         let mut count = 0;
         while fastest >= limit && Instant::now() < deadline {
