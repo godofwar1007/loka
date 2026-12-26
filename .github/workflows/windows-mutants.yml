@@ -1,0 +1,26 @@
+name: Windows protections
+
+on:
+  push:
+    branches: ["ci/windows-mutants"]
+
+concurrency:
+  group: windows-mutants-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  undo:
+    name: Undo each protection ${{ matrix.shard }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: python .github/mutants.py ${{ matrix.shard }} 6
+        env:
+          PYTHONIOENCODING: utf-8
