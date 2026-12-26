@@ -1,0 +1,52 @@
+name: Windows control
+
+on:
+  push:
+    branches: ["ci/windows-control"]
+
+concurrency:
+  group: windows-agent-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repeat-windows:
+    name: Older tests, 3 copies side by side (${{ matrix.part }})
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: repeat
+      - name: Build
+        shell: bash
+        run: |
+          cargo test -p loka-agent --bin loka-agent --test runner_program --locked --no-run 2>&1 | tee build.txt
+          test "${PIPESTATUS[0]}" = 0
+      - name: Repeat
+        shell: bash
+        run: |
+          pick() { grep -a "$1" build.txt | sed 's/.*(\(.*\)).*/\1/;s#\\#/#g'; }
+          top=$PWD
+          e="$top/$(pick 'unittests src.main.rs')"; p="$top/$(pick 'runner_program.rs')"
+          ls -l "$e" "$p"
+          cd agent
+          worker() {
+            good=0; bad=0
+            for i in $(seq 40); do
+              f="$top/w$1.txt"; ok=1
+              timeout 180 "$e" windows_tests together_tests hub_end_to_end outbox::tests on_windows rules_that no_rules_or a_run_is_refused a_run_stopped a_run_with_rules only_runs_with agents_md_is a_link_left an_agents_md swept a_stranger full_path test_env kill_process_trees an_interrupted > "$f" 2>&1 || { ok=0; echo "BAD copy $1 round $i exit $?"; grep -aE 'FAILED|panicked|assertion|left:|right:' -A2 "$f" | head -40; }
+              if [ "$1" = 1 ]; then timeout 180 "$p" > "$f" 2>&1 || { ok=0; echo "BAD program round $i"; grep -aE 'FAILED|panicked' -A5 "$f" | head -40; }; fi
+              if [ $ok = 1 ]; then good=$((good+1)); else bad=$((bad+1)); fi
+            done
+            echo "copy $1: $good good, $bad bad"; echo $bad > "$top/bad$1"
+          }
+          worker 1 & worker 2 & worker 3 & wait
+          grep -ah '^test result' "$top"/w2.txt
+          test "$(cat "$top"/bad? | paste -sd+ | bc 2>/dev/null || cat "$top"/bad? | awk '{s+=$1} END {print s}')" = 0
+
