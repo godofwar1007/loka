@@ -55,9 +55,9 @@ jobs:
       - name: Agent tests
         if: ${{ !cancelled() }}
         run: cargo test -p loka-agent --lib --bins --locked --no-fail-fast
-      - name: Agent shim test
+      - name: Agent program tests
         if: ${{ !cancelled() }}
-        run: cargo test -p loka-agent --test mcp_shim_index --locked
+        run: cargo test -p loka-agent --test mcp_shim_index --test runner_program --locked --no-fail-fast
 
   tests-linux:
     name: Tests on Linux
@@ -72,6 +72,6 @@ jobs:
       - name: Agent tests
         if: ${{ !cancelled() }}
         run: cargo test -p loka-agent --lib --bins --locked --no-fail-fast
-      - name: Agent shim test
+      - name: Agent program tests
         if: ${{ !cancelled() }}
-        run: cargo test -p loka-agent --test mcp_shim_index --locked
+        run: cargo test -p loka-agent --test mcp_shim_index --test runner_program --locked --no-fail-fast

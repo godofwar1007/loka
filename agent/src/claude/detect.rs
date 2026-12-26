@@ -823,6 +823,16 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(windows)]
+    #[test]
+    fn a_home_that_is_no_full_path_is_no_home() {
+        for (home, found) in [("relative", false), (r"C:\Users\Ana", true)] {
+            let env = |name: &str| (name == loka_shared::platform::HOME_VAR).then(|| home.to_string());
+            assert_eq!(super::super::config_dir_from(&env).is_some(), found, "{home}");
+            assert_eq!(!search_dirs(&env).is_empty(), found, "{home}");
+        }
+    }
+
     #[test]
     fn finds_claude_outside_a_gui_path_and_puts_its_dir_first() {
         use std::os::unix::fs::PermissionsExt;

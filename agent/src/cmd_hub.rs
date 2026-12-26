@@ -624,6 +624,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_run_is_refused_only_for_rules_loka_would_enforce_on_another_system() {
+        let rules = loka_shared::command_rules::Policy { deny: vec![vec!["rm".into()]], ..Default::default() };
+        assert_eq!(rules_unenforced("claude", &rules), cfg!(not(unix)));
+        assert_eq!(rules_unenforced("opencode", &rules), cfg!(not(unix)));
+        assert!(!rules_unenforced("cursor", &rules), "Loka enforces no rules for Cursor anywhere");
+        assert!(!rules_unenforced("claude", &Default::default()));
+        #[cfg(windows)]
+        for text in [RULES_NOT_STARTED, RULES_STOPPED] {
+            for turns in [0, 5] {
+                let end = loka_shared::run_causes::RunEnd { kind: "task", error: Some(text), output: "", turns, timed_out: false };
+                let reason = loka_shared::run_causes::diagnose(&end).reason;
+                assert!(reason.contains("Command rules are not enforced on Windows yet"), "the owner reads why: {reason}");
+            }
+        }
+    }
+
+    #[test]
     fn finds_placeholders_inside_text() {
         let mut found = Vec::new();
         placeholders_in("Bearer loka-secret-abc123 and loka-secret-ffff, loka-secret-abc123", &mut found);

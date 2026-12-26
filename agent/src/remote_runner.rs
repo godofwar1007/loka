@@ -6937,6 +6937,7 @@ providers:
                 lease_id: Uuid::new_v4(),
                 job_kind: "task".into(),
                 keys_version: None,
+                ruled_cli: None,
                 timeout_secs: 600,
                 interval: Duration::from_millis(40),
                 immediate_first_beat: true,

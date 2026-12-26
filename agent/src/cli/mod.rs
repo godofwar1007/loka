@@ -2686,6 +2686,22 @@ mod environment_tests {
     }
 
     #[test]
+    fn leftover_secret_files_are_swept_where_they_are_written() {
+        let dir = super::secret_temp_dir().unwrap();
+        let (left, other) = (dir.join(format!("loka-claude-mcp-{}.json", uuid::Uuid::new_v4())), dir.join(format!("kept-{}.json", uuid::Uuid::new_v4())));
+        for file in [&left, &other] {
+            std::fs::write(file, "{}").unwrap();
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(300 * 24 * 3600);
+            std::fs::File::options().write(true).open(file).unwrap().set_modified(old).unwrap();
+        }
+        super::sweep_stale_run_files(std::time::Duration::from_secs(200 * 24 * 3600));
+        let (swept, kept) = (!left.exists(), other.exists());
+        std::fs::remove_file(&other).unwrap();
+        assert!(swept && kept, "swept {swept}, kept {kept}");
+        assert_eq!(dir != std::env::temp_dir(), cfg!(windows), "{}", dir.display());
+    }
+
+    #[test]
     fn a_folder_someone_else_made_never_becomes_a_private_temp_dir() {
         let base = std::env::temp_dir().join(format!("private-dir-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&base).unwrap();
