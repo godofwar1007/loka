@@ -9,6 +9,7 @@ mod windows;
 pub use unix::{
     HOME_VAR,
     HOST_ENV,
+    RESERVED_ENV,
     SHORT_SOCKET_PATHS,
     account_shell,
     check_home,
@@ -40,6 +41,7 @@ pub use windows::is_same_file;
 pub use windows::{
     HOME_VAR,
     HOST_ENV,
+    RESERVED_ENV,
     SHORT_SOCKET_PATHS,
     account_shell,
     check_home,
