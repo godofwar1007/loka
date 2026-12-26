@@ -38,6 +38,8 @@ pub use unix::{
     write_private_file,
 };
 #[cfg(windows)]
+pub use windows::StopSignals;
+#[cfg(windows)]
 pub use windows::{
     HOME_VAR,
     HOST_ENV,
