@@ -50,14 +50,36 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Agent tests
+        run: cargo test -p loka-agent --lib --bins --locked --no-fail-fast
+      - name: Time one tool call
+        if: ${{ !cancelled() }}
+        run: cargo test -p loka-agent --bin loka-agent --locked how_long_one_tool_call_takes -- --ignored --nocapture
+
+  tests-windows-rest:
+    name: Shared and program tests on Windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Shared tests
         run: cargo test -p loka-shared --locked --no-fail-fast
-      - name: Agent tests
-        if: ${{ !cancelled() }}
-        run: cargo test -p loka-agent --lib --bins --locked --no-fail-fast
       - name: Agent program tests
         if: ${{ !cancelled() }}
         run: cargo test -p loka-agent --test mcp_shim_index --test runner_program --locked --no-fail-fast
+
+  house-rules:
+    name: House rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test frontend/lib/house-rules.test.mjs
 
   tests-linux:
     name: Tests on Linux
