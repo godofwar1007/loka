@@ -664,6 +664,16 @@ pub(crate) fn is_our_folder(is_dir: bool, is_link: bool, owner: &str, us: &str) 
     is_dir && !is_link && owner == us
 }
 
+pub fn private_files_dir(shared: PathBuf) -> std::io::Result<PathBuf> {
+    let dir = shared.join("loka-private");
+    create_dir_with_private_acl(&dir)?;
+    Ok(dir)
+}
+
+pub fn git_credentials_dir() -> std::io::Result<PathBuf> {
+    private_files_dir(std::env::temp_dir())
+}
+
 pub fn is_own_folder(dir: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
 
@@ -710,6 +720,10 @@ fn is_elevated() -> std::io::Result<bool> {
 
 pub fn is_private_owner_file(_meta: &std::fs::Metadata) -> bool {
     false
+}
+
+pub fn shell_path(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\\', "/").replace('\'', r"'\''"))
 }
 
 pub fn exec(_command: &mut std::process::Command) -> std::io::Error {

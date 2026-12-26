@@ -606,7 +606,8 @@ pub(crate) async fn config_dir(custom: Option<&str>) -> Result<RunDir> {
 }
 
 async fn config_dir_from(custom: Option<&str>, source: &Path) -> Result<RunDir> {
-    let dir = RunDir(crate::cli::temp_dir().join(format!("loka-omp-{}", uuid::Uuid::new_v4())), None, None);
+    let temp = crate::cli::secret_temp_dir().context("Failed to open the folder for omp runs")?;
+    let dir = RunDir(temp.join(format!("loka-omp-{}", uuid::Uuid::new_v4())), None, None);
     let mut builder = tokio::fs::DirBuilder::new();
     builder.recursive(false);
     #[cfg(unix)]
