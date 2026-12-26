@@ -364,6 +364,10 @@ pub(crate) fn temp_dir() -> PathBuf {
     job_temp_dir().unwrap_or_else(std::env::temp_dir)
 }
 
+pub(crate) fn secret_temp_dir() -> std::io::Result<PathBuf> {
+    loka_shared::platform::private_files_dir(temp_dir())
+}
+
 pub(crate) const QUEST_TEMP_PREFIX: &str = "loka-q-";
 pub(crate) const SESSION_TEMP_PREFIX: &str = "loka-s-";
 pub(crate) const PRIVATE_TEMP_OWNER: &str = ".loka-owner";
@@ -1412,7 +1416,13 @@ const RUN_FILE_PREFIXES: [&str; 8] = [
 ];
 
 pub fn sweep_stale_run_files(older_than: std::time::Duration) -> usize {
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+    let temp = std::env::temp_dir();
+    let private = loka_shared::platform::private_files_dir(temp.clone()).ok().filter(|private| *private != temp);
+    std::iter::once(temp).chain(private).map(|dir| sweep_stale_run_files_in(&dir, older_than)).sum()
+}
+
+fn sweep_stale_run_files_in(dir: &Path, older_than: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
     let mut removed = 0;
@@ -2679,6 +2689,22 @@ mod environment_tests {
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&room).unwrap().permissions()) & 0o777, 0o700);
         let _ = std::fs::remove_dir_all(super::private_temp_root().join(super::session_temp_name(session)));
         let _ = std::fs::remove_dir_all(private_main);
+    }
+
+    #[test]
+    fn leftover_secret_files_are_swept_where_they_are_written() {
+        let dir = super::secret_temp_dir().unwrap();
+        let (left, other) = (dir.join(format!("loka-claude-mcp-{}.json", uuid::Uuid::new_v4())), dir.join(format!("kept-{}.json", uuid::Uuid::new_v4())));
+        for file in [&left, &other] {
+            std::fs::write(file, "{}").unwrap();
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(300 * 24 * 3600);
+            std::fs::File::options().write(true).open(file).unwrap().set_modified(old).unwrap();
+        }
+        super::sweep_stale_run_files(std::time::Duration::from_secs(200 * 24 * 3600));
+        let (swept, kept) = (!left.exists(), other.exists());
+        std::fs::remove_file(&other).unwrap();
+        assert!(swept && kept, "swept {swept}, kept {kept}");
+        assert_eq!(dir != std::env::temp_dir(), cfg!(windows), "{}", dir.display());
     }
 
     #[test]
