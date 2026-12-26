@@ -5240,6 +5240,9 @@ async fn reconnect_delay() {
 }
 
 #[cfg(test)]
+mod together_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::remote_runner::outbox::{Batch, Deliver, Sent};
