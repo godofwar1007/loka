@@ -3354,9 +3354,10 @@ mod tests {
     }
 
     use super::{
-        collect_stderr, session_id_from_init, summarize_tool_output, JobUid,
-        FREE_JOB_UIDS, JOB_UID,
+        collect_stderr, session_id_from_init, summarize_tool_output,
     };
+    #[cfg(unix)]
+    use super::{JobUid, FREE_JOB_UIDS, JOB_UID};
 
     #[test]
     fn runtime_launchers_pass_but_other_reserved_names_do_not() {

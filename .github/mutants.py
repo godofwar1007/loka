@@ -45,10 +45,11 @@ def main(shard,of):
         open(f,'wb').write(src.replace(old.encode(),new.encode()))
         try: r=subprocess.run(['cargo','test',*CMD[kind],'--locked',test],capture_output=True,timeout=900); out=(r.stdout+r.stderr).decode(errors='replace')
         finally: open(f,'wb').write(src)
-        ran=re.search(r'test result: (ok|FAILED)\. (\d+) passed; (\d+) failed',out)
+        failed=sorted(set(re.findall(r'(?m)^test (\S+) \.\.\. FAILED',out)))
+        ran=re.findall(r'(?m)^test result: \w+\. .* failed',out)
         if not ran: print(f'NO RESULT {name}\n'+'\n'.join(l for l in out.splitlines() if l.startswith('error'))[:600]); bad=1
-        elif ran[1]=='FAILED': print(f'caught  {name}  <- '+', '.join(re.findall(r'(?m)^test (\S+) .*FAILED',out)))
-        else: print(f'MISSED {name}: {ran[0]}'); bad=1
+        elif r.returncode and failed: print(f'caught  {name}  <- '+', '.join(failed))
+        else: print(f'MISSED {name}: exit {r.returncode}, {ran[-1]}'); bad=1
         sys.stdout.flush()
     sys.exit(bad)
 if sys.argv[1]=='check':

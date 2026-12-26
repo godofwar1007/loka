@@ -1870,9 +1870,16 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn lean_turns_read_only_their_skill_files() {
+        let bare = lean_args(Vec::new(), false);
+        assert_eq!(after(&bare, "--tools"), Some(""));
+        assert!(bare.iter().any(|arg| arg == "--dangerously-skip-permissions"));
+        assert!(!bare.iter().any(|arg| arg == "--settings") || user_auth_settings().is_some());
+
+        if cfg!(windows) {
+            return;
+        }
         let skill = PathBuf::from("/runner/skills/session/atlas-notes.md");
         let args = lean_args(vec![skill, PathBuf::from("relative.md")], false);
         assert_eq!(after(&args, "--tools"), Some("Read"));
@@ -1882,11 +1889,6 @@ mod tests {
         assert_eq!(settings["permissions"]["allow"], serde_json::json!(["Read(//runner/skills/session/atlas-notes.md)"]));
         assert_eq!(after(&args, "--allowedTools"), Some("mcp__world"));
         assert_eq!(settings["permissions"]["deny"], serde_json::json!(["Read(//proc/**)", "Read(//tmp/**)"]));
-
-        let bare = lean_args(Vec::new(), false);
-        assert_eq!(after(&bare, "--tools"), Some(""));
-        assert!(bare.iter().any(|arg| arg == "--dangerously-skip-permissions"));
-        assert!(!bare.iter().any(|arg| arg == "--settings") || user_auth_settings().is_some());
 
         let fast = lean_args(vec![PathBuf::from("/tmp/skills/notes.md")], true);
         assert_eq!(fast.iter().filter(|arg| *arg == "--settings").count(), 1);

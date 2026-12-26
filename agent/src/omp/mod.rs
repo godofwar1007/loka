@@ -2949,9 +2949,12 @@ mod redaction_tests {
 
 #[cfg(test)]
 mod unsaved_session_tests {
+    #[cfg(unix)]
     use crate::cli::StreamEvent;
+    #[cfg(unix)]
     use tokio::io::{AsyncBufReadExt, BufReader};
 
+    #[cfg(unix)]
     const ID: &str = "01a21d98-c1f1-7311-ba20-3dde5fef60fa";
 
     #[cfg(unix)]
