@@ -75,7 +75,11 @@ fn serve_a_small_mcp_server() {
 }
 
 fn alone(part: &str) -> String {
-    let output = std::process::Command::new(this_program()).args(["--exact", NAME, "--nocapture"]).env(PART, part).output().unwrap();
+    let mut command = std::process::Command::new(this_program());
+    command.args(["--exact", NAME, "--nocapture"]).env(PART, part);
+    let (ended, end) = std::sync::mpsc::channel();
+    std::thread::spawn(move || ended.send(command.output()));
+    let output = end.recv_timeout(PATIENCE * 10).expect("this part did not end in time").unwrap();
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(output.status.success() && text.contains(DONE), "{text}\n{}", String::from_utf8_lossy(&output.stderr));
     text
