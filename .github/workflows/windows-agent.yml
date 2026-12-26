@@ -28,6 +28,9 @@ jobs:
       - name: Clippy
         if: ${{ !cancelled() }}
         run: cargo clippy -p loka-agent --all-targets --locked --keep-going
+      - name: Clippy for shared, warnings are errors
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p loka-shared --all-targets --locked -- -D warnings
 
   linux:
     name: Check and Clippy on Linux
