@@ -6,6 +6,7 @@ const NAME: &str = "remote_runner::together_tests::plays_its_part";
 const PART: &str = "TEST_PART";
 const TOOL: &str = "TEST_TOOL";
 const OWNER: &str = "TEST_OWNER";
+const SOCKET: &str = "TEST_SOCKET";
 const DONE: &str = "this part is done";
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -42,6 +43,7 @@ fn plays_its_part() {
         "shell" => next("tool"),
         "tool" => {
             let args: Vec<String> = serde_json::from_str(&std::env::var(TOOL).unwrap()).unwrap();
+            std::env::set_var("WORLD_RUNNER_SOCKET", std::env::var(SOCKET).unwrap());
             let ended = match args[0].as_str() {
                 "mcp" => on_a_runtime(serve_mcp()),
                 "mcp-shim" => crate::mcp_hub::shim::run(&args[1..]),
@@ -104,7 +106,7 @@ impl Program {
             .args(["--exact", NAME, "--nocapture"])
             .env(PART, "quest")
             .env(TOOL, json!(tool).to_string())
-            .env("WORLD_RUNNER_SOCKET", socket)
+            .env(SOCKET, socket)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true);

@@ -94,7 +94,7 @@ impl Client {
 
     async fn call(&mut self, message: Value) -> Value {
         self.writer.write_all(format!("{message}\n").as_bytes()).await.unwrap();
-        let line = tokio::time::timeout(Duration::from_secs(20), self.lines.next_line()).await.unwrap().unwrap().unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(20), self.lines.next_line()).await.unwrap_or_else(|_| panic!("no answer in time to {message}")).unwrap().unwrap();
         serde_json::from_str(&line).unwrap()
     }
 

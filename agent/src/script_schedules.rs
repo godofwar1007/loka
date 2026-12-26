@@ -229,12 +229,11 @@ async fn run_command(mut cmd: Command, timeout: Duration, reported_timeout_secs:
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::time::Instant;
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn timed_out_script_with_backgrounded_grandchild_returns_promptly() {
         let mut cmd = Command::new("/bin/sh");
@@ -251,7 +250,6 @@ mod tests {
         assert_eq!(result.exit_code, -1);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn script_run_with_captures_output_env_and_relative_cwd_under_sandbox() {
         let base = std::env::temp_dir().join(format!("loka-script-test-{}", uuid::Uuid::new_v4().simple()));

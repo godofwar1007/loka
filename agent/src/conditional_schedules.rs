@@ -685,6 +685,7 @@ mod tests {
     use super::*;
     use axum::routing::{get, post};
     use axum::{http::HeaderMap, Router};
+    #[cfg(unix)]
     use loka_shared::conditional_schedules::{
         evaluate_transition, Condition, NotifyMode, SignalState, TransitionAction, TransitionInput,
     };

@@ -2904,6 +2904,7 @@ mod tests {
         assert!(!ssh_only.configured(std::env::var_os("PATH").as_deref()), "ssh signing needs a key");
     }
 
+    #[cfg(unix)]
     fn session_command(repo: &Path, home: &Path) -> tokio::process::Command {
         let mut command = tokio::process::Command::new("git");
         command
@@ -2917,6 +2918,7 @@ mod tests {
         command
     }
 
+    #[cfg(unix)]
     fn session_config(command: &tokio::process::Command) -> std::collections::BTreeMap<String, String> {
         let env: std::collections::BTreeMap<String, String> = command
             .as_std()
@@ -3951,6 +3953,7 @@ mod tests {
     #[tokio::test]
     async fn detached_review_worktree_checks_out_exact_commit_isolates_author_and_cleans_up() -> Result<()> {
         let repo = test_repo().await?;
+        run_git(&repo.0, &["config", "core.autocrlf", "false"]).await?;
         let runner_root = repo.0.parent().unwrap().join("runner-root");
         let runner_layout = crate::quest_storage::Layout::runner(&runner_root);
         let quest_id = uuid::Uuid::new_v4();

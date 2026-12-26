@@ -70,6 +70,30 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test -p loka-agent --test mcp_shim_index --test runner_program --locked --no-fail-fast
 
+  repeat-windows:
+    name: New tests 20 times on Windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        shell: bash
+        run: cargo test -p loka-agent --bin loka-agent --test runner_program --locked --no-run
+      - name: Repeat
+        shell: bash
+        run: |
+          failed=0
+          for i in $(seq 20); do
+            echo "round $i"
+            cargo test -p loka-agent --bin loka-agent --locked -- windows_tests together_tests outbox::tests on_windows hub_end_to_end rules_that no_rules_or a_run_is_refused a_run_stopped a_run_with_rules only_runs_with agents_md_is a_link_left an_agents_md swept a_stranger full_path test_env kill_process_trees an_interrupted > out.txt 2>&1 || { failed=1; grep -E 'FAILED|panicked|no answer|assertion' -A3 out.txt; }
+            grep '^test result' out.txt
+            cargo test -p loka-agent --test runner_program --locked > out.txt 2>&1 || { failed=1; grep -E 'FAILED|panicked' -A5 out.txt; }
+            grep '^test result' out.txt
+          done
+          exit $failed
+
   house-rules:
     name: House rules
     runs-on: ubuntu-latest
