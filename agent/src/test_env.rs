@@ -75,7 +75,8 @@ extern "C" fn start_clean() {
 
 #[used]
 #[cfg_attr(target_vendor = "apple", link_section = "__DATA,__mod_init_func")]
-#[cfg_attr(not(target_vendor = "apple"), link_section = ".init_array")]
+#[cfg_attr(windows, link_section = ".CRT$XCU")]
+#[cfg_attr(not(any(target_vendor = "apple", windows)), link_section = ".init_array")]
 static START_CLEAN: extern "C" fn() = start_clean;
 
 #[cfg(test)]
