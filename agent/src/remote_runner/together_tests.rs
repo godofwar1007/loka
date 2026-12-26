@@ -122,6 +122,7 @@ impl Program {
         let answer = async {
             loop {
                 let line = self.lines.next_line().await.unwrap().expect("the tool ended without an answer");
+                if id < 3 { eprintln!("diag {:?} {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 1000000, format!("asker {id} got {line}")); }
                 let reply = line.find('{').and_then(|start| serde_json::from_str::<Value>(&line[start..]).ok());
                 if let Some(reply) = reply.filter(|reply| reply["id"] == json!(id)) {
                     return reply;
@@ -168,7 +169,9 @@ async fn an_api_that_repeats_who_asked() -> Arc<dyn RunnerTransport> {
             tokio::spawn(async move {
                 let mut request = Vec::new();
                 let (head, body) = loop {
-                    if stream.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                    let read = stream.read_buf(&mut request).await.unwrap_or(0);
+                    eprintln!("diag {:?} {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 1000000, format!("api read {read}"));
+                    if read == 0 {
                         return;
                     }
                     let Some(end) = request.windows(4).position(|four| four == b"\r\n\r\n") else { continue };

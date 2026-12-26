@@ -1,0 +1,32 @@
+name: Windows diagnosis
+
+on:
+  push:
+    branches: ["ci/windows-diag"]
+
+concurrency:
+  group: windows-diag
+  cancel-in-progress: true
+
+jobs:
+  look:
+    name: Look
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        shell: bash
+        run: cargo test -p loka-agent --bin loka-agent --locked --no-run
+      - name: Look
+        shell: bash
+        run: |
+          exe=$(ls -t target/debug/build/loka-agent/*/out/loka_agent-*.exe target/debug/deps/loka_agent-*.exe 2>/dev/null | head -1)
+          echo "exe $exe"; where python3; python3 --version
+          for i in 1 2 3 4 5 6; do
+            echo "== speed $i"; TEST_PART=speed timeout 60 "$exe" --exact remote_runner::together_tests::plays_its_part --nocapture < /dev/null 2>&1 | grep -aE 'diag|one tool|one parent|panicked|no answer|test result' | head -60
+          done
+          for i in 1 2 3; do echo "== proof $i"; TEST_PART=proof timeout 60 "$exe" --exact remote_runner::together_tests::plays_its_part --nocapture < /dev/null 2>&1 | grep -aE 'panicked|no answer|this part|test result' | head; done
+          for i in 1 2 3 4; do echo "== hub $i"; timeout 100 "$exe" --exact mcp_hub::tests::hub_end_to_end --nocapture < /dev/null 2>&1 | grep -aE 'diag|panicked|no answer|test result' | head -40; done
