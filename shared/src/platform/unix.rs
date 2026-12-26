@@ -11,6 +11,14 @@ pub fn home_dir() -> Option<OsString> {
     std::env::var_os(HOME_VAR)
 }
 
+pub fn child_home(value: OsString) -> Option<PathBuf> {
+    Some(value.into())
+}
+
+pub fn own_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 pub fn check_home() -> std::io::Result<()> {
     Ok(())
 }
