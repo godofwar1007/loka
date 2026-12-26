@@ -409,7 +409,7 @@ mod tests {
         assert_eq!(shown(), [Some(below.parent), Some(outer.0.id())]);
         assert_ne!(unsafe { TerminateProcess(middle.0, 1) }, 0);
         loop {
-            let seen = (command_line(middle.0) == CommandLine::Ending).then(&shown);
+            let seen = (command_line(middle.0) == CommandLine::Ending).then(shown);
             if unsafe { WaitForSingleObject(middle.0, 0) } == WAIT_OBJECT_0 {
                 return None;
             }
