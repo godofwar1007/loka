@@ -395,7 +395,12 @@ mod tests {
         assert!(!has(&in_the_quest, "/tmp"), "{in_the_quest:?}");
 
         let shouted = std::path::PathBuf::from(chosen.to_str().unwrap().to_uppercase());
-        let short = path_aliases(&chosen).into_iter().find(|form| form.to_str().unwrap().contains(":\\") && !form.to_str().unwrap().contains(' '));
+        let short_form = |dir: &Path| path_aliases(dir).into_iter().find(|form| form.to_str().unwrap().contains(":\\") && !form.to_str().unwrap().contains(' '));
+        let short = short_form(&chosen);
+        if let Some(inside) = short_form(&inside) {
+            let forms = aliases_seen_with_temp(&inside, &chosen);
+            assert!(has(&forms, "/tmp/Some Quest/sub"), "{}: {forms:?}", inside.display());
+        }
         if short.is_none() {
             eprintln!("skipped the short form: this drive makes no 8.3 names");
         }

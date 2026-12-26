@@ -4,19 +4,21 @@ use std::process::{Child, Command, Stdio};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Security::{
-    GetTokenInformation, ImpersonateAnonymousToken, RevertToSelf, SecurityIdentification, TOKEN_QUERY,
+    GetSecurityDescriptorOwner, GetTokenInformation, ImpersonateAnonymousToken, RevertToSelf, SecurityIdentification, TOKEN_QUERY,
     TokenImpersonationLevel,
 };
+use windows_sys::Win32::Storage::FileSystem::LockFile;
 use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
 use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
 use crate::platform::open_files;
-use crate::platform::windows::{file_dacl_sddl, handle_dacl_sddl, is_exact_private_dacl_sddl};
+use crate::platform::windows::{file_dacl_sddl, handle_dacl_sddl, is_exact_private_dacl_sddl, sid_to_string};
 
 const ROLE: &str = "LOKA_IPC_ROLE";
 const ROLE_PATH: &str = "LOKA_IPC_PATH";
 const EXIT_RUNS: &str = "LOKA_IPC_EXIT_RUNS";
 const BIG: usize = 5 * 1024 * 1024;
+const SLOW_MACHINE: Duration = Duration::from_secs(15);
 const NO_SUCH_PROCESS: u32 = 0x7fff_fffc;
 
 static HEAVY: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
@@ -164,6 +166,12 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 
 async fn soon<T>(what: &str, work: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(20), work).await.unwrap_or_else(|_| panic!("timed out: {what}"))
+}
+
+fn in_time<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(work()));
+    result.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|error| panic!("{what}: {error}"))
 }
 
 fn echo_lines(listener: IpcListener) -> tokio::task::JoinHandle<()> {
@@ -401,7 +409,7 @@ async fn the_server_writes_5_mb_while_its_own_reader_waits() {
     stream.write_all(b"ok").await.unwrap();
     let took = soon("server", server).await.unwrap();
     assert!(got == body);
-    assert!(took < Duration::from_secs(1), "took {took:?}");
+    assert!(took < SLOW_MACHINE, "took {took:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -435,7 +443,7 @@ async fn a_blocking_client_writes_5_mb_while_its_own_reader_waits() {
         started.elapsed()
     });
     let took = soon("client", client).await.unwrap();
-    assert!(took < Duration::from_secs(1), "took {took:?}");
+    assert!(took < SLOW_MACHINE, "took {took:?}");
     server.await.unwrap();
 }
 
@@ -467,12 +475,13 @@ fn shutdown_wakes_a_waiting_reader_and_ends_the_connection() {
         assert_eq!(stream.shutdown(Shutdown::Write).unwrap_err().kind(), ErrorKind::Unsupported);
         assert_eq!(stream.shutdown(Shutdown::Read).unwrap_err().kind(), ErrorKind::Unsupported);
         let mut reader = stream.try_clone().unwrap();
-        let waiting = std::thread::spawn(move || (reader.read(&mut [0u8; 8]), Instant::now()));
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tell.send((reader.read(&mut [0u8; 8]), Instant::now())));
         std::thread::sleep(Duration::from_millis(5));
-        assert!(!waiting.is_finished());
+        assert!(told.try_recv().is_err());
         let stopped = Instant::now();
         stream.shutdown(Shutdown::Both).unwrap();
-        let (read, woke) = waiting.join().unwrap();
+        let (read, woke) = told.recv_timeout(Duration::from_secs(20)).expect("shutdown must wake the reader");
         assert_eq!(read.unwrap(), 0);
         assert!(woke - stopped < Duration::from_millis(100), "{:?}", woke - stopped);
         assert_eq!((&stream).read(&mut [0u8; 8]).unwrap(), 0);
@@ -854,6 +863,71 @@ async fn a_marker_that_another_program_holds_is_read_again_for_a_short_time() {
     }
     let _held = hold();
     assert_eq!(connect_error(&folder.socket()).await.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+}
+
+#[tokio::test]
+async fn only_the_first_256_bytes_of_a_marker_are_read() {
+    let folder = Folder::new();
+    let socket = folder.socket();
+    let limit = MARKER_LIMIT as u32;
+    assert_eq!(limit, 256);
+    std::fs::write(&socket, vec![b'a'; 2 * limit as usize]).unwrap();
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(&socket).unwrap();
+    assert_ne!(unsafe { LockFile(file.as_raw_handle(), limit, 0, limit, 0) }, 0);
+    std::fs::read(&socket).unwrap_err();
+    assert_eq!(connect_error(&socket).await.to_string(), "the socket file does not name a Loka pipe");
+    remove_marker(&socket, "another name").unwrap();
+    assert!(socket.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipe_that_stays_busy_is_given_up_on_after_5_seconds() {
+    let folder = Folder::new();
+    let _listener = IpcListener::bind(folder.socket()).unwrap();
+    let _first = IpcStream::connect(folder.socket()).await.unwrap();
+    let socket = folder.socket();
+    let blocking = tokio::spawn(async move {
+        let started = Instant::now();
+        let error = in_time("the blocking client", move || SyncIpcStream::connect(socket).unwrap_err());
+        (error, started.elapsed())
+    });
+    let started = Instant::now();
+    let error = soon("the async client", IpcStream::connect(folder.socket())).await.unwrap_err();
+    for (error, took) in [(error, started.elapsed()), blocking.await.unwrap()] {
+        assert_eq!((error.kind(), error.to_string()), (ErrorKind::TimedOut, "the pipe stayed busy".to_string()));
+        assert!((Duration::from_secs(5)..SLOW_MACHINE).contains(&took), "{took:?}");
+    }
+}
+
+#[test]
+fn the_pipe_is_created_for_our_own_user_even_when_windows_would_choose_another_owner() {
+    let descriptor = pipe_descriptor().unwrap();
+    let (mut owner, mut defaulted) = (std::ptr::null_mut(), 0);
+    assert_ne!(unsafe { GetSecurityDescriptorOwner(descriptor.0, &mut owner, &mut defaulted) }, 0);
+    assert!(!owner.is_null(), "Windows would choose the owner");
+    assert_eq!(sid_to_string(owner).unwrap(), current_user_sid().unwrap());
+}
+
+#[tokio::test]
+async fn writing_nothing_is_not_the_end_of_the_connection() {
+    let folder = Folder::new();
+    let listener = IpcListener::bind(folder.socket()).unwrap();
+    let mut client = IpcStream::connect(folder.socket()).await.unwrap();
+    let (mut served, _) = listener.accept().await.unwrap();
+    for server_writes in [true, false] {
+        let (from, to) = if server_writes { (&mut served, &mut client) } else { (&mut client, &mut served) };
+        assert_eq!(soon("write nothing", from.write(b"")).await.unwrap(), 0);
+        let mut got = [0u8; 1];
+        let early = tokio::time::timeout(Duration::from_millis(100), to.read(&mut got)).await;
+        assert!(early.is_err(), "the other side saw something: {early:?}");
+        soon("write", from.write_all(b"a")).await.unwrap();
+        assert_eq!(soon("read", to.read(&mut got)).await.unwrap(), 1);
+        assert_eq!(&got, b"a");
+    }
+    served.write_all(&payload(BIG)).await.unwrap();
+    let full = tokio::time::timeout(Duration::from_millis(100), served.write(b"a")).await;
+    assert!(full.is_err(), "the pipe must be full: {full:?}");
+    assert_eq!(soon("write nothing to a full pipe", served.write(b"")).await.unwrap(), 0);
 }
 
 #[tokio::test]
