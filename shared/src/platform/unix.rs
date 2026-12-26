@@ -23,6 +23,8 @@ pub fn path_aliases(_path: &Path) -> Vec<PathBuf> {
 
 pub const HOST_ENV: &[&str] = &[];
 
+pub const RESERVED_ENV: &[&str] = &[];
+
 pub fn same_env_name(name: &str, other: &str) -> bool {
     name == other
 }
