@@ -4085,6 +4085,34 @@ async fn lease_for_process(pid: u32) -> Option<(Uuid, String, media::MediaRoots,
     })
 }
 
+#[cfg(unix)]
+fn open_browser_socket(path: &Path) -> Result<(IpcListener, (u64, u64))> {
+    use std::os::unix::fs::MetadataExt;
+    let _ = std::fs::remove_file(path);
+    let bound = std::os::unix::net::UnixListener::bind(path).with_context(|| format!("could not open the runner browser socket {}", path.display()))?;
+    bound.set_nonblocking(true)?;
+    cli::share_with_jobs(path, 0o666)?;
+    let meta = std::fs::symlink_metadata(path)?;
+    let listener = tokio::net::UnixListener::from_std(bound)?;
+    Ok((listener, (meta.dev(), meta.ino())))
+}
+
+#[cfg(not(unix))]
+fn open_browser_socket(_path: &Path) -> Result<(IpcListener, (u64, u64))> {
+    bail!(crate::browser::NOT_ON_WINDOWS)
+}
+
+#[cfg(unix)]
+fn is_same_socket(path: &Path, identity: (u64, u64)) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket() && (meta.dev(), meta.ino()) == identity)
+}
+
+#[cfg(not(unix))]
+fn is_same_socket(_path: &Path, _identity: (u64, u64)) -> bool {
+    false
+}
+
 struct BrowserListener {
     path: PathBuf,
     identity: (u64, u64),
@@ -4093,13 +4121,7 @@ struct BrowserListener {
 
 impl BrowserListener {
     fn bind(path: PathBuf, root: PathBuf) -> Result<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let _ = std::fs::remove_file(&path);
-        let bound = std::os::unix::net::UnixListener::bind(&path).with_context(|| format!("could not open the runner browser socket {}", path.display()))?;
-        bound.set_nonblocking(true)?;
-        cli::share_with_jobs(&path, 0o666)?;
-        let meta = std::fs::symlink_metadata(&path)?;
-        let listener = tokio::net::UnixListener::from_std(bound)?;
+        let (listener, identity) = open_browser_socket(&path)?;
         let served = root;
         let accepting = tokio::spawn(async move {
             loop {
@@ -4119,13 +4141,11 @@ impl BrowserListener {
                 }
             }
         });
-        Ok(Self { path, identity: (meta.dev(), meta.ino()), accepting })
+        Ok(Self { path, identity, accepting })
     }
 
     fn listening(&self) -> bool {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt};
-        !self.accepting.is_finished()
-            && std::fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.file_type().is_socket() && (meta.dev(), meta.ino()) == self.identity)
+        !self.accepting.is_finished() && is_same_socket(&self.path, self.identity)
     }
 }
 
@@ -4193,7 +4213,7 @@ fn listen_for_browser_at(root: &Path, path: PathBuf) -> Result<()> {
     Ok(())
 }
 
-async fn answer_browser(mut stream: tokio::net::UnixStream, root: PathBuf) -> Result<()> {
+async fn answer_browser(mut stream: IpcStream, root: PathBuf) -> Result<()> {
     let pid = stream.peer_cred()?.pid().context("runner browser peer has no pid")? as u32;
     let mut asked = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), (&mut stream).take(crate::browser::REQUEST_LIMIT).read_to_end(&mut asked))
