@@ -193,6 +193,9 @@ impl IpcListener {
 impl Drop for IpcListener {
     fn drop(&mut self) {
         let _ = remove_marker(&self.marker, &self.name);
+        if let Some(waiting) = self.waiting.get_mut() {
+            let _ = waiting.disconnect();
+        }
     }
 }
 

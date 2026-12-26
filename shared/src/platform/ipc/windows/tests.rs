@@ -632,6 +632,54 @@ async fn a_cancelled_accept_does_not_lose_a_client() {
     server.abort();
 }
 
+async fn start_accepting(listener: &IpcListener) {
+    tokio::select! {
+        biased;
+        _ = listener.accept() => panic!("nobody connected yet"),
+        _ = std::future::ready(()) => {}
+    }
+}
+
+#[tokio::test]
+async fn a_client_that_connects_while_the_listener_closes_sees_the_end() {
+    let folder = Folder::new();
+    for round in 0..50 {
+        let listener = IpcListener::bind(folder.socket()).unwrap();
+        if round % 2 == 0 {
+            start_accepting(&listener).await;
+        }
+        let mut client = IpcStream::connect(folder.socket()).await.unwrap();
+        drop(listener);
+        let end = soon("the end of the connection", client.read(&mut [0u8; 1])).await;
+        assert!(!matches!(end, Ok(1..)), "round {round}: {end:?}");
+    }
+}
+
+#[tokio::test]
+async fn closing_the_listener_leaves_accepted_connections_alone() {
+    let folder = Folder::new();
+    for round in 0..50 {
+        let listener = IpcListener::bind(folder.socket()).unwrap();
+        let mut accepted = IpcStream::connect(folder.socket()).await.unwrap();
+        let (mut served, _) = soon("accept", listener.accept()).await.unwrap();
+        served.write_all(b"unread").await.unwrap();
+        start_accepting(&listener).await;
+        let mut waiting = IpcStream::connect(folder.socket()).await.unwrap();
+        drop(listener);
+        let end = soon("the end of the waiting one", waiting.read(&mut [0u8; 1])).await;
+        assert!(!matches!(end, Ok(1..)), "round {round}: {end:?}");
+        let mut got = [0u8; 6];
+        soon("the reply", accepted.read_exact(&mut got)).await.unwrap();
+        assert_eq!(&got, b"unread");
+        assert_eq!(soon("ask", async {
+            accepted.write_all(b"still here").await?;
+            let mut back = [0u8; 10];
+            served.read_exact(&mut back).await?;
+            io::Result::Ok(back)
+        }).await.unwrap(), *b"still here");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_next_instance_keeps_the_connection_and_is_tried_again() {
     let folder = Folder::new();
