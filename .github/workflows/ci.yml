@@ -52,8 +52,8 @@ jobs:
           TEST_DATABASE_URL: postgres://loka:loka@127.0.0.1:5432/loka_test
           REQUIRE_TEST_DB: "1"
 
-  windows-shared:
-    name: Windows (shared)
+  windows:
+    name: Windows
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -65,13 +65,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check
-        run: cargo check -p loka-shared --all-targets --locked
+        run: cargo check --workspace --all-targets --locked
 
       - name: Clippy
+        run: cargo clippy --workspace --locked -- -D warnings
+
+      - name: Clippy (shared, with tests)
         run: cargo clippy -p loka-shared --all-targets --locked -- -D warnings
 
-      - name: Test
-        run: cargo test -p loka-shared --locked
+      - name: Test (shared and api)
+        run: cargo test -p loka-shared -p loka-api --locked
+
+      - name: Test (agent)
+        run: cargo test -p loka-agent --lib --bins --test runner_program --test mcp_shim_index --locked
 
   frontend:
     name: Frontend (Next.js)
