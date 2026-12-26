@@ -959,6 +959,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn approved_write_roots_and_own_temp_dirs_reach_claude_sandbox_without_blocking_repo_config() {
         let granted = BTreeMap::from([(

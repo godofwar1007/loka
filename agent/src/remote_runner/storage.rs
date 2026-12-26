@@ -1152,6 +1152,7 @@ mod tests {
         (storage, server)
     }
 
+    #[cfg(unix)]
     #[test]
     fn snapshot_round_trip_preserves_only_sessions_and_memory() {
         let (root, claude) = temp_paths();
@@ -1199,6 +1200,7 @@ mod tests {
         assert_eq!(whole, b"{\"a\":1}\n{\"b\":2}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn restore_accepts_only_object_not_found() {
         let (storage, server) = test_storage(vec![200, 404]).await;
@@ -1304,6 +1306,7 @@ mod tests {
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn checkpoint_requires_the_observed_claude_transcript() {
         let (root, claude) = temp_paths();
@@ -1340,6 +1343,7 @@ mod tests {
     const THREAD: &str = "01a1cbc4-86c2-7963-b5ee-a33180afa3db";
     const OLD_THREAD: &str = "01a1cb00-0000-7000-8000-000000000000";
 
+    #[cfg(unix)]
     #[test]
     fn snapshot_round_trips_codex_rollouts_only() {
         let (root, claude) = temp_paths();
@@ -1448,6 +1452,7 @@ mod tests {
     const OLD_CHAT: &str = "11111111-2222-3333-4444-555555555555";
     const WORKSPACE: &str = "b6d8b3b973db249414bb799527be54eb";
 
+    #[cfg(unix)]
     #[test]
     fn snapshot_round_trips_cursor_chats_only() {
         let (root, claude) = temp_paths();

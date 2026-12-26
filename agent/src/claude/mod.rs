@@ -1870,6 +1870,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn lean_turns_read_only_their_skill_files() {
         let skill = PathBuf::from("/runner/skills/session/atlas-notes.md");
@@ -1952,6 +1953,10 @@ mod tests {
             .collect();
         assert_eq!(env["TMPDIR"], expected.to_string_lossy());
         assert_eq!(env["CLAUDE_CODE_TMPDIR"], expected.to_string_lossy());
+        if cfg!(windows) {
+            std::fs::remove_dir_all(&expected).unwrap();
+            return;
+        }
         let args: Vec<String> = cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         let settings: serde_json::Value = serde_json::from_str(after(&args, "--settings").unwrap()).unwrap();
         let write: Vec<&str> = settings["sandbox"]["filesystem"]["allowWrite"].as_array().unwrap().iter().filter_map(|p| p.as_str()).collect();
@@ -2111,7 +2116,7 @@ mod tests {
         let mut cmd = super::run_command(&opts, &launch).expect("command builds");
         let provided: Vec<&str> = process.iter().map(|(name, _)| *name).collect();
         strip_ambient_claude_auth(&mut cmd, &provided);
-        cmd.env_remove("CLAUDE_CONFIG_DIR").env("HOME", home);
+        cmd.env_remove("CLAUDE_CONFIG_DIR").env(loka_shared::platform::HOME_VAR, home);
         let source = super::user_settings(&opts);
         let sign_in = super::detect::SignIn::settle(&mut cmd, source, &launch);
         let settings = sign_in.settings(Some(serde_json::json!({}))).unwrap();
@@ -2490,6 +2495,7 @@ mod tests {
         assert!(unlimited.keep_open(start, cap), "no turn limit leaves only the wait cap");
     }
 
+    #[cfg(unix)]
     fn scratch() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("loka-fake-claude-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2506,6 +2512,7 @@ mod tests {
         cmd
     }
 
+    #[cfg(unix)]
     const FAKE_START: &str = r#"read first
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"s1","permissionMode":"auto"}'
 printf '%s\n' '{"type":"user","isReplay":true,"message":{"role":"user","content":"go"}}'"#;

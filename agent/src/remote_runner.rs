@@ -4238,7 +4238,7 @@ fn browser_ready() -> bool {
     crate::browser::available() && browser_socket_ready()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn listen_for_browser(root: &Path) -> Result<()> {
     let path = crate::browser::socket_for(root)?;
     listen_for_browser_at(root, path)
@@ -5246,6 +5246,7 @@ mod together_tests;
 mod tests {
     use super::*;
     use crate::remote_runner::outbox::{Batch, Deliver, Sent};
+    #[cfg(unix)]
     static BROWSER_FIXTURES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
@@ -5689,15 +5690,16 @@ mod tests {
 
     #[test]
     fn a_login_file_path_is_not_a_secret_but_its_neighbours_are() {
+        let login = format!("{}/Users/me/.config/vertex-login/application_default_credentials.json", if cfg!(windows) { "C:" } else { "" });
         let mut job = quest_job("task");
         job.environment = BTreeMap::from([
-            ("GOOGLE_APPLICATION_CREDENTIALS".to_string(), "/Users/me/.config/vertex-login/application_default_credentials.json".to_string()),
+            ("GOOGLE_APPLICATION_CREDENTIALS".to_string(), login.clone()),
             ("AWS_SHARED_CREDENTIALS_FILE".to_string(), "inline-contents-not-a-path".to_string()),
             ("FAL_KEY".to_string(), "fal-secret-value".to_string()),
         ]);
         let redactor = Redactor::new(redaction_values(&job));
-        let failure = "EPERM: operation not permitted, open '/Users/me/.config/vertex-login/application_default_credentials.json'";
-        assert_eq!(redactor.redact(failure), failure);
+        let failure = format!("EPERM: operation not permitted, open '{login}'");
+        assert_eq!(redactor.redact(&failure), failure);
         assert_eq!(redactor.redact("inline-contents-not-a-path fal-secret-value"), "[REDACTED] [REDACTED]");
     }
 
@@ -5866,6 +5868,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn quest_jobs_with_a_browser_or_screen_launcher_carry_the_gate_root() {
         let root = Path::new("/runner");
@@ -6148,6 +6151,7 @@ mod tests {
         assert_eq!(readable_files_for_job(&lean_turn, &skills, &files), skills);
     }
 
+    #[cfg(unix)]
     #[test]
     fn vertex_adc_file_enforces_owner_omp_gates_for_turns_and_quests() {
         let root = std::env::temp_dir().join(format!("loka-vtx-rr-{}", uuid::Uuid::new_v4().simple()));
@@ -6614,6 +6618,7 @@ providers:
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_chat_command_that_runs_too_long_is_stopped() {
         let dir = std::env::temp_dir().join(format!("loka-shell-timeout-{}", Uuid::new_v4()));

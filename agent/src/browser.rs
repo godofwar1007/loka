@@ -294,7 +294,7 @@ enum AncestryCheck {
     SandboxDenied,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn started_me(pid: u32) -> bool {
     started_me_for(pid, None, None)
 }
@@ -2914,6 +2914,7 @@ mod tests {
         assert_eq!(runner_above_checked(50, 10, hidden, |_| AncestryCheck::Verified), AncestryCheck::SandboxDenied);
         let root = std::env::temp_dir().join(format!("loka-stranger-{}", uuid::Uuid::new_v4().simple()));
         let socket = root.join("leases").join("browser.sock");
+        assert!(!available() && socket_for_worker(&root, 1).is_err() && real_home().is_some());
         assert!(!trusted_socket_path_for(&socket, Some(&root), Some(&socket), true), "no socket path is trusted on Windows");
         assert!(!is_our_uid(0));
         let mut stranger = std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
@@ -2923,6 +2924,7 @@ mod tests {
         assert!(!accepted && !available());
     }
 
+    #[cfg(unix)]
     #[test]
     fn gives_each_agent_its_own_profile_and_session() {
         let root = Path::new("/runner");
@@ -4606,6 +4608,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn one_place_decides_every_browser_path_for_every_run_kind() {
         let base = scratch();

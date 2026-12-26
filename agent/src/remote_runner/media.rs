@@ -703,12 +703,9 @@ mod tests {
         std::fs::write(&temp_png, b"\x89PNG\r\n\x1a\nok").unwrap();
         std::fs::write(&work_png, b"\x89PNG\r\n\x1a\nwork").unwrap();
 
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&real_volume, &dev_link).unwrap();
-            std::os::unix::fs::symlink(&secret_dir, &symlink_agent_dir).unwrap();
-            std::os::unix::fs::symlink(&secret_dir, &symlink_outputs_parent).unwrap();
-        }
+        crate::cli::link_folder(&real_volume, &dev_link);
+        crate::cli::link_folder(&secret_dir, &symlink_agent_dir);
+        crate::cli::link_folder(&secret_dir, &symlink_outputs_parent);
 
         let work_under_symlink_parent = dev_link.join("project");
         let roots = MediaRoots {

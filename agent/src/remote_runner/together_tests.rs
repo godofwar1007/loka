@@ -3,9 +3,10 @@ use std::process::Stdio;
 use tokio::process::{ChildStdin, ChildStdout};
 
 const NAME: &str = "remote_runner::together_tests::plays_its_part";
-const PART: &str = "LOKA_TEST_PART";
-const TOOL: &str = "LOKA_TEST_TOOL";
-const OWNER: &str = "LOKA_TEST_OWNER";
+const PART: &str = "TEST_PART";
+const TOOL: &str = "TEST_TOOL";
+const OWNER: &str = "TEST_OWNER";
+const DONE: &str = "this part is done";
 const PATIENCE: Duration = Duration::from_secs(30);
 
 fn this_program() -> PathBuf {
@@ -29,8 +30,8 @@ fn plays_its_part() {
         status.unwrap().code().unwrap_or(1)
     };
     let code = match part.as_str() {
-        "proof" => return on_a_runtime(prove_it()),
-        "speed" => return on_a_runtime(time_it()),
+        "proof" => on_a_runtime(prove_it()),
+        "speed" => on_a_runtime(time_it()),
         "quest" => next("shell"),
         "shell" => next("tool"),
         "tool" => {
@@ -48,6 +49,7 @@ fn plays_its_part() {
         }
         other => panic!("no such part: {other}"),
     };
+    println!("{DONE}");
     std::process::exit(code);
 }
 
@@ -64,22 +66,22 @@ fn serve_a_small_mcp_server() {
     }
 }
 
-fn alone(part: &str) -> std::process::Output {
-    std::process::Command::new(this_program()).args(["--exact", NAME, "--nocapture"]).env(PART, part).output().unwrap()
+fn alone(part: &str) -> String {
+    let output = std::process::Command::new(this_program()).args(["--exact", NAME, "--nocapture"]).env(PART, part).output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(output.status.success() && text.contains(DONE), "{text}\n{}", String::from_utf8_lossy(&output.stderr));
+    text
 }
 
 #[test]
 fn each_quest_reaches_only_its_own_tools_and_a_stranger_reaches_none() {
-    let output = alone("proof");
-    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    alone("proof");
 }
 
 #[test]
 #[ignore = "prints how long one tool call takes, run it alone"]
 fn how_long_one_tool_call_takes() {
-    let output = alone("speed");
-    println!("{}", String::from_utf8_lossy(&output.stdout));
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    println!("{}", alone("speed"));
 }
 
 struct Program {
@@ -99,7 +101,6 @@ impl Program {
             .env("WORLD_RUNNER_SOCKET", socket)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
             .kill_on_drop(true);
         let mut child = command.spawn().unwrap();
         let input = child.stdin.take().unwrap();
@@ -119,7 +120,7 @@ impl Program {
                 }
             }
         };
-        tokio::time::timeout(PATIENCE, answer).await.expect("no answer in time")
+        tokio::time::timeout(PATIENCE, answer).await.unwrap_or_else(|_| panic!("no answer to {method} in time"))
     }
 
     async fn end(self) {
@@ -162,10 +163,9 @@ async fn an_api_that_repeats_who_asked() -> Arc<dyn RunnerTransport> {
                     if stream.read_buf(&mut request).await.unwrap_or(0) == 0 {
                         return;
                     }
-                    let text = String::from_utf8_lossy(&request);
-                    let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
-                    if let Ok(body) = serde_json::from_str::<Value>(body) {
-                        break (head.to_string(), body);
+                    let Some(end) = request.windows(4).position(|four| four == b"\r\n\r\n") else { continue };
+                    if let Ok(body) = serde_json::from_reader::<_, Value>(flate2::read::GzDecoder::new(&request[end + 4..])) {
+                        break (String::from_utf8_lossy(&request[..end]).into_owned(), body);
                     }
                 };
                 let path = head.split(' ').nth(1).unwrap_or_default();

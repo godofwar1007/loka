@@ -902,6 +902,13 @@ mod tests {
         text.split_whitespace().map(String::from).collect()
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn every_command_is_refused_on_windows() {
+        let request = Request { args: vec!["-c".into(), "echo hi".into()], cwd: std::env::temp_dir(), shell: PathBuf::new(), env: BTreeMap::new() };
+        assert_eq!(serve(std::process::id(), request).await, Reply::Refused { message: NOT_ON_WINDOWS.into() });
+    }
+
     #[test]
     fn only_plain_commands_reach_the_host() {
         let plan = |text: &str| plain_chain(text);
@@ -1079,6 +1086,7 @@ mod tests {
         assert!(match_plan(&[once], wrapped, parsed.as_ref(), true).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn containers_mount_only_quest_folders_and_never_take_the_host_unasked() {
         let quest = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("loka-host-{}", Uuid::new_v4().simple()));
@@ -1153,6 +1161,7 @@ mod tests {
         assert!(ok("git -C sub status", "git -C sub status"), "only what the owner named");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_step_never_starts_outside_the_quest_folders() {
         let quest = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("loka-host-{}", Uuid::new_v4().simple()));
@@ -1168,6 +1177,7 @@ mod tests {
         std::fs::remove_dir_all(&quest).ok();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn only_a_registered_run_with_a_matching_grant_runs_on_the_host() {
         let quest = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("loka-host-{}", Uuid::new_v4().simple()));
@@ -1200,6 +1210,7 @@ mod tests {
         std::fs::remove_dir_all(&quest).ok();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn host_exec_refreshes_widened_grants_on_refusal() {
         let quest = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("loka-host-live-{}", Uuid::new_v4().simple()));

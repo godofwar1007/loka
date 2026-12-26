@@ -313,6 +313,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn spawn_runs_commands_in_requested_shell() {
         let root = scratch_dir("spawn");

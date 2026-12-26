@@ -2954,6 +2954,7 @@ mod unsaved_session_tests {
 
     const ID: &str = "01a21d98-c1f1-7311-ba20-3dde5fef60fa";
 
+    #[cfg(unix)]
     fn fake_omp(lines: &[String]) -> tokio::process::Child {
         let script = lines.iter().map(|line| format!("printf '%s\\n' '{line}'")).collect::<Vec<_>>().join("\n");
         tokio::process::Command::new("/bin/sh")
@@ -2965,6 +2966,7 @@ mod unsaved_session_tests {
             .unwrap()
     }
 
+    #[cfg(unix)]
     fn started(rx: &mut tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) -> Vec<String> {
         let mut ids = Vec::new();
         while let Ok(event) = rx.try_recv() {
@@ -2975,14 +2977,17 @@ mod unsaved_session_tests {
         ids
     }
 
+    #[cfg(unix)]
     fn header() -> String {
         format!(r#"{{"type":"session","version":3,"id":"{ID}","cwd":"/work"}}"#)
     }
 
+    #[cfg(unix)]
     fn failed_answer() -> String {
         r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"401 invalid key"}}"#.to_string()
     }
 
+    #[cfg(unix)]
     async fn print_mode(lines: &[String]) -> (Option<String>, Vec<String>) {
         let mut child = fake_omp(lines);
         let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -2994,6 +2999,7 @@ mod unsaved_session_tests {
         (reader.session_id, started(&mut rx))
     }
 
+    #[cfg(unix)]
     async fn rpc_mode(lines: &[String]) -> (Option<String>, Vec<String>) {
         let mut child = fake_omp(lines);
         let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -3005,10 +3011,12 @@ mod unsaved_session_tests {
         (turn.reader.session_id, started(&mut rx))
     }
 
+    #[cfg(unix)]
     fn stall_retry(attempt: u32) -> String {
         format!(r#"{{"type":"auto_retry_start","attempt":{attempt},"maxAttempts":10,"delayMs":500,"errorMessage":"Provider stream stalled while waiting for the next event"}}"#)
     }
 
+    #[cfg(unix)]
     fn answer(text: &str) -> String {
         serde_json::json!({
             "type": "message_end",
@@ -3020,6 +3028,7 @@ mod unsaved_session_tests {
         })
         .to_string()
     }
+    #[cfg(unix)]
     async fn rpc_turn(lines: &[String]) -> super::Turn {
         let mut child = fake_omp(lines);
         let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -3029,6 +3038,7 @@ mod unsaved_session_tests {
         super::drive(&mut stdin, &mut out, &opts, &mut None, &mut 1, std::time::Instant::now(), None).await.unwrap()
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn omp_that_keeps_stalling_on_one_request_is_stopped_with_a_stall_error() {
         let stalled = rpc_turn(&[stall_retry(1), stall_retry(2), stall_retry(3), answer("late")]).await;
@@ -3042,6 +3052,7 @@ mod unsaved_session_tests {
         assert_eq!(super::turn_result(recovered, None, "").unwrap().output, "fine");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn omp_large_context_stall_aborts_retry_compacts_and_resumes_cleanly() {
         let big_turn = serde_json::json!({
@@ -3075,6 +3086,7 @@ mod unsaved_session_tests {
         assert!(result.output.contains("finished after compact"), "{}", result.output);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn omp_stall_compaction_failure_hands_off_as_overflow_without_looping() {
         let big_turn = serde_json::json!({
@@ -3123,6 +3135,7 @@ mod unsaved_session_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn omp_that_dies_before_answering_leaves_no_session_to_resume() {
         assert_eq!(print_mode(&[header()]).await, (None, vec![]), "omp saves nothing before the first answer");
@@ -3133,6 +3146,7 @@ mod unsaved_session_tests {
         assert_eq!(rpc_mode(&[state, crashed]).await, (None, vec![]), "a warm start names a session it has not saved yet");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn omp_announces_its_session_once_it_has_saved_an_answer() {
         let saved = (Some(ID.to_string()), vec![ID.to_string()]);
@@ -3366,6 +3380,7 @@ providers:
         assert_eq!(result.output, "Switched cleanly.");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn omp_keeps_turn_open_for_background_bash_jobs_until_session_settled() {
         let bg_tool_end = serde_json::json!({
@@ -3890,7 +3905,7 @@ pub(crate) fn parse_contract_stream(lines: &[String]) -> (Vec<StreamEvent>, Opti
     (events, reader.session_id, reader.totals.usage)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn contract_mount_world_mcp(mcp_json: &str) -> Result<String> {
     let built = run_mcp_json(Some(mcp_json), &std::collections::BTreeSet::new())?;
     validate_run_mcp(Some(mcp_json), built.as_deref())?;

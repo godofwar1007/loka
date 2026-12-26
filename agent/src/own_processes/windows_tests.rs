@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const NAME: &str = "own_processes::windows_tests::plays_its_part";
-const PART: &str = "LOKA_TEST_PROCESS_PART";
-const REPORT_TO: &str = "LOKA_TEST_REPORT_TO";
+const PART: &str = "TEST_PROCESS_PART";
+const REPORT_TO: &str = "TEST_REPORT_TO";
 const LONG: Duration = Duration::from_secs(60);
 
 #[test]
@@ -364,8 +364,8 @@ async fn a_git_bash_program_is_stopped_by_its_tmp_name_even_after_its_folder_is_
     for deleted in [false, true] {
         let folder = Folder::new();
         let name = folder.0.file_name().unwrap().to_str().unwrap().to_string();
-        let script = r#"bash -c 'sleep 30; true' "$(cygpath -u "$LOKA_TEST_FOLDER")"; true"#;
-        let Some(bash) = Bash::run(script, &name, &[("LOKA_TEST_FOLDER", folder.text())]) else { return };
+        let script = r#"bash -c 'sleep 30; true' "$(cygpath -u "$TEST_FOLDER")"; true"#;
+        let Some(bash) = Bash::run(script, &name, &[("TEST_FOLDER", folder.text())]) else { return };
         let inner = bash.wait_for("bash.exe");
         if deleted {
             std::fs::remove_dir_all(&folder.0).unwrap();

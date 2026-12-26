@@ -2131,6 +2131,15 @@ mod tests {
         vet_gh(&words(text), REPO, &|value, _| value == "-" || value.starts_with("body") || value.starts_with("out")).map(|_| ())
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_github_gate_is_off_on_windows() {
+        let root = std::env::temp_dir().join(format!("loka-gate-off-{}", uuid::Uuid::new_v4().simple()));
+        assert!(start(&root).await.is_err() && !root.exists());
+        assert_eq!(invoked(), None);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_brokered_run_finds_the_shims_first_and_never_sees_a_token() {
         assert!(!give_shims(&mut tokio::process::Command::new("omp"), &BTreeMap::new()));
@@ -2509,6 +2518,7 @@ mod tests {
         assert!(push_targets(&words("refs/heads/*:refs/heads/*"), Some("x")).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_shim_puts_its_folder_first_on_the_path_once() {
         let path = path_with_shims("/shims", Some(std::ffi::OsStr::new("/usr/bin:/shims:/bin")));

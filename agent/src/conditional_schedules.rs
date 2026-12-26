@@ -689,6 +689,7 @@ mod tests {
         evaluate_transition, Condition, NotifyMode, SignalState, TransitionAction, TransitionInput,
     };
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn stdio_mcp_tool_check_evaluates_canary_starts_with_fail_with_zero_llm_turns() {
         let script = r#"

@@ -234,6 +234,7 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn timed_out_script_with_backgrounded_grandchild_returns_promptly() {
         let mut cmd = Command::new("/bin/sh");

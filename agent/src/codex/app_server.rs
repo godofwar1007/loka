@@ -1444,7 +1444,7 @@ mod tests {
         let tail = server.finish_stderr().await;
         let combined = super::with_stderr(err, &tail, &opts);
         let text = loka_shared::cli_errors::chain(&combined);
-        assert!(text.contains("exit status: 1"), "missing exit status: {text}");
+        assert!(text.contains(if cfg!(windows) { "exit code: 1" } else { "exit status: 1" }), "missing exit status: {text}");
         assert!(text.contains("invalid codex config"), "missing actual stderr diagnostic: {text}");
         assert!(!text.contains("secret-env-value"), "env secret leaked: {text}");
         assert!(!text.contains("sk-proj-abcdef1234567890"), "key pattern leaked: {text}");

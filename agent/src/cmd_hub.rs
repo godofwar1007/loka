@@ -623,6 +623,14 @@ pub fn run_shell() -> ! {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_command_hub_is_off_on_windows() {
+        assert!(!enabled() && !is_shell_invocation());
+        let dir = std::env::temp_dir().join(format!("loka-hub-off-{}", uuid::Uuid::new_v4().simple()));
+        assert!(start(dir.join("hub.sock"), dir.join("shell")).await.is_err() && get().is_none() && !dir.exists());
+    }
+
     #[test]
     fn a_run_is_refused_only_for_rules_loka_would_enforce_on_another_system() {
         let rules = loka_shared::command_rules::Policy { deny: vec![vec!["rm".into()]], ..Default::default() };
@@ -659,6 +667,7 @@ mod tests {
         assert_eq!(String::from_utf8(out).unwrap(), "token=loka-secret-aa done loka-secret-aa\nhunter");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_hub_resolves_only_known_placeholders_and_the_shell_runs_with_real_values() {
         let dir = std::env::temp_dir().join(format!("cmd-hub-{}", std::process::id()));

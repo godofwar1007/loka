@@ -668,7 +668,7 @@ mod tests {
         assert!(!dir.join(format!("{lease}.jsonl")).exists());
     }
 
-    const HOLDER: &str = "LOKA_TEST_LOCK_HOLDER";
+    const HOLDER: &str = "TEST_LOCK_HOLDER";
 
     #[test]
     fn holds_a_lease_lock_until_it_is_told_to_stop() {

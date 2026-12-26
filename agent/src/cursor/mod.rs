@@ -1412,7 +1412,7 @@ pub(crate) fn parse_contract_stream(lines: &[String]) -> (Vec<StreamEvent>, Opti
     (events, reader.session_id, reader.usage)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) async fn contract_mount_world_mcp(working_dir: &Path, mcp_json: &str) -> Result<serde_json::Value> {
     let servers = mcp_server_names(mcp_json);
     let _guard = permit_mcp_tools(working_dir, &servers, &[]).await?;

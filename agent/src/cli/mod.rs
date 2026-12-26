@@ -2526,6 +2526,10 @@ mod environment_tests {
         assert_eq!(super::extra_readonly(&env), vec![mounted.clone()]);
         assert!(crate::test_env::from_quest_run(super::PRIOR_QUEST_DIR_ENV));
 
+        if cfg!(windows) {
+            std::fs::remove_dir_all(&root).unwrap();
+            return;
+        }
         let claude = crate::claude::sandbox::settings(crate::claude::sandbox::Mode::Auto, &env, None, &[], false).unwrap();
         let allow_read: Vec<&str> = claude["sandbox"]["filesystem"]["allowRead"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();
         let deny_write: Vec<&str> = claude["sandbox"]["filesystem"]["denyWrite"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();
@@ -2578,6 +2582,7 @@ mod environment_tests {
         let tests = [
             "claude::tests::quest_claude_runs_get_their_own_writable_temp_dir",
             "claude::sandbox::live_tests::owner_quest_branches_off_a_remote_branch_never_write_tracking_to_the_shared_config",
+            #[cfg(unix)]
             "git::workspace::tests::owner_identity_comes_from_gh_repo_level_only",
             "git::workspace::tests::missing_owner_identity_falls_back_without_global_writes",
             "test_env::tests::the_test_process_starts_without_quest_run_variables",
@@ -2648,6 +2653,7 @@ mod environment_tests {
         let _ = std::fs::remove_dir_all(&two);
     }
 
+    #[cfg(unix)]
     #[test]
     fn private_temp_roots_stay_short_enough_for_claude_shell_temp_and_unix_sockets() {
         use std::path::PathBuf;
@@ -2708,6 +2714,8 @@ mod environment_tests {
         let fresh = base.join("fresh");
         super::ensure_private_dir(&fresh).unwrap();
         let loose = base.join("loose");
+        loka_shared::platform::create_dir_with_private_acl(&loose).unwrap();
+        #[cfg(unix)]
         std::fs::create_dir(&loose).unwrap();
         #[cfg(unix)]
         std::fs::set_permissions(&loose, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
@@ -2742,6 +2750,14 @@ mod environment_tests {
         assert_eq!(env["CARGO_TARGET_DIR"].as_deref(), Some(dir.join(super::QUEST_TARGET_DIR).to_str().unwrap()));
         let grants = super::both_spellings(&dir);
         assert!(grants.contains(&dir) && grants.contains(&std::fs::canonicalize(&dir).unwrap()));
+        let (include, _) = super::shell_environment_patterns(&BTreeMap::new());
+        for name in ["TMPDIR", "TMP", "TEMP", "CARGO_TARGET_DIR"] {
+            assert!(include.iter().any(|kept| kept == name), "codex shells keep {name}");
+        }
+        if cfg!(windows) {
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
 
         let mut claude = json!({ "sandbox": { "filesystem": { "allowWrite": [] }, "network": {} } });
         crate::claude::sandbox::allow_private_dir(&mut claude, &dir);
@@ -2772,10 +2788,6 @@ mod environment_tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let roots = runtime.block_on(crate::codex::writable_roots(&cwd, &[]));
         assert!(grants.iter().all(|grant| roots.contains(grant)), "codex writes: {roots:?}");
-        let (include, _) = super::shell_environment_patterns(&BTreeMap::new());
-        for name in ["TMPDIR", "TMP", "TEMP", "CARGO_TARGET_DIR"] {
-            assert!(include.iter().any(|kept| kept == name), "codex shells keep {name}");
-        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2910,7 +2922,7 @@ mod environment_tests {
         assert_eq!(temp_vars(&command), vec![Some("/run/private".to_string()); 3]);
         assert_eq!(
             child_env(&command).get("TMPPREFIX").cloned().flatten().as_deref(),
-            Some("/run/private/zsh")
+            std::path::Path::new("/run/private").join("zsh").to_str()
         );
     }
 
@@ -3149,6 +3161,28 @@ fn shorten_path(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    const GRANDCHILD: &str = if cfg!(windows) { "ping -n 30" } else { "sleep 30" };
+
+    #[cfg(windows)]
+    async fn child_with_grandchild() -> (tokio::process::Child, super::ProcessId) {
+        let child = tokio::process::Command::new("cmd").args(["/d", "/c", &format!("{GRANDCHILD} 127.0.0.1 >nul & exit 0")]).spawn().unwrap();
+        let parent = child.id().unwrap();
+        for _ in 0..200 {
+            let parents = loka_shared::platform::process::process_parents().await.unwrap();
+            let pid = parents.iter().find(|(pid, above)| **above == parent && super::process_start(**pid).is_some()).map(|(pid, _)| *pid);
+            if let Some(pid) = pid {
+                return (child, super::ProcessId { pid, started_at: super::process_start(pid) });
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the grandchild did not start");
+    }
+
+    fn still_runs(process: &super::ProcessId) -> bool {
+        loka_shared::platform::process::is_process_alive(process.pid) && process.still_matches()
+    }
+
+    #[cfg(unix)]
     async fn child_with_grandchild() -> (tokio::process::Child, super::ProcessId) {
         use tokio::io::AsyncBufReadExt;
         let mut child = tokio::process::Command::new("sh")
@@ -3166,7 +3200,7 @@ mod tests {
         let (mut child, grandchild) = child_with_grandchild().await;
         super::kill_process_trees(super::ProcessRoot::of(&child).as_slice()).await;
         let ended = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
-        let left = grandchild.still_matches();
+        let left = still_runs(&grandchild);
         let _ = child.kill().await;
         loka_shared::platform::process::terminate_checked_blocking(&[grandchild], std::time::Duration::from_millis(100));
         assert!(ended.is_ok(), "the child was stopped");
@@ -3176,11 +3210,11 @@ mod tests {
     #[tokio::test]
     async fn an_interrupted_command_stops_but_its_server_and_skipped_or_older_programs_stay() {
         let within = std::time::Duration::from_secs(20);
-        for (within, skip, stops) in [(within, "no such program", true), (within, "sleep 30", false), (std::time::Duration::ZERO, "no such program", false)] {
+        for (within, skip, stops) in [(within, "no such program", true), (within, GRANDCHILD, false), (std::time::Duration::ZERO, "no such program", false)] {
             let (mut server, command) = child_with_grandchild().await;
             tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
             super::kill_recent_descendants(super::ProcessRoot::of(&server).unwrap(), within, &[skip]).await;
-            let left = loka_shared::platform::process::is_process_alive(command.pid) && command.still_matches();
+            let left = still_runs(&command);
             let server_exited_by_signal = server.try_wait().unwrap().is_some_and(|status| !status.success());
             let _ = server.kill().await;
             loka_shared::platform::process::terminate_checked_blocking(&[command], std::time::Duration::from_millis(100));
@@ -3196,7 +3230,7 @@ mod tests {
         let root = super::ProcessId { pid, started_at: super::process_start(pid).map(|started| started + 1) };
         super::kill_process_trees(&[root.into()]).await;
         let survived = stranger.try_wait().unwrap().is_none();
-        let child_survived = its_child.still_matches();
+        let child_survived = still_runs(&its_child);
         let _ = stranger.kill().await;
         loka_shared::platform::process::terminate_checked_blocking(&[its_child], std::time::Duration::from_millis(100));
         assert!(survived, "the stranger keeps running");
@@ -3397,6 +3431,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn job_uids_return_to_the_pool_only_after_every_holder_lets_go() {
         FREE_JOB_UIDS.lock().unwrap().push(4242);

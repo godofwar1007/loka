@@ -313,6 +313,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn cursor_honors_allowed_domains_skills_outputs_and_readonly_mounts() {
         let base = std::env::temp_dir().join(format!("loka-cursor-allow-{}", uuid::Uuid::new_v4().simple()));

@@ -2200,7 +2200,7 @@ mod tests {
         let mut config = tokio::fs::read_to_string(&config_path).await?;
         config.push_str(&format!(
             "\n[remote \"origin\"]\n\turl = file://{}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
-            remote.0.display()
+            remote.0.display().to_string().replace('\\', "/")
         ));
         tokio::fs::write(&config_path, config).await?;
         Ok((remote, repo))
@@ -2803,6 +2803,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn signing_uses_the_configured_key_else_the_loka_key_and_ignores_every_other_key() -> Result<()> {
         let home = std::env::temp_dir().join(format!("loka-sign-home-{}", Uuid::new_v4()));
@@ -2970,14 +2971,14 @@ mod tests {
         tokio::fs::create_dir_all(home.join(".ssh")).await?;
         let key = home.join(".ssh/loka_signing");
         ssh_key(&key).await?;
-        let public = format!("{}.pub", key.display());
+        let public = format!("{}.pub", key.display()).replace('\\', "/");
         let signers = base.join("allowed_signers");
         tokio::fs::write(&signers, "").await?;
         tokio::fs::write(
             home.join(".gitconfig"),
             format!(
                 "[user]\n\tname = T\n\temail = t@example.com\n[gpg]\n\tformat = ssh\n[gpg \"ssh\"]\n\tallowedSignersFile = {}\n[user]\n\tsigningkey = {public}\n[commit]\n\tgpgsign = true\n",
-                signers.display()
+                signers.display().to_string().replace('\\', "/")
             ),
         )
         .await?;
@@ -3034,6 +3035,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn sessions_get_the_loka_key_only_when_nothing_else_is_configured() -> Result<()> {
         let repo = test_repo().await?;
@@ -3771,6 +3773,7 @@ mod tests {
         std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
         let subset = [
             "git::workspace::tests::a_quest_on_another_quests_branch_gets_its_own_worktree",
+            #[cfg(unix)]
             "git::workspace::tests::owner_identity_comes_from_gh_repo_level_only",
             "git::workspace::tests::missing_owner_identity_falls_back_without_global_writes",
             "git::workspace::tests::startup_never_rewrites_a_global_git_identity",
@@ -3828,6 +3831,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn owner_identity_comes_from_gh_repo_level_only() -> Result<()> {
         let home = temp_path("loka-home");
@@ -3921,7 +3925,8 @@ mod tests {
     }
 
     async fn plant_logins(repo: &Path) -> Result<()> {
-        for dir in [".mcp-auth/owner/server", "nested/.mcp-auth", "***", "nested/***/deep"] {
+        let masked = ["***", "nested/***/deep"].into_iter().filter(|_| cfg!(unix));
+        for dir in [".mcp-auth/owner/server", "nested/.mcp-auth"].into_iter().chain(masked) {
             tokio::fs::create_dir_all(repo.join(dir)).await?;
             tokio::fs::write(repo.join(dir).join("tokens.json"), "secret").await?;
         }

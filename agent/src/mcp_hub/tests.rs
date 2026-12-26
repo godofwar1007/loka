@@ -175,13 +175,14 @@ async fn shares_one_process_between_sessions_and_restarts_it() {
     let refused = a.call(json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "x" } })).await;
     assert_eq!(refused["error"]["code"], OUTSIDE_RUN, "{refused}");
     assert_eq!(hub.instance_count().await, 0, "a revoked key stops its servers");
+    let still_runs = || loka_shared::platform::process::is_process_alive(running[0].pid) && running[0].still_matches();
     for _ in 0..40 {
-        if !running[0].still_matches() {
+        if !still_runs() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(!running[0].still_matches(), "the server process is gone too");
+    assert!(!still_runs(), "the server process is gone too");
     drop(rotated);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -461,16 +462,17 @@ async fn live_hub_memory() {
 #[test]
 fn mcp_remote_servers_keep_one_sign_in_folder_per_server() {
     let home = std::env::temp_dir().join(format!("mcp-auth-{}", Uuid::new_v4().simple()));
+    let kept = if cfg!(windows) { "C:/keep/me" } else { "/keep/me" };
     let mut servers = Map::new();
     servers.insert("mac-notion".into(), json!({"command": "npx", "args": ["-y", "mcp-remote@latest", "https://mcp.notion.com/mcp"], "env": {"MCP_REMOTE_CONFIG_DIR": "***"}}));
     servers.insert("mac notion/fnl".into(), json!({"command": "/opt/bin/mcp-remote", "args": ["https://mcp.notion.com/mcp"]}));
-    servers.insert("pinned".into(), json!({"command": "npx", "args": ["mcp-remote", "https://x"], "env": {"MCP_REMOTE_CONFIG_DIR": "/keep/me"}}));
+    servers.insert("pinned".into(), json!({"command": "npx", "args": ["mcp-remote", "https://x"], "env": {"MCP_REMOTE_CONFIG_DIR": kept}}));
     servers.insert("other".into(), json!({"command": "npx", "args": ["some-server"]}));
     pin_sign_in_dirs(&mut servers, &home);
     let dir = |name: &str| servers[name]["env"]["MCP_REMOTE_CONFIG_DIR"].as_str().map(String::from);
     assert_eq!(dir("mac-notion"), Some(home.join("mac-notion").to_string_lossy().into_owned()));
     assert_eq!(dir("mac notion/fnl"), Some(home.join("mac-notion-fnl").to_string_lossy().into_owned()));
-    assert_eq!(dir("pinned").as_deref(), Some("/keep/me"));
+    assert_eq!(dir("pinned").as_deref(), Some(kept));
     assert_eq!(dir("other"), None);
     assert!(home.join("mac-notion").is_dir() && home.join("mac-notion-fnl").is_dir());
     let again = servers.clone();
