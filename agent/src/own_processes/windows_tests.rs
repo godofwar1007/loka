@@ -225,8 +225,8 @@ impl Write for Log {
 
 #[test]
 fn stopping_an_interrupted_command_warns_about_no_other_program() {
-    let log = Helper::start("interrupts a command", &[]).line;
-    assert!(log.contains("Stopping interrupted commands") && !log.contains("WARN"), "{log}");
+    let asker = Helper::start("interrupts a command", &[]);
+    assert!(asker.line.contains("Stopping interrupted commands") && !asker.line.contains("WARN"), "{}", asker.line);
 }
 
 #[tokio::test]
