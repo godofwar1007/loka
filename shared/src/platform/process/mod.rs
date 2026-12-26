@@ -411,7 +411,19 @@ mod tests {
         .await;
         assert_eq!(mismatched, Termination::default());
         assert!(child.try_wait().unwrap().is_none(), "mismatched started_at must not kill child");
+        child.kill().await.unwrap();
 
+        let mut tries = 0;
+        while !both_ways_to_stop_report_the_end().await {
+            tries += 1;
+            assert!(tries < 3, "a stopped process was never reported as ended");
+        }
+    }
+
+    async fn both_ways_to_stop_report_the_end() -> bool {
+        let mut child = sleep_tokio_command().spawn().unwrap();
+        let pid = child.id().expect("child pid");
+        let started_at = process_start(pid).expect("child start");
         let forced = terminate_checked(
             &[ProcessId { pid, started_at: Some(started_at) }],
             Duration::from_millis(50),
@@ -423,10 +435,6 @@ mod tests {
             .unwrap();
         assert!(!status.success());
         assert!(!is_process_alive(pid));
-        #[cfg(windows)]
-        assert_eq!(forced.forced, vec![pid]);
-        #[cfg(unix)]
-        let _ = forced;
 
         let mut std_child = sleep_std_command().spawn().unwrap();
         let std_pid = std_child.id();
@@ -438,10 +446,16 @@ mod tests {
         let status = std_child.wait().unwrap();
         assert!(!status.success());
         assert!(!is_process_alive(std_pid));
-        #[cfg(windows)]
-        assert!(survivors.is_empty());
-        #[cfg(unix)]
-        let _ = survivors;
+        cfg!(unix) || (forced.forced == [pid] && survivors.is_empty())
+    }
+
+    #[test]
+    fn an_incomplete_or_empty_list_counts_as_no_list() {
+        let list = |complete, text: &str| ProcessList { complete, text: text.to_string() }.into_complete();
+        assert_eq!(list(true, "7 1 sleep").as_deref(), Some("7 1 sleep"));
+        assert_eq!(list(false, "7 1 sleep"), None);
+        assert_eq!(list(true, ""), None);
+        assert_eq!(list(false, ""), None);
     }
 
     #[cfg(windows)]

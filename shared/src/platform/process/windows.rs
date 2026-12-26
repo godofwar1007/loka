@@ -310,8 +310,11 @@ fn snapshot_parents() -> Option<BTreeMap<u32, u32>> {
             break;
         }
     }
-    let ended = std::io::Error::last_os_error().raw_os_error() == Some(ERROR_NO_MORE_FILES as i32);
-    ended.then_some(map)
+    whole_snapshot(map, std::io::Error::last_os_error().raw_os_error())
+}
+
+fn whole_snapshot(parents: BTreeMap<u32, u32>, stopped_by: Option<i32>) -> Option<BTreeMap<u32, u32>> {
+    (stopped_by == Some(ERROR_NO_MORE_FILES as i32)).then_some(parents)
 }
 
 fn process_parents_blocking() -> Option<BTreeMap<u32, u32>> {
@@ -628,6 +631,14 @@ mod tests {
         let median = samples[samples.len() / 2];
         eprintln!("parent_pid_checked median over 500 calls: {median:?}");
         assert!(median < Duration::from_millis(5), "expected fast per-PID lookup, got median {median:?}");
+    }
+
+    #[test]
+    fn a_snapshot_that_stops_early_counts_as_no_list() {
+        let parents = BTreeMap::from([(20, 10)]);
+        assert_eq!(whole_snapshot(parents.clone(), Some(ERROR_NO_MORE_FILES as i32)), Some(parents.clone()));
+        assert_eq!(whole_snapshot(parents.clone(), Some(ERROR_ACCESS_DENIED as i32)), None);
+        assert_eq!(whole_snapshot(parents, None), None);
     }
 
     #[test]
