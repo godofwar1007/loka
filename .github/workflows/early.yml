@@ -1,0 +1,61 @@
+name: Early exit test
+
+on:
+  push:
+    branches: ["ci/early-exit-repeat"]
+
+jobs:
+  repeat:
+    name: ${{ matrix.side }} ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [upstream-new-tokio, ours-old-tokio, ours-without-start-time, ours]
+        part: [1]
+        include:
+          - side: upstream-new-tokio
+            ref: da98a18
+            change: cargo update -p tokio --precise 1.52.4
+          - side: ours-old-tokio
+            ref: 8ab68b9
+            change: cargo update -p tokio --precise 1.52.0
+          - side: ours-without-start-time
+            ref: 8ab68b9
+            change: "python3 -c \"p='agent/src/codex/app_server.rs';t=open(p).read();i=t.index('async fn early_non_zero_exit');a='root: crate::cli::ProcessRoot::of(&child)';assert t[i:].count(a)>=1;open(p,'w').write(t[:i]+t[i:].replace(a,'root: None',1))\""
+          - side: ours
+            ref: 8ab68b9
+            change: "true"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout --detach ${{ matrix.ref }} && git log --oneline -1 && rustc --version
+      - run: ${{ matrix.change }}
+      - run: git diff
+      - name: Start Postgres
+        run: |
+          docker run -d --name postgres --tmpfs /var/lib/postgresql/data:rw,size=1g \
+            -e POSTGRES_USER=loka -e POSTGRES_PASSWORD=loka -e POSTGRES_DB=loka_test -p 127.0.0.1:5432:5432 \
+            postgres:16-alpine -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=200
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo test -p loka-agent --bin loka-agent --locked --no-run
+      - name: Repeat with all other tests
+        env:
+          TEST_DATABASE_URL: postgres://loka:loka@127.0.0.1:5432/loka_test
+          REQUIRE_TEST_DB: "1"
+        run: |
+          sql() { docker exec postgres psql -q -U loka -d postgres -c "$1"; }
+          for i in $(seq 25); do
+            sql 'DROP DATABASE IF EXISTS loka_test WITH (FORCE)'; sql 'CREATE DATABASE loka_test'
+            cargo test -p loka-agent --bin loka-agent --locked > out.txt 2>&1 || true
+            grep -aE '^test .*FAILED$' out.txt | tee -a failed.txt > /dev/null || true
+            grep -a 'early_non_zero_exit' out.txt | grep -a '^test ' >> clarify.txt || echo "round $i: not run"
+            grep -a '^test result' out.txt
+            if grep -aq 'early_non_zero.*FAILED' out.txt; then grep -a 'app_server.rs' -A2 out.txt | head -20; fi
+          done
+          echo "== the early exit test"; sort clarify.txt | uniq -c
+          echo "== every failing test"; sort failed.txt | uniq -c
