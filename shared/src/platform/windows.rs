@@ -175,6 +175,20 @@ pub const HOST_ENV: &[&str] = &[
     "TMP",
 ];
 
+pub const RESERVED_ENV: &[&str] = &[
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+];
+
 pub fn same_env_name(name: &str, other: &str) -> bool {
     name.eq_ignore_ascii_case(other)
 }
