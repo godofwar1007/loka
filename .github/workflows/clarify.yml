@@ -1,0 +1,51 @@
+name: Clarify test
+
+on:
+  push:
+    branches: ["ci/clarify-repeat"]
+
+jobs:
+  repeat:
+    name: ${{ matrix.side }} ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [upstream, ours]
+        part: [1, 2]
+        include:
+          - side: upstream
+            ref: da98a18
+          - side: ours
+            ref: f9db686
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout --detach ${{ matrix.ref }} && git log --oneline -1 && rustc --version
+      - name: Start Postgres
+        run: |
+          docker run -d --name postgres --tmpfs /var/lib/postgresql/data:rw,size=1g \
+            -e POSTGRES_USER=loka -e POSTGRES_PASSWORD=loka -e POSTGRES_DB=loka_test -p 127.0.0.1:5432:5432 \
+            postgres:16-alpine -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=200
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo test -p loka-agent --bin loka-agent --locked --no-run
+      - name: Repeat with all other tests
+        env:
+          TEST_DATABASE_URL: postgres://loka:loka@127.0.0.1:5432/loka_test
+          REQUIRE_TEST_DB: "1"
+        run: |
+          sql() { docker exec postgres psql -q -U loka -d postgres -c "$1"; }
+          for i in $(seq 25); do
+            sql 'DROP DATABASE IF EXISTS loka_test WITH (FORCE)'; sql 'CREATE DATABASE loka_test'
+            cargo test -p loka-agent --bin loka-agent --locked > out.txt 2>&1 || true
+            grep -aE '^test .*FAILED$' out.txt | tee -a failed.txt > /dev/null || true
+            grep -a 'identical_local_clarifications' out.txt | grep -a '^test ' >> clarify.txt || echo "round $i: not run"
+            grep -a '^test result' out.txt
+            if grep -aq 'identical_local.*FAILED' out.txt; then grep -a 'contract.rs' -A8 out.txt | head -20; fi
+          done
+          echo "== the clarification test"; sort clarify.txt | uniq -c
+          echo "== every failing test"; sort failed.txt | uniq -c
