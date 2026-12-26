@@ -179,7 +179,8 @@ async fn serve() -> anyhow::Result<()> {
         #[cfg(not(unix))]
         {
             let mut signals = loka_shared::platform::StopSignals::listen().expect("failed to register the stop handler");
-            info!(signal = signals.recv().await, "Asked to stop");
+            let signal = signals.recv().await;
+            info!(signal, "Asked to stop");
         }
         sig_shutdown.store(true, Ordering::SeqCst);
         sig_notify.notify_waiters();

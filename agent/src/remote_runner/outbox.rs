@@ -686,18 +686,18 @@ mod tests {
             .args(["--exact", "remote_runner::outbox::tests::holds_a_lease_lock_until_it_is_told_to_stop"])
             .env(HOLDER, &dir)
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let until = Instant::now() + Duration::from_secs(20);
-        while !dir.join("held").exists() && Instant::now() < until {
+        while !dir.join("held").exists() && holder.try_wait().unwrap().is_none() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
         }
         let held = dir.join("held").exists();
         let refused = LeaseLock::try_acquire(&dir, Uuid::nil()).is_none();
         drop(holder.stdin.take());
-        assert!(holder.wait().unwrap().success());
-        assert!(held && refused, "held {held}, refused {refused}");
+        let ended = holder.wait_with_output().unwrap();
+        assert!(ended.status.success() && held && refused, "held {held}, refused {refused}, {ended:?}");
         let lock = LeaseLock::try_acquire(&dir, Uuid::nil()).expect("the lock is free once its holder ended");
         lock.remove();
         assert!(!LeaseLock::path(&dir, Uuid::nil()).exists());

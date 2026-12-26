@@ -638,7 +638,8 @@ pub async fn run() -> Result<()> {
     {
         let mut signals = loka_shared::platform::StopSignals::listen()?;
         tokio::spawn(async move {
-            info!(signal = signals.recv().await, "Runner was asked to stop");
+            let signal = signals.recv().await;
+            info!(signal, "Runner was asked to stop");
             let _ = stop_tx.send(()).await;
         });
     }

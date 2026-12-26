@@ -822,7 +822,6 @@ mod tests {
         assert!(written.contains("ok"), "the fallback run could not write: {}", result.output);
     }
 
-    #[cfg(unix)]
     #[cfg(windows)]
     #[test]
     fn a_home_that_is_no_full_path_is_no_home() {
@@ -833,6 +832,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn finds_claude_outside_a_gui_path_and_puts_its_dir_first() {
         use std::os::unix::fs::PermissionsExt;

@@ -72,6 +72,9 @@ jobs:
       - name: Agent tests
         if: ${{ !cancelled() }}
         run: cargo test -p loka-agent --lib --bins --locked --no-fail-fast
+      - name: Repeat agent tests
+        if: ${{ !cancelled() }}
+        run: for i in 1 2 3 4 5 6; do cargo test -p loka-agent --bin loka-agent --locked --no-fail-fast 2>&1 | grep -E 'FAILED|panicked|held |^test result' || true; done
       - name: Agent program tests
         if: ${{ !cancelled() }}
         run: cargo test -p loka-agent --test mcp_shim_index --test runner_program --locked --no-fail-fast
