@@ -451,6 +451,37 @@ mod tests {
     }
 
     #[test]
+    fn a_git_bash_program_is_found_by_the_tmp_form_of_its_folder() {
+        let Some(bash) = git_bash() else {
+            eprintln!("skipped: Git Bash is not installed");
+            return;
+        };
+        let name = format!("loka-q-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let dir = std::env::temp_dir().join(&name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("log"), "").unwrap();
+        let marked = Marked(name);
+        let mut command = Command::new(bash);
+        command.args(["-c", r#"tail -f "$(cygpath -u "$LOKA_DIR")/log"; true"#]).env("LOKA_DIR", &dir);
+        let shell = Helper(command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let seen = loop {
+            let tails: Vec<Row> = marked.rows().into_iter().filter(|row| row.command.contains("-f")).collect();
+            if let [tail] = &tails[..] {
+                break tail.command.clone();
+            }
+            assert!(Instant::now() < deadline, "tail did not start in time");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let forms = crate::platform::path_aliases(&dir);
+        drop(marked);
+        drop(shell);
+        std::fs::remove_dir_all(&dir).unwrap();
+        println!("Git Bash wrote: {seen}");
+        assert!(forms.iter().any(|form| mentions(&seen, &form.display().to_string())), "{seen}: {forms:?}");
+    }
+
+    #[test]
     fn ages_are_written_the_way_ps_writes_them() {
         for (seconds, text) in [
             (0, "00:00"),
