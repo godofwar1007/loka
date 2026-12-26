@@ -1,0 +1,39 @@
+name: Each commit
+
+on:
+  push:
+    branches: ["ci/each-commit"]
+
+concurrency:
+  group: each-commit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Every commit on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check every commit
+        shell: bash
+        run: |
+          set +e +o pipefail
+          export CARGO_TERM_COLOR=never
+          failed=0
+          tip=$(git rev-parse HEAD^)
+          for c in $(git rev-list --reverse 333cb74..$tip); do
+            git checkout -q $c
+            if cargo check -p loka-agent -p loka-shared --all-targets --locked > out.txt 2>&1; then r=ok; else r=FAILED; failed=1; fi
+            echo "$r $(git log -1 --format='%h %s')"
+            [ $r = ok ] || grep -E '^error' -A4 out.txt | head -20
+          done
+          exit $failed
