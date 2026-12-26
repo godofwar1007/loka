@@ -62,6 +62,7 @@ fn main() -> anyhow::Result<()> {
     }
     loka_shared::limits::hide_process_memory();
     cli::capture_host_secrets();
+    loka_shared::platform::check_home()?;
     match std::env::args().nth(1).as_deref() {
         Some("browser") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
@@ -104,7 +105,6 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn serve() -> anyhow::Result<()> {
-    loka_shared::platform::check_home()?;
     let service = if std::env::args().nth(1).as_deref() == Some("runner") { "runner" } else { "world" };
     {
         use tracing_subscriber::prelude::*;
