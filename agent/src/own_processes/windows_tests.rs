@@ -29,13 +29,13 @@ fn plays_its_part() {
             std::thread::sleep(LONG);
         }
         "has a child" => {
-            let child = quiet(&words);
-            let _open = report(format!("pid={me} pid={}", child.id()));
+            let child = command("quiet", &words).spawn().unwrap().id();
+            let _open = report(format!("pid={me} pid={child}"));
             std::thread::sleep(LONG);
         }
         "leaves a child" => {
-            let child = quiet(&words);
-            report(format!("pid={}", child.id()));
+            let child = command("quiet", &words).spawn().unwrap().id();
+            report(format!("pid={child}"));
         }
         "starts tool servers" => {
             let started: Vec<String> = words
@@ -65,10 +65,6 @@ fn plays_its_part() {
         "quiet" => std::thread::sleep(LONG),
         other => panic!("no such part: {other}"),
     }
-}
-
-fn quiet(words: &[String]) -> std::process::Child {
-    command("quiet", words).spawn().unwrap()
 }
 
 fn command(part: &str, words: &[String]) -> Command {
