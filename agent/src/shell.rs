@@ -35,22 +35,21 @@ impl RunningShell {
     }
 }
 
-fn is_executable_file(path: &Path) -> bool {
+#[cfg(not(unix))]
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+#[cfg(unix)]
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
     if !meta.is_file() {
         return false;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    meta.permissions().mode() & 0o111 != 0
 }
 
 fn usable_login_shell(shell: &str) -> bool {
@@ -314,6 +313,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn spawn_runs_commands_in_requested_shell() {
         let root = scratch_dir("spawn");
