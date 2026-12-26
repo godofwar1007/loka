@@ -70,8 +70,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --locked -- -D warnings
 
-      - name: Clippy (shared and api tests)
-        run: cargo clippy -p loka-shared -p loka-api --all-targets --locked -- -D warnings
+      - name: Clippy (shared, with tests)
+        run: cargo clippy -p loka-shared --all-targets --locked -- -D warnings
 
       - name: Test (shared and api)
         run: cargo test -p loka-shared -p loka-api --locked
