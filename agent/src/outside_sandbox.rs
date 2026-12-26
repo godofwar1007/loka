@@ -3,7 +3,12 @@ use std::process::Command;
 
 pub const SUBCOMMAND: &str = "outside";
 
+const NOT_ON_WINDOWS: &str = "running a command outside the sandbox is not available on Windows yet";
+
 pub fn launcher(temp_dir: &Path) -> Option<String> {
+    if cfg!(not(unix)) {
+        return None;
+    }
     let dir = crate::own_processes::owned_dir(temp_dir)?;
     let dir = dir.to_str().filter(|dir| dir.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c)))?;
     Some(format!("{} {SUBCOMMAND} {dir}", crate::cli::launcher_exe()?))
@@ -38,6 +43,9 @@ pub fn gate(args: &[String]) -> i32 {
 }
 
 fn run(args: &[String]) -> Result<i32, String> {
+    if cfg!(not(unix)) {
+        return Err(NOT_ON_WINDOWS.into());
+    }
     let [dir, command @ ..] = args else {
         return Err("missing the session folder".into());
     };
@@ -75,6 +83,18 @@ mod tests {
         assert!(!is_assignment("--flag=1"));
         assert!(!is_assignment("=x"));
         assert!(!is_assignment("1A=x"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nothing_runs_outside_the_sandbox_on_windows() {
+        let id = uuid::Uuid::new_v4();
+        let dir = std::env::temp_dir().join(crate::cli::quest_temp_name(id));
+        std::fs::create_dir(&dir).unwrap();
+        crate::cli::mark_private_temp_owner(&dir, id, &dir).unwrap();
+        let answers = (launcher(&dir), run(&[dir.display().to_string(), "cmd".into(), "/c".into(), "exit".into()]));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(answers, (None, Err(NOT_ON_WINDOWS.to_string())));
     }
 
     #[test]
