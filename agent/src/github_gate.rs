@@ -2087,19 +2087,16 @@ fn real_binary(tool: &str) -> Option<PathBuf> {
         }
         let candidate = dir.join(tool);
         let real = candidate.canonicalize().ok()?;
-        use std::os::unix::fs::PermissionsExt;
-        let executable = std::fs::metadata(&real).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
-        (executable && Some(&real) != me.as_ref()).then_some(candidate)
+        (crate::shell::is_executable_file(&real) && Some(&real) != me.as_ref()).then_some(candidate)
     })
 }
 
 fn exec_real(tool: &str, args: &[OsString]) -> i32 {
-    use std::os::unix::process::CommandExt;
     let Some(real) = real_binary(tool) else {
         eprintln!("{tool}: command not found");
         return 127;
     };
-    let error = std::process::Command::new(real).args(args).exec();
+    let error = loka_shared::platform::exec(std::process::Command::new(real).args(args));
     eprintln!("{tool}: {error}");
     126
 }

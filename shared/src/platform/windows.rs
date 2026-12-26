@@ -664,6 +664,14 @@ pub(crate) fn is_our_folder(is_dir: bool, is_link: bool, owner: &str, us: &str) 
     is_dir && !is_link && owner == us
 }
 
+pub fn is_private_owner_file(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+pub fn exec(_command: &mut std::process::Command) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Unsupported, "Windows cannot replace this program with another one")
+}
+
 fn access_rules(sddl: &str) -> Option<String> {
     let rules = sddl.strip_prefix("D:PAI").or_else(|| sddl.strip_prefix("D:P"))?;
     Some(rules.to_string())
