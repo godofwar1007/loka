@@ -525,6 +525,7 @@ fn first_prompt(initial: &mut Option<String>, prompt: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_warm_session_the_acp_server_cannot_load_is_a_lost_session() {
         let id = "5d1e0c3a-aaaa-4bbb-8ccc-dddddddddddd";

@@ -2139,6 +2139,7 @@ mod tests {
         assert_eq!(invoked(), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_brokered_run_finds_the_shims_first_and_never_sees_a_token() {
         assert!(!give_shims(&mut tokio::process::Command::new("omp"), &BTreeMap::new()));
@@ -2227,6 +2228,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn gh_api_stays_under_this_repository_and_changes_only_work_items_commits_branches_and_files() {
         for allowed in [
@@ -2516,6 +2518,7 @@ mod tests {
         assert!(push_targets(&words("refs/heads/*:refs/heads/*"), Some("x")).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_shim_puts_its_folder_first_on_the_path_once() {
         let path = path_with_shims("/shims", Some(std::ffi::OsStr::new("/usr/bin:/shims:/bin")));
@@ -2530,6 +2533,7 @@ mod tests {
         assert!(wants_stdin(&words("pr comment 3 --body-file -")) && wants_stdin(&words("api x -F body=@-")) && !wants_stdin(&words("pr list")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn files_given_to_gh_must_stay_inside_the_quest_and_its_temp_folder() {
         let base = std::env::temp_dir().join(format!("github-gate-{}", Uuid::new_v4().simple()));
@@ -2630,6 +2634,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn git_clone_works_for_attached_repo_and_refuses_unattached_or_unsafe_clones() {
         let parsed = parse_clone(&words("--depth 1 -b main https://github.com/acme/widgets checkout")).unwrap();
@@ -2824,6 +2829,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn give_shims_preserves_git_shim_ahead_of_macos_login_shell_path_helper() {
         let base = std::env::temp_dir().join(format!("github-gate-zdot-{}", Uuid::new_v4().simple()));
