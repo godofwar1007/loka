@@ -348,6 +348,9 @@ mod tests {
                 assert!(has(&missing, &format!(r"{short}\not there yet.sock")), "{missing:?}");
                 let back = path_aliases(Path::new(short));
                 assert!(has(&back, &bash(short)), "{back:?}");
+                let deleted = path_aliases(&Path::new(short).join("deleted"));
+                let long = format!(r"{long}\deleted");
+                assert!(has(&deleted, &long) && has(&deleted, &bash(&long)), "{deleted:?}");
             }
             None => eprintln!("skipped: this drive makes no 8.3 names"),
         }

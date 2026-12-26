@@ -140,10 +140,11 @@ fn git_bash_path(plain: &Path) -> Option<PathBuf> {
 pub fn path_aliases(path: &Path) -> Vec<PathBuf> {
     let plain = plain_path(path);
     let short = short_path(path);
-    let bash = [&plain, &short].map(|form| git_bash_path(form.as_deref()?));
-    let bash_temp = long_path(path).and_then(|long| user_temp_dirs().iter().find_map(|temp| git_bash_temp_path(&long, temp)));
+    let long = long_path(path);
+    let bash = [&plain, &short, &long].map(|form| git_bash_path(form.as_deref()?));
+    let bash_temp = long.as_deref().and_then(|long| user_temp_dirs().iter().find_map(|temp| git_bash_temp_path(long, temp)));
     let mut aliases: Vec<PathBuf> = Vec::new();
-    for form in [plain, short].into_iter().chain(bash).chain([bash_temp]).flatten() {
+    for form in [plain, short, long].into_iter().chain(bash).chain([bash_temp]).flatten() {
         if form.as_os_str() != path.as_os_str() && !aliases.iter().any(|known| known.as_os_str() == form.as_os_str()) {
             aliases.push(form);
         }
