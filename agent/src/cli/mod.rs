@@ -206,7 +206,7 @@ pub(crate) fn load_device_private_paths() -> Result<()> {
 fn device_private_paths_at(path: &Path) -> std::io::Result<Vec<PathBuf>> {
     use std::io::Read;
     #[cfg(unix)]
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
 
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -218,8 +218,7 @@ fn device_private_paths_at(path: &Path) -> std::io::Result<Vec<PathBuf>> {
         Err(error) => return Err(error),
     };
     let metadata = file.metadata()?;
-    #[cfg(unix)]
-    if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != runner_uid() || metadata.mode() & 0o777 != 0o600 {
+    if !loka_shared::platform::is_private_owner_file(&metadata) {
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "device private paths must be a private owner file"));
     }
     let mut text = String::new();
@@ -271,6 +270,7 @@ static FREE_JOB_UIDS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::ne
 
 static CLI_STATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[cfg(unix)]
 pub(crate) const JOB_UMASK: libc::mode_t = 0o007;
 
 struct LeasedUid {

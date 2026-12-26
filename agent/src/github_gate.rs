@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use futures_util::future::BoxFuture;
+use loka_shared::platform::ipc::{IpcListener, IpcStream, SyncIpcStream};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -203,13 +204,16 @@ fn zdot_script(rc: &str) -> String {
 }
 
 fn install_zdot(shims: &Path) -> Result<()> {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let zdot = shims.join("zdot");
     std::fs::create_dir_all(&zdot)?;
+    #[cfg(unix)]
     std::fs::set_permissions(&zdot, std::fs::Permissions::from_mode(0o755))?;
     for rc in ZDOT_FILES {
         let path = zdot.join(rc);
         std::fs::write(&path, zdot_script(rc))?;
+        #[cfg(unix)]
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
     }
     Ok(())
@@ -261,6 +265,7 @@ pub fn login_paths(home: Option<&Path>, gh_config_dir: Option<OsString>, xdg_con
 }
 
 pub async fn start(root: &Path) -> Result<()> {
+    anyhow::ensure!(cfg!(unix), "the GitHub gate is not available on Windows yet");
     if PLACE.get().is_some() {
         return Ok(());
     }
@@ -271,17 +276,19 @@ pub async fn start(root: &Path) -> Result<()> {
     std::fs::create_dir_all(&shims)?;
     let socket = dir.join("gate.sock");
     let _ = std::fs::remove_file(&socket);
-    let listener = tokio::net::UnixListener::bind(&socket).with_context(|| format!("could not open the GitHub gate socket {}", socket.display()))?;
+    let listener = IpcListener::bind(&socket).with_context(|| format!("could not open the GitHub gate socket {}", socket.display()))?;
     crate::cli::share_with_jobs(&socket, 0o666)?;
     let exe = std::env::current_exe()?;
     for tool in TOOLS {
         let shim = shims.join(tool);
         if std::fs::read_link(&shim).ok().as_deref() != Some(exe.as_path()) {
             let _ = std::fs::remove_file(&shim);
+            #[cfg(unix)]
             std::os::unix::fs::symlink(&exe, &shim).with_context(|| format!("could not link the GitHub shim at {}", shim.display()))?;
         }
     }
     install_zdot(&shims)?;
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
@@ -356,7 +363,7 @@ fn refused(message: impl Into<String>) -> Reply {
     Reply::Refused { message: message.into() }
 }
 
-async fn answer(mut stream: tokio::net::UnixStream) -> Result<()> {
+async fn answer(mut stream: IpcStream) -> Result<()> {
     let pid = stream.peer_cred()?.pid().context("GitHub gate peer has no pid")? as u32;
     let mut asked = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), (&mut stream).take(REQUEST_LIMIT).read_to_end(&mut asked))
@@ -1101,6 +1108,12 @@ fn placeholders_filled(value: &str, repo: &str) -> String {
     filled
 }
 
+#[cfg(not(unix))]
+fn confined_read(_path: &Path, _roots: &[PathBuf]) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
 fn confined_read(path: &Path, roots: &[PathBuf]) -> Option<String> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -1126,7 +1139,7 @@ fn opened_path(file: &std::fs::File) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buffer[..length])))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn opened_path(file: &std::fs::File) -> Option<PathBuf> {
     use std::os::fd::AsRawFd;
     std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
@@ -1997,6 +2010,9 @@ fn push_targets(refspecs: &[String], current: Option<&str>) -> Result<Vec<String
 }
 
 pub fn invoked() -> Option<&'static str> {
+    if cfg!(not(unix)) {
+        return None;
+    }
     let arg0 = std::env::args_os().next()?;
     let name = Path::new(&arg0).file_name()?.to_str()?.to_string();
     TOOLS.into_iter().find(|tool| *tool == name)
@@ -2067,7 +2083,7 @@ pub fn shim(tool: &str) -> i32 {
 
 fn ask(socket: &Path, request: &Request) -> Option<Reply> {
     use std::io::{Read, Write};
-    let mut stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
+    let mut stream = SyncIpcStream::connect(socket).ok()?;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_read_timeout(Some(COMMAND_WAIT + Duration::from_secs(60)));
     stream.write_all(&serde_json::to_vec(request).ok()?).ok()?;
@@ -2087,19 +2103,16 @@ fn real_binary(tool: &str) -> Option<PathBuf> {
         }
         let candidate = dir.join(tool);
         let real = candidate.canonicalize().ok()?;
-        use std::os::unix::fs::PermissionsExt;
-        let executable = std::fs::metadata(&real).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
-        (executable && Some(&real) != me.as_ref()).then_some(candidate)
+        (crate::shell::is_executable_file(&real) && Some(&real) != me.as_ref()).then_some(candidate)
     })
 }
 
 fn exec_real(tool: &str, args: &[OsString]) -> i32 {
-    use std::os::unix::process::CommandExt;
     let Some(real) = real_binary(tool) else {
         eprintln!("{tool}: command not found");
         return 127;
     };
-    let error = std::process::Command::new(real).args(args).exec();
+    let error = loka_shared::platform::exec(std::process::Command::new(real).args(args));
     eprintln!("{tool}: {error}");
     126
 }

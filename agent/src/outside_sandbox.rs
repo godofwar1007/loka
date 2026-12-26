@@ -1,10 +1,14 @@
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
 pub const SUBCOMMAND: &str = "outside";
 
+const NOT_ON_WINDOWS: &str = "running a command outside the sandbox is not available on Windows yet";
+
 pub fn launcher(temp_dir: &Path) -> Option<String> {
+    if cfg!(not(unix)) {
+        return None;
+    }
     let dir = crate::own_processes::owned_dir(temp_dir)?;
     let dir = dir.to_str().filter(|dir| dir.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c)))?;
     Some(format!("{} {SUBCOMMAND} {dir}", crate::cli::launcher_exe()?))
@@ -39,6 +43,9 @@ pub fn gate(args: &[String]) -> i32 {
 }
 
 fn run(args: &[String]) -> Result<i32, String> {
+    if cfg!(not(unix)) {
+        return Err(NOT_ON_WINDOWS.into());
+    }
     let [dir, command @ ..] = args else {
         return Err("missing the session folder".into());
     };
@@ -55,7 +62,7 @@ fn run(args: &[String]) -> Result<i32, String> {
             child.env(name, value);
         }
     }
-    Err(format!("could not run {program}: {}", child.exec()))
+    Err(format!("could not run {program}: {}", loka_shared::platform::exec(&mut child)))
 }
 
 fn is_assignment(word: &str) -> bool {

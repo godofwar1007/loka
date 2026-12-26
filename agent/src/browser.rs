@@ -6,6 +6,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use loka_shared::platform::ipc::SyncIpcStream;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -35,11 +36,18 @@ pub fn media_dir(root: &Path, agent_id: Uuid) -> PathBuf {
 }
 
 pub fn available() -> bool {
-    std::env::var("WORLD_BROWSER").map_or(true, |v| !matches!(v.trim(), "off" | "0" | "false"))
+    cfg!(unix)
+        && std::env::var("WORLD_BROWSER").map_or(true, |v| !matches!(v.trim(), "off" | "0" | "false"))
         && real_binary().is_some()
         && crate::cli::launcher_exe().is_some()
 }
 
+#[cfg(not(unix))]
+pub(crate) fn real_home() -> Option<PathBuf> {
+    loka_shared::platform::home_dir().filter(|home| !home.is_empty()).map(PathBuf::from)
+}
+
+#[cfg(unix)]
 pub(crate) fn real_home() -> Option<PathBuf> {
     let mut buf = vec![0 as libc::c_char; 4096];
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
@@ -243,7 +251,7 @@ pub(crate) fn ask_socket(socket: Option<OsString>, args: &[String]) -> Result<An
 fn ask_at(socket: Option<OsString>, args: &[String]) -> Result<Answer, Refusal> {
     let socket = socket.filter(|socket| !socket.is_empty()).ok_or_else(|| Refusal::Usage(OUTSIDE_A_RUN.into()))?;
     let socket_path = PathBuf::from(&socket);
-    let mut stream = std::os::unix::net::UnixStream::connect(&socket_path).map_err(|err| {
+    let mut stream = SyncIpcStream::connect(&socket_path).map_err(|err| {
         let blocked = err.kind() == std::io::ErrorKind::PermissionDenied || inside_sandbox();
         Refusal::Usage(silent_note(blocked))
     })?;
@@ -259,7 +267,7 @@ fn silent_note(inside: bool) -> String {
     }
 }
 
-pub(crate) fn request(stream: &mut std::os::unix::net::UnixStream, args: &[String], trusted: impl Fn(u32) -> bool) -> Result<Answer, Refusal> {
+pub(crate) fn request(stream: &mut SyncIpcStream, args: &[String], trusted: impl Fn(u32) -> bool) -> Result<Answer, Refusal> {
     use std::io::{Read, Write};
     if !peer_pid(stream).is_some_and(trusted) {
         return Err(Refusal::Usage(NOT_THE_RUNNER.into()));
@@ -291,6 +299,16 @@ fn started_me(pid: u32) -> bool {
     started_me_for(pid, None, None)
 }
 
+#[cfg(unix)]
+fn is_our_uid(uid: u32) -> bool {
+    uid == unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn is_our_uid(_uid: u32) -> bool {
+    false
+}
+
 fn started_me_for(pid: u32, socket: Option<&Path>, peer_euid: Option<u32>) -> bool {
     let mine = std::env::current_exe().ok().and_then(|exe| exe.canonicalize().ok());
     let runs_runner = |candidate: u32| match crate::cli::process_exe_checked(candidate) {
@@ -314,7 +332,7 @@ fn started_me_for(pid: u32, socket: Option<&Path>, peer_euid: Option<u32>) -> bo
             let me = std::process::id();
             pid > 1
                 && pid != me
-                && peer_euid == Some(unsafe { libc::geteuid() })
+                && peer_euid.is_some_and(is_our_uid)
                 && socket.is_some_and(trusted_socket_path)
         }
     }
@@ -387,6 +405,12 @@ fn matching_worker_socket(socket: &Path, root: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(unix))]
+fn trusted_socket_path_for(_socket: &Path, _cwd: Option<&Path>, _expected: Option<&Path>, _reject_quest_temp: bool) -> bool {
+    false
+}
+
+#[cfg(unix)]
 fn trusted_socket_path_for(socket: &Path, cwd: Option<&Path>, expected: Option<&Path>, reject_quest_temp: bool) -> bool {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     if socket.file_name().and_then(|name| name.to_str()) != Some("browser.sock") {
@@ -473,7 +497,7 @@ fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn peer_pid(_stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+fn peer_pid(_stream: &SyncIpcStream) -> Option<u32> {
     None
 }
 
@@ -496,7 +520,7 @@ fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn peer_uid(_stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+fn peer_uid(_stream: &SyncIpcStream) -> Option<u32> {
     None
 }
 
@@ -525,6 +549,12 @@ fn known_roots(home: &Path) -> Vec<PathBuf> {
     roots
 }
 
+#[cfg(not(unix))]
+fn owned_real_dir(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
 fn owned_real_dir(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == unsafe { libc::geteuid() })
@@ -553,7 +583,12 @@ pub fn socket_for(root: &Path) -> std::io::Result<PathBuf> {
     crate::cli::socket_path(&root.join(SOCKET))
 }
 
+pub const NOT_ON_WINDOWS: &str = "the agent browser is not available on Windows yet";
+
 pub fn socket_for_worker(root: &Path, pid: u32) -> std::io::Result<PathBuf> {
+    if cfg!(not(unix)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, NOT_ON_WINDOWS));
+    }
     let wanted = root.join("leases").join(format!("w-{pid}")).join("browser.sock");
     let path = crate::cli::socket_path(&wanted)?;
     if let Some(parent) = path.parent() {
@@ -1157,6 +1192,12 @@ fn write_atomic(file: &Path, text: &str) -> std::io::Result<()> {
 
 const NO_PROFILE: &str = "this agent has no browser profile on this Mac";
 
+#[cfg(not(unix))]
+fn prepare_profile(_place: &Place) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(unix)]
 fn prepare_profile(place: &Place) -> Option<PathBuf> {
     if std::fs::symlink_metadata(place.profile()).is_err() {
         use std::os::unix::fs::DirBuilderExt;
@@ -1165,6 +1206,12 @@ fn prepare_profile(place: &Place) -> Option<PathBuf> {
     profile_ok(place)
 }
 
+#[cfg(not(unix))]
+fn profile_ok(_place: &Place) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(unix)]
 fn profile_ok(place: &Place) -> Option<PathBuf> {
     let dir = place.profile();
     let meta = std::fs::symlink_metadata(&dir).ok()?;
@@ -2163,6 +2210,14 @@ fn save_ledger(place: &Place, ledger: &Ledger) -> std::io::Result<()> {
 
 struct Lock(std::fs::File);
 
+#[cfg(not(unix))]
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+#[cfg(unix)]
 impl Drop for Lock {
     fn drop(&mut self) {
         use std::os::unix::io::AsRawFd;
@@ -2173,14 +2228,29 @@ impl Drop for Lock {
 }
 const LOCK_FAILED: &str = "could not take the browser lock on this Mac";
 
+#[cfg(not(unix))]
+fn lock(place: &Place) -> Result<Lock, Refusal> {
+    let open = || std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(place.lock_file());
+    open().and_then(|file| file.lock().map(|()| Lock(file))).map_err(|_| Refusal::Usage(LOCK_FAILED.into()))
+}
+
+#[cfg(not(unix))]
+fn try_lock(place: &Place) -> Option<Lock> {
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(place.lock_file()).ok()?;
+    file.try_lock().is_ok().then(|| Lock(file))
+}
+
+#[cfg(unix)]
 fn lock(place: &Place) -> Result<Lock, Refusal> {
     lock_with(place, libc::LOCK_EX).ok_or_else(|| Refusal::Usage(LOCK_FAILED.into()))
 }
 
+#[cfg(unix)]
 fn try_lock(place: &Place) -> Option<Lock> {
     lock_with(place, libc::LOCK_EX | libc::LOCK_NB)
 }
 
+#[cfg(unix)]
 fn lock_with(place: &Place, mode: libc::c_int) -> Option<Lock> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
@@ -2527,6 +2597,12 @@ fn stop_leftover_chrome(place: &Place, wait: std::time::Duration) {
     if gone_within(wait) {
         return;
     }
+    #[cfg(not(unix))]
+    if let Ok(pid) = u32::try_from(pid) {
+        tracing::warn!(pid, "Stopping an agent browser that outlived its runs");
+        loka_shared::platform::process::terminate_checked_blocking(&[loka_shared::platform::process::ProcessId { pid, started_at: Some(started) }], wait);
+    }
+    #[cfg(unix)]
     for signal in [libc::SIGTERM, libc::SIGKILL] {
         if !ours() {
             return;
@@ -2548,13 +2624,19 @@ fn chrome_holder(profile: &Path) -> Option<Option<i32>> {
     }
 }
 
-fn lock_holder(target: &Path) -> Option<libc::pid_t> {
+fn lock_holder(target: &Path) -> Option<i32> {
     let text = target.to_str()?;
-    let pid: libc::pid_t = text.rsplit_once('-')?.1.parse().ok()?;
+    let pid: i32 = text.rsplit_once('-')?.1.parse().ok()?;
     (pid > 0).then_some(pid)
 }
 
-fn process_alive(pid: libc::pid_t) -> bool {
+#[cfg(not(unix))]
+fn process_alive(pid: i32) -> bool {
+    u32::try_from(pid).is_ok_and(loka_shared::platform::process::is_process_alive)
+}
+
+#[cfg(unix)]
+fn process_alive(pid: i32) -> bool {
     let alive = unsafe { libc::kill(pid, 0) == 0 };
     alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }

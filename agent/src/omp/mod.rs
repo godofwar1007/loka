@@ -71,7 +71,7 @@ fn local_auth_at_with_private_paths(root: &Path, device_private_paths: &[PathBuf
 fn read_local_auth(path: &Path, device_private_paths: &[PathBuf]) -> std::io::Result<LocalVertexAuth> {
     use std::io::Read;
     #[cfg(unix)]
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
 
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -79,8 +79,7 @@ fn read_local_auth(path: &Path, device_private_paths: &[PathBuf]) -> std::io::Re
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let mut file = options.open(path)?;
     let metadata = file.metadata()?;
-    #[cfg(unix)]
-    if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != crate::cli::runner_uid() || metadata.mode() & 0o777 != 0o600 {
+    if !loka_shared::platform::is_private_owner_file(&metadata) {
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "local omp authentication must be a private owner file"));
     }
     let mut text = String::new();
@@ -162,9 +161,6 @@ pub(crate) fn validated_vertex_adc_path(value: &str) -> Result<PathBuf> {
 }
 
 pub(crate) fn validated_vertex_adc_path_in(value: &str, home: &Path) -> Result<PathBuf> {
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
-
     let configured = PathBuf::from(value);
     let canonical_home = std::fs::canonicalize(home).context("failed to validate the Vertex credential file grant")?;
     let canonical = std::fs::canonicalize(&configured).context("failed to validate the Vertex credential file grant")?;
@@ -179,8 +175,7 @@ pub(crate) fn validated_vertex_adc_path_in(value: &str, home: &Path) -> Result<P
         bail!("invalid Vertex credential file grant");
     }
     let metadata = std::fs::symlink_metadata(&canonical).context("failed to validate the Vertex credential file grant")?;
-    #[cfg(unix)]
-    if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != crate::cli::runner_uid() || metadata.mode() & 0o777 != 0o600 {
+    if !loka_shared::platform::is_private_owner_file(&metadata) {
         bail!("Vertex credential file grant must name a private owner file");
     }
     Ok(canonical)

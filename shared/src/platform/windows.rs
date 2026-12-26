@@ -16,8 +16,8 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_ELEVATION,
+    TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
@@ -662,6 +662,58 @@ fn keep_dir_private(dir: &Path, wanted: &LocalAllocGuard) -> std::io::Result<()>
 
 pub(crate) fn is_our_folder(is_dir: bool, is_link: bool, owner: &str, us: &str) -> bool {
     is_dir && !is_link && owner == us
+}
+
+pub fn is_own_folder(dir: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let checked = || {
+        let folder = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir)?;
+        let found = folder.metadata()?;
+        let ours = is_our_owner(&owner_sid(&folder, SE_FILE_OBJECT)?, &current_user_sid()?, is_elevated()?);
+        Ok::<bool, std::io::Error>(found.is_dir() && !found.file_type().is_symlink() && ours)
+    };
+    checked().unwrap_or(false)
+}
+
+const ADMINISTRATORS: &str = "S-1-5-32-544";
+
+pub(crate) fn is_our_owner(owner: &str, us: &str, elevated: bool) -> bool {
+    owner == us || (elevated && owner == ADMINISTRATORS)
+}
+
+fn is_elevated() -> std::io::Result<bool> {
+    let mut raw_token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let token = WinHandle(raw_token);
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut read = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut read,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(elevation.TokenIsElevated != 0)
+}
+
+pub fn is_private_owner_file(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+pub fn exec(_command: &mut std::process::Command) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Unsupported, "Windows cannot replace this program with another one")
 }
 
 fn access_rules(sddl: &str) -> Option<String> {
