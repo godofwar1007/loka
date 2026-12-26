@@ -751,6 +751,30 @@ pub fn shell_path(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\\', "/").replace('\'', r"'\''"))
 }
 
+pub struct StopSignals {
+    ctrl_c: tokio::signal::windows::CtrlC,
+    ctrl_break: tokio::signal::windows::CtrlBreak,
+    close: tokio::signal::windows::CtrlClose,
+}
+
+impl StopSignals {
+    pub fn listen() -> std::io::Result<Self> {
+        Ok(Self {
+            ctrl_c: tokio::signal::windows::ctrl_c()?,
+            ctrl_break: tokio::signal::windows::ctrl_break()?,
+            close: tokio::signal::windows::ctrl_close()?,
+        })
+    }
+
+    pub async fn recv(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.ctrl_c.recv() => "Ctrl+C",
+            _ = self.ctrl_break.recv() => "Ctrl+Break",
+            _ = self.close.recv() => "a closed console window",
+        }
+    }
+}
+
 pub fn exec(_command: &mut std::process::Command) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Unsupported, "Windows cannot replace this program with another one")
 }
