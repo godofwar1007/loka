@@ -13,6 +13,7 @@ pub use unix::{
     SHORT_SOCKET_PATHS,
     account_shell,
     check_home,
+    child_home,
     create_dir_with_private_acl,
     disk_bytes,
     disk_space,
@@ -26,6 +27,7 @@ pub use unix::{
     is_private_owner_file,
     login_shell,
     open_files,
+    own_env,
     path_aliases,
     private_files_dir,
     process_cpu_seconds,
@@ -45,6 +47,7 @@ pub use windows::{
     SHORT_SOCKET_PATHS,
     account_shell,
     check_home,
+    child_home,
     create_dir_with_private_acl,
     disk_bytes,
     disk_space,
@@ -58,6 +61,7 @@ pub use windows::{
     is_private_owner_file,
     login_shell,
     open_files,
+    own_env,
     path_aliases,
     private_files_dir,
     process_cpu_seconds,
@@ -542,6 +546,17 @@ mod tests {
             assert_eq!(private_files_dir(shared.clone()).unwrap(), dir, "the same folder is used again");
         }
         std::fs::remove_dir_all(&shared).unwrap();
+    }
+
+    #[test]
+    fn a_childs_home_counts_only_as_a_full_path_on_windows() {
+        for relative in ["", "somewhere", r"\no-drive"] {
+            assert_eq!(child_home(relative.into()).is_some(), cfg!(unix), "{relative}");
+        }
+        let full = std::env::temp_dir();
+        assert_eq!(child_home(full.clone().into_os_string()), Some(full));
+        assert_eq!(own_env(HOME_VAR).map(std::ffi::OsString::from), home_dir());
+        assert_eq!(own_env("LOKA_NOT_SET_ANYWHERE"), None);
     }
 
     #[test]

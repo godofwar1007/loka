@@ -850,7 +850,7 @@ pub fn append_git_config(command: &mut tokio::process::Command, entries: &[(&str
 }
 
 pub fn sign_with_loka_key(command: &mut tokio::process::Command, dir: &Path) -> Signing {
-    let home = command_env(command.as_std(), loka_shared::platform::HOME_VAR).map(PathBuf::from);
+    let home = command_env(command.as_std(), loka_shared::platform::HOME_VAR).and_then(loka_shared::platform::child_home);
     let path = command_env(command.as_std(), "PATH").or_else(|| std::env::var_os("PATH"));
     let git = git_signing_for(Some(command.as_std()), dir);
     let choice = signing_choice(&git, home.as_deref(), path.as_deref());
