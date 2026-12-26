@@ -202,6 +202,9 @@ fn run(args: &[String]) -> Result<i32, String> {
     Ok(if refused || !left.is_empty() { 1 } else { 0 })
 }
 
+#[cfg(all(test, windows))]
+mod windows_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
