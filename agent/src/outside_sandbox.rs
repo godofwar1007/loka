@@ -1,4 +1,3 @@
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -55,7 +54,7 @@ fn run(args: &[String]) -> Result<i32, String> {
             child.env(name, value);
         }
     }
-    Err(format!("could not run {program}: {}", child.exec()))
+    Err(format!("could not run {program}: {}", loka_shared::platform::exec(&mut child)))
 }
 
 fn is_assignment(word: &str) -> bool {
