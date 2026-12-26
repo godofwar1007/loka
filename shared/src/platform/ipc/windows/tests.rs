@@ -857,6 +857,18 @@ async fn a_marker_that_another_program_holds_is_read_again_for_a_short_time() {
 }
 
 #[tokio::test]
+async fn a_caller_can_choose_how_long_it_waits_for_a_busy_pipe() {
+    let folder = Folder::new();
+    let _listener = IpcListener::bind(folder.socket()).unwrap();
+    let _first = connect_within(folder.socket(), Duration::from_millis(500)).unwrap();
+    let started = Instant::now();
+    let error = connect_within(folder.socket(), Duration::from_millis(500)).unwrap_err();
+    let took = started.elapsed();
+    assert_eq!((error.kind(), error.to_string()), (ErrorKind::TimedOut, "the pipe stayed busy".to_string()));
+    assert!((Duration::from_millis(500)..Duration::from_secs(3)).contains(&took), "{took:?}");
+}
+
+#[tokio::test]
 async fn a_pipe_that_belongs_to_another_user_is_refused() {
     let theirs = ["wkssvc", "srvsvc", "lsass"]
         .iter()

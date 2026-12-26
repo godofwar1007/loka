@@ -169,8 +169,8 @@ fn opened<P: AsRawHandle>(attempt: io::Result<P>) -> io::Result<Option<P>> {
     }
 }
 
-fn busy_wait(since: Instant) -> io::Result<Duration> {
-    if since.elapsed() >= BUSY_LIMIT {
+fn busy_wait(since: Instant, limit: Duration) -> io::Result<Duration> {
+    if since.elapsed() >= limit {
         return Err(io::Error::new(io::ErrorKind::TimedOut, "the pipe stayed busy"));
     }
     Ok(Duration::from_millis(1 + u64::from(Uuid::new_v4().as_bytes()[0] % 10)))
@@ -276,7 +276,7 @@ impl IpcStream {
             if let Some(client) = opened(attempt)? {
                 return Ok(Self { pipe: Pipe::Client(client), peer: PeerCred { pid: None } });
             }
-            tokio::time::sleep(busy_wait(started)?).await;
+            tokio::time::sleep(busy_wait(started, BUSY_LIMIT)?).await;
         }
     }
 
@@ -447,6 +447,17 @@ impl Shared {
 #[derive(Debug)]
 pub struct SyncIpcStream(Arc<Shared>);
 
+pub fn connect_within(path: impl AsRef<Path>, limit: Duration) -> io::Result<SyncIpcStream> {
+    let name = read_marker_blocking(path.as_ref())?;
+    let started = Instant::now();
+    loop {
+        if let Some(pipe) = opened(open_blocking(&name))? {
+            return SyncIpcStream::new(pipe);
+        }
+        std::thread::sleep(busy_wait(started, limit)?);
+    }
+}
+
 impl SyncIpcStream {
     fn new(pipe: OwnedHandle) -> io::Result<Self> {
         Ok(Self(Arc::new(Shared {
@@ -458,14 +469,7 @@ impl SyncIpcStream {
     }
 
     pub fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
-        let name = read_marker_blocking(path.as_ref())?;
-        let started = Instant::now();
-        loop {
-            if let Some(pipe) = opened(open_blocking(&name))? {
-                return Self::new(pipe);
-            }
-            std::thread::sleep(busy_wait(started)?);
-        }
+        connect_within(path, BUSY_LIMIT)
     }
 
     pub fn pair() -> io::Result<(Self, Self)> {

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use loka_shared::platform::ipc::{is_same_user, IpcListener, IpcStream, SyncIpcStream};
+use loka_shared::platform::ipc::{connect_within, is_same_user, IpcListener, IpcStream};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Notify};
@@ -275,7 +275,7 @@ pub(crate) fn query_worker_sync(socket: &Path) -> Option<WorkerStatus> {
 
 pub(crate) fn send_control_sync(socket: &Path, op: &str) -> Option<WorkerStatus> {
     use std::io::{BufRead, BufReader as StdBufReader, Write};
-    let mut stream = SyncIpcStream::connect(socket).ok()?;
+    let mut stream = connect_within(socket, Duration::from_millis(500)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     let body = format!("{{\"op\":\"{op}\"}}\n");
@@ -362,6 +362,20 @@ mod tests {
 
         drop(guard);
         assert!(!sock.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_no_longer_answers_is_given_up_on_soon() {
+        let dir = std::env::temp_dir().join(format!("loka-ctrl-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("1.sock");
+        let _stuck = IpcListener::bind(&sock).unwrap();
+        for query in 0..3 {
+            let asked = std::time::Instant::now();
+            assert_eq!(query_worker_sync(&sock), None);
+            assert!(asked.elapsed() < Duration::from_secs(3), "query {query} took {:?}", asked.elapsed());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
