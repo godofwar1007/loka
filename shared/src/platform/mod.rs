@@ -9,46 +9,66 @@ mod windows;
 pub use unix::{
     HOME_VAR,
     HOST_ENV,
+    RESERVED_ENV,
     SHORT_SOCKET_PATHS,
     account_shell,
     check_home,
+    child_home,
     create_dir_with_private_acl,
     disk_bytes,
     disk_space,
     env_name_starts_with,
+    exec,
+    git_credentials_dir,
     hide_process_memory,
     home_dir,
     host_name,
+    is_own_folder,
+    is_private_owner_file,
     login_shell,
     open_files,
+    own_env,
     path_aliases,
+    private_files_dir,
     process_cpu_seconds,
     raise_open_files,
     resident_bytes,
     same_env_name,
+    shell_path,
     write_private_file,
 };
+#[cfg(windows)]
+pub use windows::{StopSignals, is_same_file};
 #[cfg(windows)]
 pub use windows::{
     HOME_VAR,
     HOST_ENV,
+    RESERVED_ENV,
     SHORT_SOCKET_PATHS,
     account_shell,
     check_home,
+    child_home,
     create_dir_with_private_acl,
     disk_bytes,
     disk_space,
     env_name_starts_with,
+    exec,
+    git_credentials_dir,
     hide_process_memory,
     home_dir,
     host_name,
+    is_own_folder,
+    is_private_owner_file,
     login_shell,
     open_files,
+    own_env,
     path_aliases,
+    private_files_dir,
     process_cpu_seconds,
     raise_open_files,
     resident_bytes,
     same_env_name,
+    shell_path,
     write_private_file,
 };
 
@@ -439,7 +459,8 @@ mod tests {
         let us = windows::current_user_sid().unwrap();
         let holders: Vec<&str> = sddl.split('(').skip(1).map(|rule| rule.trim_end_matches(')').rsplit(';').next().unwrap()).collect();
         let full = sddl.split('(').skip(1).all(|rule| rule.starts_with("A;") && rule.contains(";FA;"));
-        full && holders.len() == 2 && holders.contains(&us.as_str()) && holders.contains(&"SY")
+        let ours = holders.contains(&us.as_str()) || (us.ends_with("-500") && holders.contains(&"LA"));
+        full && holders.len() == 2 && ours && holders.contains(&"SY")
     }
 
     #[cfg(windows)]
@@ -466,6 +487,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("loka-open-{}", Uuid::new_v4().simple()));
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("old"), "secret").unwrap();
+        let us = format!("*{}", windows::current_user_sid().unwrap());
+        let owned = std::process::Command::new("icacls").arg(&dir).args(["/setowner", &us]).output().unwrap();
+        assert!(owned.status.success(), "{owned:?}");
         let everyone = std::process::Command::new("icacls").arg(&dir).args(["/grant", "*S-1-1-0:(OI)(CI)F"]).output().unwrap();
         assert!(everyone.status.success(), "{everyone:?}");
         assert!(!only_we_and_the_system_have_access(&dir) && !only_we_and_the_system_have_access(&dir.join("old")));
@@ -510,6 +534,89 @@ mod tests {
         assert!(!windows::is_our_folder(false, false, &us, &us));
         let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
         assert_eq!(create_dir_with_private_acl(&system).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn secret_files_get_a_private_folder_only_on_windows() {
+        let shared = std::env::temp_dir().join(format!("loka-shared-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir(&shared).unwrap();
+        let dir = private_files_dir(shared.clone()).unwrap();
+        #[cfg(unix)]
+        assert_eq!(dir, shared);
+        #[cfg(windows)]
+        {
+            assert_eq!(dir.parent(), Some(shared.as_path()));
+            assert!(only_we_and_the_system_have_access(&dir));
+            assert_eq!(private_files_dir(shared.clone()).unwrap(), dir, "the same folder is used again");
+        }
+        std::fs::remove_dir_all(&shared).unwrap();
+    }
+
+    #[test]
+    fn a_childs_home_counts_only_as_a_full_path_on_windows() {
+        for relative in ["", "somewhere", r"\no-drive"] {
+            assert_eq!(child_home(relative.into()).is_some(), cfg!(unix), "{relative}");
+        }
+        let full = std::env::temp_dir();
+        assert_eq!(child_home(full.clone().into_os_string()), Some(full));
+        assert_eq!(own_env(HOME_VAR).map(std::ffi::OsString::from), home_dir());
+        assert_eq!(own_env("LOKA_NOT_SET_ANYWHERE"), None);
+    }
+
+    #[test]
+    fn a_folder_we_made_is_our_own_and_a_file_or_a_missing_one_is_not() {
+        let base = std::env::temp_dir().join(format!("loka-own-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir(&base).unwrap();
+        std::fs::write(base.join("file"), "x").unwrap();
+        assert!(is_own_folder(&base));
+        assert!(!is_own_folder(&base.join("file")));
+        assert!(!is_own_folder(&base.join("missing")));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_or_a_folder_of_another_owner_is_not_our_own() {
+        let base = std::env::temp_dir().join(format!("loka-own-{}", Uuid::new_v4().simple()));
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let junction = base.join("junction");
+        let made = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(&junction).arg(&elsewhere).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(is_own_folder(&elsewhere) && !is_own_folder(&junction));
+        std::fs::remove_dir(&junction).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(!is_own_folder(&std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32")));
+
+        let (us, administrators) = (windows::current_user_sid().unwrap(), "S-1-5-32-544");
+        assert!(windows::is_our_owner(&us, &us, false));
+        assert!(windows::is_our_owner(administrators, &us, true));
+        assert!(!windows::is_our_owner(administrators, &us, false), "another administrator could have made it");
+        assert!(!windows::is_our_owner("S-1-5-18", &us, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn two_names_of_one_file_are_the_same_file_and_a_copy_is_not() {
+        let base = std::env::temp_dir().join(format!("loka-same-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir(&base).unwrap();
+        let (file, link, copy) = (base.join("file"), base.join("link"), base.join("copy"));
+        std::fs::write(&file, "text").unwrap();
+        std::fs::hard_link(&file, &link).unwrap();
+        std::fs::copy(&file, &copy).unwrap();
+        assert!(is_same_file(&file, &link).unwrap());
+        assert!(!is_same_file(&file, &copy).unwrap());
+        assert!(is_same_file(&file, &base.join("missing")).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_private_owner_file_is_only_accepted_where_it_can_be_checked() {
+        let path = std::env::temp_dir().join(format!("loka-owner-file-{}", Uuid::new_v4().simple()));
+        write_private_file(&path, b"secret").unwrap();
+        assert_eq!(is_private_owner_file(&std::fs::symlink_metadata(&path).unwrap()), cfg!(unix));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!is_private_owner_file(&std::fs::symlink_metadata(std::env::temp_dir()).unwrap()));
     }
 
     #[test]

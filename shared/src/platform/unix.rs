@@ -11,6 +11,14 @@ pub fn home_dir() -> Option<OsString> {
     std::env::var_os(HOME_VAR)
 }
 
+pub fn child_home(value: OsString) -> Option<PathBuf> {
+    Some(value.into())
+}
+
+pub fn own_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 pub fn check_home() -> std::io::Result<()> {
     Ok(())
 }
@@ -22,6 +30,8 @@ pub fn path_aliases(_path: &Path) -> Vec<PathBuf> {
 }
 
 pub const HOST_ENV: &[&str] = &[];
+
+pub const RESERVED_ENV: &[&str] = &[];
 
 pub fn same_env_name(name: &str, other: &str) -> bool {
     name == other
@@ -155,6 +165,32 @@ pub fn account_shell() -> Option<String> {
 
 pub fn create_dir_with_private_acl(_dir: &Path) -> std::io::Result<()> {
     Ok(())
+}
+
+pub fn private_files_dir(shared: PathBuf) -> std::io::Result<PathBuf> {
+    Ok(shared)
+}
+
+pub fn git_credentials_dir() -> std::io::Result<PathBuf> {
+    Ok(PathBuf::from("/tmp"))
+}
+
+pub fn is_own_folder(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir() && meta.uid() == unsafe { libc::geteuid() })
+}
+
+pub fn is_private_owner_file(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_file() && meta.nlink() == 1 && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o777 == 0o600
+}
+
+pub fn shell_path(path: &Path) -> String {
+    path.display().to_string()
+}
+
+pub fn exec(command: &mut std::process::Command) -> std::io::Error {
+    std::os::unix::process::CommandExt::exec(command)
 }
 
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

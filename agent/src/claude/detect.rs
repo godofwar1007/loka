@@ -251,7 +251,7 @@ fn newest_nvm_bin(nvm: &Path) -> Option<PathBuf> {
 
 pub(crate) fn search_dirs(env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = env("PATH").map(|path| std::env::split_paths(&path).collect()).unwrap_or_default();
-    let home = env(loka_shared::platform::HOME_VAR).filter(|home| !home.is_empty()).map(PathBuf::from);
+    let home = env(loka_shared::platform::HOME_VAR).filter(|home| !home.is_empty()).and_then(|home| loka_shared::platform::child_home(home.into()));
     let mut extra: Vec<PathBuf> = env("PNPM_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).into_iter().collect();
     for name in ["VOLTA_HOME", "BUN_INSTALL"] {
         extra.extend(env(name).filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join("bin")));
@@ -295,7 +295,7 @@ pub(crate) fn locate_with(env: &dyn Fn(&str) -> Option<String>) -> Option<(PathB
 }
 
 pub(crate) fn locate() -> Option<(PathBuf, Option<OsString>)> {
-    locate_with(&|name| std::env::var(name).ok())
+    locate_with(&loka_shared::platform::own_env)
 }
 
 pub(crate) fn installed() -> bool {
@@ -579,18 +579,19 @@ mod tests {
 
     #[test]
     fn lookup_never_searches_folders_sandboxed_jobs_can_write() {
+        let home = if cfg!(windows) { "C:/Users/sam" } else { "/Users/sam" };
         let env = |name: &str| match name {
-            "HOME" => Some("/Users/sam".to_string()),
+            loka_shared::platform::HOME_VAR => Some(home.to_string()),
             "PATH" => Some("/usr/bin".to_string()),
             _ => None,
         };
         let dirs = search_dirs(&env);
-        let writable = crate::claude::sandbox::writable_in(Path::new("/Users/sam"));
+        let writable = crate::claude::sandbox::writable_in(Path::new(home));
         for dir in dirs.iter().filter(|d| d.as_path() != Path::new("/usr/bin")) {
             assert!(!writable.iter().any(|root| dir.starts_with(root)), "{} is writable inside the sandbox", dir.display());
         }
-        assert!(dirs.contains(&PathBuf::from("/Users/sam/.yarn/bin")));
-        assert!(dirs.contains(&PathBuf::from("/Users/sam/Library/pnpm")));
+        assert!(dirs.contains(&Path::new(home).join(".yarn/bin")));
+        assert!(dirs.contains(&Path::new(home).join("Library/pnpm")));
     }
 
     #[test]
@@ -715,6 +716,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_remembered_sign_in_is_kept_apart_per_provider_route() {
         let dir = std::env::temp_dir().join(format!("claude-sign-in-routes-{}", uuid::Uuid::new_v4()));
@@ -738,14 +740,17 @@ mod tests {
 
     #[test]
     fn the_sign_in_is_remembered_per_config_dir_of_the_job_user() {
-        let job = ClaudeEnv::from_pairs(&[("HOME", "/runner/tmp/2001")], &[]);
-        let other_job = ClaudeEnv::from_pairs(&[("HOME", "/runner/tmp/2002")], &[]);
-        let shared = ClaudeEnv::from_pairs(&[("HOME", "/runner/tmp/2001"), ("CLAUDE_CONFIG_DIR", "/persist/claude")], &[]);
-        assert_eq!(job.config_dir(), Some(PathBuf::from("/runner/tmp/2001/.claude")));
+        use loka_shared::platform::HOME_VAR;
+        let (home, other_home) = if cfg!(windows) { ("C:/runner/tmp/2001", "C:/runner/tmp/2002") } else { ("/runner/tmp/2001", "/runner/tmp/2002") };
+        let job = ClaudeEnv::from_pairs(&[(HOME_VAR, home)], &[]);
+        let other_job = ClaudeEnv::from_pairs(&[(HOME_VAR, other_home)], &[]);
+        let shared = ClaudeEnv::from_pairs(&[(HOME_VAR, home), ("CLAUDE_CONFIG_DIR", "/persist/claude")], &[]);
+        assert_eq!(job.config_dir(), Some(Path::new(home).join(".claude")));
         assert_ne!(job.config_dir(), other_job.config_dir());
         assert_eq!(shared.config_dir(), Some(PathBuf::from("/persist/claude")), "an explicit config dir wins over the job home");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_stored_sign_in_check_asks_the_cli_without_any_key() {
         let dir = std::env::temp_dir().join(format!("claude-sign-in-{}", uuid::Uuid::new_v4()));
@@ -820,6 +825,16 @@ mod tests {
         auto_cache().lock().unwrap().clear();
         let _ = std::fs::remove_dir_all(&root);
         assert!(written.contains("ok"), "the fallback run could not write: {}", result.output);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_home_that_is_no_full_path_is_no_home() {
+        for (home, found) in [("relative", false), (r"C:\Users\Ana", true)] {
+            let env = |name: &str| (name == loka_shared::platform::HOME_VAR).then(|| home.to_string());
+            assert_eq!(super::super::config_dir_from(&env).is_some(), found, "{home}");
+            assert_eq!(search_dirs(&env).iter().any(|dir| dir.starts_with(home)), found, "{home}");
+        }
     }
 
     #[cfg(unix)]

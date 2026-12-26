@@ -41,6 +41,7 @@ pub(crate) fn run_temp(working_dir: &Path) -> std::io::Result<RunTemp> {
     }
     let dir = crate::cli::temp_dir().join(format!("loka-cursor-tmp-{}", uuid::Uuid::new_v4().simple()));
     let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(&dir)?;
@@ -247,6 +248,7 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn cursor_reads_every_gate_in_both_spellings_and_never_writes_it() {
         let gates = crate::cli::gate_fixture::listening();
@@ -311,6 +313,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn cursor_honors_allowed_domains_skills_outputs_and_readonly_mounts() {
         let base = std::env::temp_dir().join(format!("loka-cursor-allow-{}", uuid::Uuid::new_v4().simple()));

@@ -18,6 +18,7 @@ const REFRESH_STALE: Duration = Duration::from_secs(5);
 const RUN_LIMIT: Duration = Duration::from_secs(10 * 60);
 const OUTPUT_CAP: usize = 2 * 1024 * 1024;
 const STOPPED: &str = "Loka stopped this run, so it can no longer run commands on your owner's Mac. Stop working and end your turn.";
+const NOT_ON_WINDOWS: &str = "Loka cannot run commands outside the sandbox on Windows yet.";
 const PLAIN_ONLY: &str = "Your owner allowed this command, but Loka runs allowed commands on their Mac only in a plain form: the program and its arguments, several joined with &&, optionally starting with cd into your quest folder. Run it again without pipes, redirections, variables, wildcards, ~ or extra shell commands, and save output inside your quest or outputs folder by the program's own flags.";
 const WRAPPER_UNREAD: &str = "Your owner allowed this command, but Loka could not read the setup steps Claude Code put around it, so it did not run. The command itself is fine and rewording it will not help. This Claude Code version may need a newer Loka: record this in your final report and keep working on independent steps.";
 const WRAPPER_COMMANDS: &[&str] = &["source", ".", "setopt", "unsetopt", "shopt", "set", "unalias", "true", "pwd", "eval", "export", "builtin", "unset"];
@@ -473,8 +474,7 @@ fn host_path(roots: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 fn lookup(name: &str, path: &[PathBuf]) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let found = |file: &Path| std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    let found = crate::shell::is_executable_file;
     if name.contains('/') {
         let wanted = std::fs::canonicalize(name).ok()?;
         let bare = Path::new(name).file_name()?.to_str()?;
@@ -542,6 +542,9 @@ fn match_plan(grants: &[JobGrant], script: &str, plan: Option<&Plan>, can_ask_to
 }
 
 pub async fn serve(pid: u32, request: Request) -> Reply {
+    if cfg!(not(unix)) {
+        return Reply::Refused { message: NOT_ON_WINDOWS.into() };
+    }
     let Some(mut found) = run_for_process(pid) else {
         return Reply::Local;
     };
@@ -685,6 +688,10 @@ impl Drop for Group {
     }
 }
 
+#[cfg(not(unix))]
+fn kill_group(_id: i32) {}
+
+#[cfg(unix)]
 fn kill_group(id: i32) {
     if id > 1 {
         unsafe {
@@ -693,6 +700,21 @@ fn kill_group(id: i32) {
     }
 }
 
+#[cfg(unix)]
+fn confine(command: &mut tokio::process::Command, roots: &[PathBuf]) -> Result<(), String> {
+    command.process_group(0);
+    unsafe {
+        command.pre_exec(cwd_guard(roots));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn confine(_command: &mut tokio::process::Command, _roots: &[PathBuf]) -> Result<(), String> {
+    Err(NOT_ON_WINDOWS.into())
+}
+
+#[cfg(unix)]
 fn cwd_guard(roots: &[PathBuf]) -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
     use std::os::unix::ffi::OsStrExt;
     let roots: Vec<Vec<u8>> = roots.iter().map(|root| root.as_os_str().as_bytes().to_vec()).collect();
@@ -727,10 +749,8 @@ async fn run_step(
 ) -> Result<i32, String> {
     use tokio::io::AsyncReadExt;
     let mut command = tokio::process::Command::new(program);
-    command.args(args).current_dir(cwd).env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).process_group(0);
-    unsafe {
-        command.pre_exec(cwd_guard(roots));
-    }
+    command.args(args).current_dir(cwd).env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    confine(&mut command, roots)?;
     let mut child = command.spawn().map_err(|error| format!("Loka could not start {} on your owner's Mac from inside the quest folder: {error}", program.display()))?;
     let group = child.id().map(|id| id as i32).unwrap_or(0);
     groups.lock().unwrap().insert(group);
@@ -880,6 +900,13 @@ mod tests {
 
     fn words(text: &str) -> Vec<String> {
         text.split_whitespace().map(String::from).collect()
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn every_command_is_refused_on_windows() {
+        let request = Request { args: vec!["-c".into(), "echo hi".into()], cwd: std::env::temp_dir(), shell: PathBuf::new(), env: BTreeMap::new() };
+        assert_eq!(serve(std::process::id(), request).await, Reply::Refused { message: NOT_ON_WINDOWS.into() });
     }
 
     #[test]
@@ -1059,6 +1086,7 @@ mod tests {
         assert!(match_plan(&[once], wrapped, parsed.as_ref(), true).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn containers_mount_only_quest_folders_and_never_take_the_host_unasked() {
         let quest = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("loka-host-{}", Uuid::new_v4().simple()));
@@ -1133,6 +1161,7 @@ mod tests {
         assert!(ok("git -C sub status", "git -C sub status"), "only what the owner named");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_step_never_starts_outside_the_quest_folders() {
         let quest = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("loka-host-{}", Uuid::new_v4().simple()));
@@ -1148,6 +1177,7 @@ mod tests {
         std::fs::remove_dir_all(&quest).ok();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn only_a_registered_run_with_a_matching_grant_runs_on_the_host() {
         let quest = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("loka-host-{}", Uuid::new_v4().simple()));
@@ -1180,6 +1210,7 @@ mod tests {
         std::fs::remove_dir_all(&quest).ok();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn host_exec_refreshes_widened_grants_on_refusal() {
         let quest = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("loka-host-live-{}", Uuid::new_v4().simple()));

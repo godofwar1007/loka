@@ -537,6 +537,7 @@ async fn update_requested() {
     notified.await
 }
 
+#[cfg(unix)]
 fn pause_for_update() {
     UPDATE_PAUSE.store(true, Ordering::Release);
     update_notify().notify_waiters();
@@ -634,7 +635,14 @@ pub async fn run() -> Result<()> {
         drain
     };
     #[cfg(not(unix))]
-    drop(stop_tx);
+    {
+        let mut signals = loka_shared::platform::StopSignals::listen()?;
+        tokio::spawn(async move {
+            let signal = signals.recv().await;
+            info!(signal, "Runner was asked to stop");
+            let _ = stop_tx.send(()).await;
+        });
+    }
     let base_url = required_env("WORLD_RUNNER_URL")?
         .trim_end_matches('/')
         .to_string();
@@ -1313,6 +1321,7 @@ async fn runner_loop(
                             LeaseKeeperConfig {
                                 lease_id: job.lease_id,
                                 job_kind: job.kind.clone(),
+                                ruled_cli: (!job.lean && runs_an_agent(&job.kind)).then(|| job.cli.clone()),
                                 keys_version: job.keys_version.clone(),
                                 timeout_secs: job.timeout_secs,
                                 interval: HEARTBEAT_INTERVAL,
@@ -1872,9 +1881,27 @@ fn idle_wait_for(kinds_empty: bool, disk_low: bool, busy: bool) -> Duration {
     }
 }
 
+fn rules_stop_first<T>(result: Result<T>, stopped_for_rules: bool) -> Result<T> {
+    match result {
+        Err(_) if stopped_for_rules => Err(anyhow!(crate::cmd_hub::RULES_STOPPED)),
+        result => result,
+    }
+}
+
+fn runs_an_agent(kind: &str) -> bool {
+    ![
+        loka_shared::pr_actions::KIND,
+        loka_shared::script_schedules::KIND,
+        loka_shared::conditional_schedules::CHECK_RUN_KIND,
+        "publish",
+    ]
+    .contains(&kind)
+}
+
 struct LeaseKeeperConfig {
     lease_id: Uuid,
     job_kind: String,
+    ruled_cli: Option<String>,
     keys_version: Option<String>,
     timeout_secs: u64,
     interval: Duration,
@@ -1894,6 +1921,7 @@ struct LeaseKeeper {
     nudge: Arc<Notify>,
     timeout_rx: tokio::sync::watch::Receiver<u64>,
     stop_rx: tokio::sync::oneshot::Receiver<anyhow::Error>,
+    rules_stopped: Arc<AtomicBool>,
     _task: AbortOnDrop,
 }
 
@@ -1905,6 +1933,8 @@ impl LeaseKeeper {
         let delivered: Arc<Mutex<Vec<Uuid>>> = Arc::new(Mutex::new(Vec::new()));
         let (timeout_tx, timeout_rx) = tokio::sync::watch::channel(config.timeout_secs);
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let rules_stopped = Arc::new(AtomicBool::new(false));
+        let task_rules_stopped = rules_stopped.clone();
         let task_pids = pids.clone();
         let task_keys = keys_changed.clone();
         let task_steer = steer_slot.clone();
@@ -1970,6 +2000,12 @@ impl LeaseKeeper {
                             crate::github_gate::set_repo(config.lease_id, &repo, base_branch.as_deref());
                         }
                         if let Some(policy) = command_rules {
+                            if config.ruled_cli.as_deref().is_some_and(|cli| crate::cmd_hub::rules_unenforced(cli, &policy)) {
+                                task_rules_stopped.store(true, Ordering::SeqCst);
+                                terminate_processes(&task_pids).await;
+                                let _ = stop_tx.send(anyhow!(crate::cmd_hub::RULES_STOPPED));
+                                return;
+                            }
                             crate::cmd_hub::set_command_rules(config.lease_id, policy);
                         }
                         if let Some(on) = apps {
@@ -2074,7 +2110,7 @@ impl LeaseKeeper {
                 }
             }
         });
-        Self { pids, keys_changed, steer_slot, delivered, nudge, timeout_rx, stop_rx, _task: AbortOnDrop(handle) }
+        Self { pids, keys_changed, steer_slot, delivered, nudge, timeout_rx, stop_rx, rules_stopped, _task: AbortOnDrop(handle) }
     }
 }
 
@@ -2165,6 +2201,7 @@ async fn execute_job(
             }
         }
     };
+    let result = rules_stop_first(result, keeper.rules_stopped.load(Ordering::SeqCst));
     drop(keeper);
     drop(execution);
     finish_event_drain(&mut event_drain).await;
@@ -2524,6 +2561,9 @@ async fn execute_job_inner(
         let published = publish_job(root, job).await;
         stages.lock().unwrap().run_ms = Some(prepare_started.elapsed().as_millis());
         return published;
+    }
+    if !job.lean && job.command_rules.as_ref().is_some_and(|policy| crate::cmd_hub::rules_unenforced(&job.cli, policy)) {
+        bail!(crate::cmd_hub::RULES_NOT_STARTED);
     }
     let room_answer = job.room_answer || loka_shared::world::room_answer_workspace_key(&job.workspace.key);
     let own_device = cfg!(target_os = "macos") && storage.is_none();
@@ -4085,6 +4125,34 @@ async fn lease_for_process(pid: u32) -> Option<(Uuid, String, media::MediaRoots,
     })
 }
 
+#[cfg(unix)]
+fn open_browser_socket(path: &Path) -> Result<(IpcListener, (u64, u64))> {
+    use std::os::unix::fs::MetadataExt;
+    let _ = std::fs::remove_file(path);
+    let bound = std::os::unix::net::UnixListener::bind(path).with_context(|| format!("could not open the runner browser socket {}", path.display()))?;
+    bound.set_nonblocking(true)?;
+    cli::share_with_jobs(path, 0o666)?;
+    let meta = std::fs::symlink_metadata(path)?;
+    let listener = tokio::net::UnixListener::from_std(bound)?;
+    Ok((listener, (meta.dev(), meta.ino())))
+}
+
+#[cfg(not(unix))]
+fn open_browser_socket(_path: &Path) -> Result<(IpcListener, (u64, u64))> {
+    bail!(crate::browser::NOT_ON_WINDOWS)
+}
+
+#[cfg(unix)]
+fn is_same_socket(path: &Path, identity: (u64, u64)) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket() && (meta.dev(), meta.ino()) == identity)
+}
+
+#[cfg(not(unix))]
+fn is_same_socket(_path: &Path, _identity: (u64, u64)) -> bool {
+    false
+}
+
 struct BrowserListener {
     path: PathBuf,
     identity: (u64, u64),
@@ -4093,13 +4161,7 @@ struct BrowserListener {
 
 impl BrowserListener {
     fn bind(path: PathBuf, root: PathBuf) -> Result<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let _ = std::fs::remove_file(&path);
-        let bound = std::os::unix::net::UnixListener::bind(&path).with_context(|| format!("could not open the runner browser socket {}", path.display()))?;
-        bound.set_nonblocking(true)?;
-        cli::share_with_jobs(&path, 0o666)?;
-        let meta = std::fs::symlink_metadata(&path)?;
-        let listener = tokio::net::UnixListener::from_std(bound)?;
+        let (listener, identity) = open_browser_socket(&path)?;
         let served = root;
         let accepting = tokio::spawn(async move {
             loop {
@@ -4119,13 +4181,11 @@ impl BrowserListener {
                 }
             }
         });
-        Ok(Self { path, identity: (meta.dev(), meta.ino()), accepting })
+        Ok(Self { path, identity, accepting })
     }
 
     fn listening(&self) -> bool {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt};
-        !self.accepting.is_finished()
-            && std::fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.file_type().is_socket() && (meta.dev(), meta.ino()) == self.identity)
+        !self.accepting.is_finished() && is_same_socket(&self.path, self.identity)
     }
 }
 
@@ -4178,7 +4238,7 @@ fn browser_ready() -> bool {
     crate::browser::available() && browser_socket_ready()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn listen_for_browser(root: &Path) -> Result<()> {
     let path = crate::browser::socket_for(root)?;
     listen_for_browser_at(root, path)
@@ -4193,7 +4253,7 @@ fn listen_for_browser_at(root: &Path, path: PathBuf) -> Result<()> {
     Ok(())
 }
 
-async fn answer_browser(mut stream: tokio::net::UnixStream, root: PathBuf) -> Result<()> {
+async fn answer_browser(mut stream: IpcStream, root: PathBuf) -> Result<()> {
     let pid = stream.peer_cred()?.pid().context("runner browser peer has no pid")? as u32;
     let mut asked = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), (&mut stream).take(crate::browser::REQUEST_LIMIT).read_to_end(&mut asked))
@@ -4441,6 +4501,8 @@ async fn prepare_root(root: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o711)).await?;
     }
+    #[cfg(not(unix))]
+    let _ = tmp;
     Ok(())
 }
 
@@ -5178,9 +5240,13 @@ async fn reconnect_delay() {
 }
 
 #[cfg(test)]
+mod together_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::remote_runner::outbox::{Batch, Deliver, Sent};
+    #[cfg(unix)]
     static BROWSER_FIXTURES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
@@ -5624,15 +5690,16 @@ mod tests {
 
     #[test]
     fn a_login_file_path_is_not_a_secret_but_its_neighbours_are() {
+        let login = format!("{}/Users/me/.config/vertex-login/application_default_credentials.json", if cfg!(windows) { "C:" } else { "" });
         let mut job = quest_job("task");
         job.environment = BTreeMap::from([
-            ("GOOGLE_APPLICATION_CREDENTIALS".to_string(), "/Users/me/.config/vertex-login/application_default_credentials.json".to_string()),
+            ("GOOGLE_APPLICATION_CREDENTIALS".to_string(), login.clone()),
             ("AWS_SHARED_CREDENTIALS_FILE".to_string(), "inline-contents-not-a-path".to_string()),
             ("FAL_KEY".to_string(), "fal-secret-value".to_string()),
         ]);
         let redactor = Redactor::new(redaction_values(&job));
-        let failure = "EPERM: operation not permitted, open '/Users/me/.config/vertex-login/application_default_credentials.json'";
-        assert_eq!(redactor.redact(failure), failure);
+        let failure = format!("EPERM: operation not permitted, open '{login}'");
+        assert_eq!(redactor.redact(&failure), failure);
         assert_eq!(redactor.redact("inline-contents-not-a-path fal-secret-value"), "[REDACTED] [REDACTED]");
     }
 
@@ -5801,6 +5868,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn quest_jobs_with_a_browser_or_screen_launcher_carry_the_gate_root() {
         let root = Path::new("/runner");
@@ -5831,6 +5899,7 @@ mod tests {
         assert!(!crate::screen::wanted("turn") && !crate::browser::wanted("turn"));
     }
 
+    #[cfg(unix)]
     fn private_page(job: &RunnerJob, spoof: &str) -> Vec<String> {
         let mut args = vec![job.agent_id.to_string()];
         args.extend((!spoof.is_empty()).then(|| spoof.to_string()));
@@ -5838,12 +5907,15 @@ mod tests {
         args
     }
 
+    #[cfg(unix)]
     fn refused_for(reach: crate::browser::Reach) -> std::result::Result<crate::browser::Answer, crate::browser::Refusal> {
         Err(crate::browser::check_url("http://192.168.1.9/", reach).unwrap_err())
     }
 
+    #[cfg(unix)]
     struct ResetBrowserSocket;
 
+    #[cfg(unix)]
     impl Drop for ResetBrowserSocket {
         fn drop(&mut self) {
             let mut state = BROWSER_SOCKET_STATE.lock().unwrap();
@@ -5853,6 +5925,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_browser_socket_the_runner_listens_on_is_the_one_jobs_are_given() {
         let _browser_fixture = BROWSER_FIXTURES.lock().await;
@@ -5948,6 +6021,7 @@ mod tests {
         clean_up();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_runner_decides_the_browser_reach_of_every_run_kind() {
         let _browser_fixture = BROWSER_FIXTURES.lock().await;
@@ -6077,6 +6151,7 @@ mod tests {
         assert_eq!(readable_files_for_job(&lean_turn, &skills, &files), skills);
     }
 
+    #[cfg(unix)]
     #[test]
     fn vertex_adc_file_enforces_owner_omp_gates_for_turns_and_quests() {
         let root = std::env::temp_dir().join(format!("loka-vtx-rr-{}", uuid::Uuid::new_v4().simple()));
@@ -6274,6 +6349,7 @@ providers:
             LeaseKeeperConfig {
                 lease_id: Uuid::new_v4(),
                 job_kind: "followup".into(),
+                ruled_cli: None,
                 keys_version: None,
                 timeout_secs: 600,
                 interval: Duration::from_millis(35),
@@ -6295,6 +6371,126 @@ providers:
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(beats.load(Ordering::SeqCst), after_drop, "heartbeats must stop cleanly after drop");
         server.abort();
+    }
+
+    fn denying(command: &str) -> loka_shared::command_rules::Policy {
+        loka_shared::command_rules::Policy { deny: vec![vec![command.into()]], ..Default::default() }
+    }
+
+    async fn api_answering(body: String) -> (Arc<dyn RunnerTransport>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
+                });
+            }
+        });
+        let api = HttpRunnerTransport { client: Client::new(), stream_client: Client::new(), base_url: format!("http://127.0.0.1:{port}"), runner_id: Uuid::new_v4(), token: "tok".into() };
+        (Arc::new(api), server)
+    }
+
+    async fn run_with_a_process(cli: &str, rules: &loka_shared::command_rules::Policy) -> (LeaseKeeper, tokio::process::Child, tokio::task::JoinHandle<()>) {
+        let (api, server) = api_answering(json!({ "steers": [], "command_rules": rules }).to_string()).await;
+        let child = tokio::process::Command::new("sleep").arg("30").kill_on_drop(true).spawn().unwrap();
+        let pid = child.id().unwrap();
+        let pids: SpawnedPids = Arc::new(Mutex::new(vec![cli::ProcessId { pid, started_at: cli::process_start(pid) }.into()]));
+        let keeper = LeaseKeeper::start(
+            api,
+            std::env::temp_dir().join(format!("loka-keeper-{}", Uuid::new_v4().simple())),
+            LeaseKeeperConfig {
+                lease_id: Uuid::new_v4(),
+                job_kind: "task".into(),
+                ruled_cli: Some(cli.into()),
+                keys_version: None,
+                timeout_secs: 600,
+                interval: Duration::from_millis(35),
+                immediate_first_beat: true,
+                pids: pids.clone(),
+                progress: Arc::new(Mutex::new(RunProgress::new("tasks/rules/repo".into(), None, Redactor::new(std::iter::empty::<String>()), pids))),
+                persistent_mode: false,
+                persistent_deadline_at: None,
+                persistent_deadline_total_secs: None,
+            },
+            Arc::new(Notify::new()),
+        );
+        (keeper, child, server)
+    }
+
+    #[tokio::test]
+    async fn rules_that_arrive_during_a_run_stop_it_where_they_cannot_be_enforced() {
+        let (mut keeper, mut child, server) = run_with_a_process("claude", &denying("rm")).await;
+        let stopped = tokio::time::timeout(Duration::from_secs(if cfg!(unix) { 1 } else { 20 }), &mut keeper.stop_rx).await;
+        let flagged = keeper.rules_stopped.load(Ordering::SeqCst);
+        let ended = tokio::time::timeout(Duration::from_secs(if cfg!(unix) { 1 } else { 10 }), child.wait()).await.is_ok();
+        server.abort();
+        if cfg!(unix) {
+            assert!(stopped.is_err() && !flagged && !ended, "the command hub enforces the new rules, so the run goes on");
+        } else {
+            assert_eq!(stopped.unwrap().unwrap().to_string(), crate::cmd_hub::RULES_STOPPED);
+            assert!(flagged && ended, "flagged {flagged}, ended {ended}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_rules_or_rules_for_a_cli_that_ignores_them_never_stop_a_run() {
+        for (cli, rules) in [("claude", Default::default()), ("cursor", denying("rm"))] {
+            assert!(!rules.is_empty() || cli == "claude");
+            assert!(rules.is_empty() || !loka_shared::command_rules::enforced_for(cli), "{cli}");
+            let (mut keeper, mut child, server) = run_with_a_process(cli, &rules).await;
+            assert!(tokio::time::timeout(Duration::from_millis(500), &mut keeper.stop_rx).await.is_err(), "{cli}");
+            assert!(child.try_wait().unwrap().is_none(), "{cli}");
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn a_run_stopped_for_new_rules_says_so_even_when_its_cli_ended_first() {
+        let ended = || Err::<(), _>(anyhow!("the CLI exited with code 1"));
+        assert_eq!(rules_stop_first(ended(), true).unwrap_err().to_string(), crate::cmd_hub::RULES_STOPPED);
+        assert_eq!(rules_stop_first(ended(), false).unwrap_err().to_string(), "the CLI exited with code 1");
+        assert!(rules_stop_first(Ok(()), true).is_ok(), "a run that finished in time keeps its result");
+    }
+
+    #[test]
+    fn only_runs_with_an_agent_are_stopped_for_new_rules() {
+        for kind in ["turn", "task", "followup", "review", "quick", "aside", "direct"] {
+            assert!(runs_an_agent(kind), "{kind}");
+        }
+        for kind in [loka_shared::pr_actions::KIND, loka_shared::script_schedules::KIND, loka_shared::conditional_schedules::CHECK_RUN_KIND, "publish"] {
+            assert!(!runs_an_agent(kind), "{kind}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_run_with_rules_is_refused_before_its_workspace_is_made() {
+        let root = std::env::temp_dir().join(format!("loka-ruled-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        for (lean, rules, refused) in [(false, denying("rm"), true), (true, denying("rm"), false), (false, Default::default(), false)] {
+            let (keeper, _child, server) = run_with_a_process("claude", &Default::default()).await;
+            let (api, answering) = api_answering(json!({ "steers": [] }).to_string()).await;
+            let outbox = Outbox::open(&root, Arc::new(api.clone())).unwrap();
+            let mut job = quest_job("task");
+            job.lean = lean;
+            job.command_rules = Some(rules);
+            job.workspace.key = "../outside".into();
+            let progress = Arc::new(Mutex::new(RunProgress::new(job.workspace.key.clone(), None, Redactor::new(std::iter::empty::<String>()), Arc::new(Mutex::new(Vec::new())))));
+            let events = outbox.lane(job.lease_id).sink();
+            let done = execute_job(&api, &root, job, None, &Pool::new(0), keeper, events, Arc::default(), progress).await.unwrap();
+            let error = done.error.expect("no such run finishes");
+            assert_eq!(error.contains(crate::cmd_hub::RULES_NOT_STARTED), refused, "lean {lean}: {error}");
+            if refused {
+                assert!(!root.join("workspaces").exists(), "refused before anything was prepared");
+            }
+            server.abort();
+            answering.abort();
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -6422,6 +6618,7 @@ providers:
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_chat_command_that_runs_too_long_is_stopped() {
         let dir = std::env::temp_dir().join(format!("loka-shell-timeout-{}", Uuid::new_v4()));
@@ -6746,6 +6943,7 @@ providers:
                 lease_id: Uuid::new_v4(),
                 job_kind: "task".into(),
                 keys_version: None,
+                ruled_cli: None,
                 timeout_secs: 600,
                 interval: Duration::from_millis(40),
                 immediate_first_beat: true,

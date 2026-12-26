@@ -9,7 +9,7 @@ use tokio::process::Command;
 use tracing::{debug, info, warn};
 
 use crate::cli::{
-    announce_spawn, configure_child_environment, give_to_job_user, job_command, job_user, stderr_tail,
+    announce_spawn, configure_child_environment, give_to_job_user, job_command, stderr_tail,
     summarize_tool_output,
     CliOptions, CliResult, StreamEvent, Usage,
 };
@@ -71,7 +71,7 @@ fn local_auth_at_with_private_paths(root: &Path, device_private_paths: &[PathBuf
 fn read_local_auth(path: &Path, device_private_paths: &[PathBuf]) -> std::io::Result<LocalVertexAuth> {
     use std::io::Read;
     #[cfg(unix)]
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
 
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -79,8 +79,7 @@ fn read_local_auth(path: &Path, device_private_paths: &[PathBuf]) -> std::io::Re
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let mut file = options.open(path)?;
     let metadata = file.metadata()?;
-    #[cfg(unix)]
-    if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != crate::cli::runner_uid() || metadata.mode() & 0o777 != 0o600 {
+    if !loka_shared::platform::is_private_owner_file(&metadata) {
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "local omp authentication must be a private owner file"));
     }
     let mut text = String::new();
@@ -162,9 +161,6 @@ pub(crate) fn validated_vertex_adc_path(value: &str) -> Result<PathBuf> {
 }
 
 pub(crate) fn validated_vertex_adc_path_in(value: &str, home: &Path) -> Result<PathBuf> {
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
-
     let configured = PathBuf::from(value);
     let canonical_home = std::fs::canonicalize(home).context("failed to validate the Vertex credential file grant")?;
     let canonical = std::fs::canonicalize(&configured).context("failed to validate the Vertex credential file grant")?;
@@ -179,8 +175,7 @@ pub(crate) fn validated_vertex_adc_path_in(value: &str, home: &Path) -> Result<P
         bail!("invalid Vertex credential file grant");
     }
     let metadata = std::fs::symlink_metadata(&canonical).context("failed to validate the Vertex credential file grant")?;
-    #[cfg(unix)]
-    if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != crate::cli::runner_uid() || metadata.mode() & 0o777 != 0o600 {
+    if !loka_shared::platform::is_private_owner_file(&metadata) {
         bail!("Vertex credential file grant must name a private owner file");
     }
     Ok(canonical)
@@ -315,7 +310,7 @@ async fn read_config(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    if job_user().is_some() {
+    if crate::cli::job_user().is_some() {
         options.custom_flags(libc::O_NOFOLLOW);
     }
     let mut contents = Vec::new();
@@ -611,8 +606,10 @@ pub(crate) async fn config_dir(custom: Option<&str>) -> Result<RunDir> {
 }
 
 async fn config_dir_from(custom: Option<&str>, source: &Path) -> Result<RunDir> {
-    let dir = RunDir(crate::cli::temp_dir().join(format!("loka-omp-{}", uuid::Uuid::new_v4())), None, None);
+    let temp = crate::cli::secret_temp_dir().context("Failed to open the folder for omp runs")?;
+    let dir = RunDir(temp.join(format!("loka-omp-{}", uuid::Uuid::new_v4())), None, None);
     let mut builder = tokio::fs::DirBuilder::new();
+    builder.recursive(false);
     #[cfg(unix)]
     {
         builder.mode(0o700);
@@ -2373,10 +2370,12 @@ async fn run_print(opts: CliOptions<'_>) -> Result<CliResult> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        build_command_in, local_auth_at_with_private_paths, local_auth_models_for, mcp_startup_timeout_ms_from,
+        build_command_in, mcp_startup_timeout_ms_from,
         merge_omp_config, message_text, omp_tools, resolve_model, run, run_mcp_json,
-        DEFAULT_MCP_STARTUP_TIMEOUT_MS, LocalVertexAuth, Totals,
+        DEFAULT_MCP_STARTUP_TIMEOUT_MS, Totals,
     };
+    #[cfg(unix)]
+    use super::{local_auth_at_with_private_paths, local_auth_models_for, LocalVertexAuth};
     use crate::cli::CliOptions;
 
     #[test]
@@ -2721,6 +2720,7 @@ pub(crate) mod tests {
         assert!(!super::shield_provider(proxy, &mut cmd, &mut missing, "openrouter"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn local_vertex_auth_is_scoped_and_only_projects_proxy_placeholders() {
         #[cfg(unix)]
@@ -2949,11 +2949,15 @@ mod redaction_tests {
 
 #[cfg(test)]
 mod unsaved_session_tests {
+    #[cfg(unix)]
     use crate::cli::StreamEvent;
+    #[cfg(unix)]
     use tokio::io::{AsyncBufReadExt, BufReader};
 
+    #[cfg(unix)]
     const ID: &str = "01a21d98-c1f1-7311-ba20-3dde5fef60fa";
 
+    #[cfg(unix)]
     fn fake_omp(lines: &[String]) -> tokio::process::Child {
         let script = lines.iter().map(|line| format!("printf '%s\\n' '{line}'")).collect::<Vec<_>>().join("\n");
         tokio::process::Command::new("/bin/sh")
@@ -2965,6 +2969,7 @@ mod unsaved_session_tests {
             .unwrap()
     }
 
+    #[cfg(unix)]
     fn started(rx: &mut tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) -> Vec<String> {
         let mut ids = Vec::new();
         while let Ok(event) = rx.try_recv() {
@@ -2975,14 +2980,17 @@ mod unsaved_session_tests {
         ids
     }
 
+    #[cfg(unix)]
     fn header() -> String {
         format!(r#"{{"type":"session","version":3,"id":"{ID}","cwd":"/work"}}"#)
     }
 
+    #[cfg(unix)]
     fn failed_answer() -> String {
         r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"401 invalid key"}}"#.to_string()
     }
 
+    #[cfg(unix)]
     async fn print_mode(lines: &[String]) -> (Option<String>, Vec<String>) {
         let mut child = fake_omp(lines);
         let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -2994,6 +3002,7 @@ mod unsaved_session_tests {
         (reader.session_id, started(&mut rx))
     }
 
+    #[cfg(unix)]
     async fn rpc_mode(lines: &[String]) -> (Option<String>, Vec<String>) {
         let mut child = fake_omp(lines);
         let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -3005,10 +3014,12 @@ mod unsaved_session_tests {
         (turn.reader.session_id, started(&mut rx))
     }
 
+    #[cfg(unix)]
     fn stall_retry(attempt: u32) -> String {
         format!(r#"{{"type":"auto_retry_start","attempt":{attempt},"maxAttempts":10,"delayMs":500,"errorMessage":"Provider stream stalled while waiting for the next event"}}"#)
     }
 
+    #[cfg(unix)]
     fn answer(text: &str) -> String {
         serde_json::json!({
             "type": "message_end",
@@ -3020,6 +3031,7 @@ mod unsaved_session_tests {
         })
         .to_string()
     }
+    #[cfg(unix)]
     async fn rpc_turn(lines: &[String]) -> super::Turn {
         let mut child = fake_omp(lines);
         let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -3029,6 +3041,7 @@ mod unsaved_session_tests {
         super::drive(&mut stdin, &mut out, &opts, &mut None, &mut 1, std::time::Instant::now(), None).await.unwrap()
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn omp_that_keeps_stalling_on_one_request_is_stopped_with_a_stall_error() {
         let stalled = rpc_turn(&[stall_retry(1), stall_retry(2), stall_retry(3), answer("late")]).await;
@@ -3042,6 +3055,7 @@ mod unsaved_session_tests {
         assert_eq!(super::turn_result(recovered, None, "").unwrap().output, "fine");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn omp_large_context_stall_aborts_retry_compacts_and_resumes_cleanly() {
         let big_turn = serde_json::json!({
@@ -3075,6 +3089,7 @@ mod unsaved_session_tests {
         assert!(result.output.contains("finished after compact"), "{}", result.output);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn omp_stall_compaction_failure_hands_off_as_overflow_without_looping() {
         let big_turn = serde_json::json!({
@@ -3123,6 +3138,7 @@ mod unsaved_session_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn omp_that_dies_before_answering_leaves_no_session_to_resume() {
         assert_eq!(print_mode(&[header()]).await, (None, vec![]), "omp saves nothing before the first answer");
@@ -3133,6 +3149,7 @@ mod unsaved_session_tests {
         assert_eq!(rpc_mode(&[state, crashed]).await, (None, vec![]), "a warm start names a session it has not saved yet");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn omp_announces_its_session_once_it_has_saved_an_answer() {
         let saved = (Some(ID.to_string()), vec![ID.to_string()]);
@@ -3366,6 +3383,7 @@ providers:
         assert_eq!(result.output, "Switched cleanly.");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn omp_keeps_turn_open_for_background_bash_jobs_until_session_settled() {
         let bg_tool_end = serde_json::json!({
@@ -3758,6 +3776,7 @@ providers:
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn prepare_run_dir_merges_existing_config_yml_and_verifies_world_mcp_in_rpc_state() {
         use std::os::unix::fs::PermissionsExt;
@@ -3889,7 +3908,7 @@ pub(crate) fn parse_contract_stream(lines: &[String]) -> (Vec<StreamEvent>, Opti
     (events, reader.session_id, reader.totals.usage)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn contract_mount_world_mcp(mcp_json: &str) -> Result<String> {
     let built = run_mcp_json(Some(mcp_json), &std::collections::BTreeSet::new())?;
     validate_run_mcp(Some(mcp_json), built.as_deref())?;

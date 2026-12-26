@@ -161,7 +161,7 @@ pub fn valid_name(name: &str) -> bool {
     {
         return false;
     }
-    if crate::loka_env::reserved(name) {
+    if crate::loka_env::reserved(name) || crate::platform::RESERVED_ENV.contains(&name) {
         return false;
     }
     if matches!(name, "DATABASE_URL") {
@@ -1323,6 +1323,10 @@ mod tests {
         assert!(valid_name("CLAUDE_CODE_OAUTH_TOKEN"));
         assert!(valid_name("APP_OPENAI_API_KEY"));
         assert!(!valid_name("LD_PRELOAD"));
+        assert!(valid_name("USERNAME"));
+        for name in ["SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA"] {
+            assert_eq!(valid_name(name), cfg!(unix), "{name}");
+        }
         assert!(valid_value("secret"));
         assert!(!valid_value(""));
         assert!(!valid_value("bad\0value"));

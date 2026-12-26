@@ -105,11 +105,12 @@ fn equipped_mcp(mcp_json: &str) -> Result<serde_json::Value> {
 
 async fn write_run_config(mcp_json: &str) -> Result<RunConfig> {
     let config = serde_json::to_vec(&opencode_mcp(mcp_json)?)?;
-    let root = crate::cli::temp_dir().join(format!(
+    let root = crate::cli::secret_temp_dir().context("Failed to open the folder for opencode runs")?.join(format!(
         "loka-opencode-{}",
         uuid::Uuid::new_v4().simple()
     ));
     let mut dir = tokio::fs::DirBuilder::new();
+    dir.recursive(false);
     #[cfg(unix)]
     dir.mode(0o700);
     dir.create(&root)
@@ -175,8 +176,9 @@ async fn run_agent(opts: &CliOptions<'_>) -> Result<Option<RunAgent>> {
     if !opts.lean && opts.approval != crate::cli::Approval::ReadOnly {
         return Ok(None);
     }
-    let root = crate::cli::temp_dir().join(format!("loka-opencode-agent-{}", uuid::Uuid::new_v4().simple()));
+    let root = crate::cli::secret_temp_dir().context("Failed to open the folder for opencode runs")?.join(format!("loka-opencode-agent-{}", uuid::Uuid::new_v4().simple()));
     let mut dir = tokio::fs::DirBuilder::new();
+    dir.recursive(false);
     #[cfg(unix)]
     dir.mode(0o700);
     dir.create(&root).await.with_context(|| format!("Failed to create opencode agent dir: {}", root.display()))?;
@@ -383,8 +385,9 @@ async fn branch(opts: &CliOptions<'_>, config: Option<&Path>, sid: &str, keep_th
     let directory = std::fs::canonicalize(opts.working_dir).unwrap_or_else(|_| opts.working_dir.to_path_buf());
     let (project, path) = project_of(&directory).await;
     let (session, rewritten) = rewrite_export(exported, &directory, &project, &path, keep_through)?;
-    let root = crate::cli::temp_dir().join(format!("loka-opencode-branch-{}", uuid::Uuid::new_v4().simple()));
+    let root = crate::cli::secret_temp_dir().context("Failed to open the folder for opencode runs")?.join(format!("loka-opencode-branch-{}", uuid::Uuid::new_v4().simple()));
     let mut dir = tokio::fs::DirBuilder::new();
+    dir.recursive(false);
     #[cfg(unix)]
     dir.mode(0o700);
     dir.create(&root).await?;
@@ -765,7 +768,7 @@ pub(crate) fn parse_contract_stream(lines: &[String]) -> (Vec<StreamEvent>, Opti
     (events, turn.session_id, turn.usage)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn contract_mount_world_mcp(mcp_json: &str) -> Result<serde_json::Value> {
     equipped_mcp(mcp_json)
 }

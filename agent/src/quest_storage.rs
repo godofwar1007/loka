@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use loka_shared::platform::disk_bytes;
 pub(crate) use loka_shared::platform::process::mentions;
-use loka_shared::platform::process::{ProcessId, identify_processes, list_commands, list_commands_with_parent};
+use loka_shared::platform::process::{ProcessId, identify_processes, leftover_trees, list_commands, list_commands_with_parent};
 use loka_shared::run_recording::LOW_DISK_BYTES;
 use tracing::warn;
 use uuid::Uuid;
@@ -370,7 +370,7 @@ pub(crate) fn alive(pid: u32) -> bool {
     loka_shared::platform::process::is_process_alive(pid)
 }
 
-fn spellings(dir: &Path) -> Vec<String> {
+pub(crate) fn spellings(dir: &Path) -> Vec<String> {
     let mut dirs = vec![dir.to_string_lossy().into_owned()];
     let real = std::fs::canonicalize(dir).ok();
     let aliases = [Some(dir), real.as_deref()].into_iter().flatten().flat_map(loka_shared::platform::path_aliases);
@@ -424,7 +424,8 @@ pub(crate) async fn quest_run_ended(layout: &Layout, quest: Uuid) {
     let Some(listing) = orphan_listing().await else {
         return;
     };
-    terminate(identify_processes(orphans_under(&listing, &temps, std::process::id())), "its run ended").await;
+    let orphans = identify_processes(orphans_under(&listing, &temps, std::process::id()));
+    terminate(leftover_trees(orphans).await, "its run ended").await;
 }
 
 pub(crate) fn quest_folders(layout: &Layout) -> Vec<QuestFolder> {
@@ -690,7 +691,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         if !stopped {
-            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            loka_shared::platform::process::terminate_checked_blocking(&identify_processes([pid]), Duration::from_millis(100));
         }
         drop(guard);
         assert!(stopped, "the run ended, so its test database was stopped");

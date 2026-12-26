@@ -61,7 +61,7 @@ pub(crate) fn uses_chatgpt_login(cmd: &tokio::process::Command, api_key_login: b
         .get("CODEX_HOME")
         .filter(|dir| !dir.is_empty())
         .map(std::path::PathBuf::from)
-        .or_else(|| env.get(loka_shared::platform::HOME_VAR).filter(|dir| !dir.is_empty()).map(|home| std::path::Path::new(home).join(".codex")))
+        .or_else(|| env.get(loka_shared::platform::HOME_VAR).filter(|dir| !dir.is_empty()).and_then(|home| loka_shared::platform::child_home(home.into())).map(|home| home.join(".codex")))
         .or_else(home);
     let Some(dir) = dir else { return false };
     match std::fs::read_to_string(dir.join("auth.json")) {
@@ -236,7 +236,7 @@ pub(crate) async fn writable_roots(dir: &Path, extra: &[PathBuf]) -> Vec<PathBuf
     roots.extend(env_dir("WORLD_RUNNER_CODEX_STATE_DIR"));
     roots.extend(extra.iter().flat_map(|path| crate::cli::both_spellings(path)));
     if crate::cli::JobUid::current().is_none() {
-        roots.extend(owner_cache_roots(env_dir(loka_shared::platform::HOME_VAR).as_deref()));
+        roots.extend(owner_cache_roots(loka_shared::platform::home_dir().filter(|home| !home.is_empty()).map(PathBuf::from).as_deref()));
     }
     let homes: Vec<PathBuf> = env_dir("CODEX_HOME").into_iter().collect();
     roots.retain(|root| homes.iter().all(|home| !home.starts_with(root) && !root.starts_with(home)));
@@ -581,7 +581,7 @@ fn child_codex_home(cmd: &tokio::process::Command) -> Option<std::path::PathBuf>
             .filter(|value| !value.is_empty())
             .map(std::path::PathBuf::from)
     };
-    env("CODEX_HOME").or_else(|| env(loka_shared::platform::HOME_VAR).map(|home| home.join(".codex"))).or_else(codex_home)
+    env("CODEX_HOME").or_else(|| env(loka_shared::platform::HOME_VAR).and_then(|home| loka_shared::platform::child_home(home.into())).map(|home| home.join(".codex"))).or_else(codex_home)
 }
 
 fn trusted_projects(text: &str) -> std::collections::BTreeSet<String> {
@@ -987,6 +987,7 @@ mod tests {
         assert!(owner_cache_roots(None).is_empty());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn codex_never_gets_a_gate_as_a_writable_root() {
         let gates = crate::cli::gate_fixture::listening();

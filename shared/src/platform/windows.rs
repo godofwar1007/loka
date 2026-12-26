@@ -16,13 +16,14 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_ELEVATION,
+    TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfoEx, GetDiskFreeSpaceExW, GetShortPathNameW,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, FileRenameInfoEx, GetDiskFreeSpaceExW,
+    GetFileInformationByHandleEx, GetShortPathNameW,
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL, SetFileInformationByHandle,
     WRITE_DAC,
 };
@@ -62,6 +63,17 @@ pub const HOME_VAR: &str = "USERPROFILE";
 
 pub fn home_dir() -> Option<OsString> {
     std::env::home_dir().filter(|home| home.is_absolute()).map(PathBuf::into_os_string)
+}
+
+pub fn child_home(value: OsString) -> Option<PathBuf> {
+    Some(PathBuf::from(value)).filter(|home| home.is_absolute())
+}
+
+pub fn own_env(name: &str) -> Option<String> {
+    if name.eq_ignore_ascii_case(HOME_VAR) {
+        return home_dir()?.into_string().ok();
+    }
+    std::env::var(name).ok()
 }
 
 pub fn check_home() -> std::io::Result<()> {
@@ -172,6 +184,20 @@ pub const HOST_ENV: &[&str] = &[
     "PROCESSOR_ARCHITECTURE",
     "TEMP",
     "TMP",
+];
+
+pub const RESERVED_ENV: &[&str] = &[
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
 ];
 
 pub fn same_env_name(name: &str, other: &str) -> bool {
@@ -662,6 +688,117 @@ fn keep_dir_private(dir: &Path, wanted: &LocalAllocGuard) -> std::io::Result<()>
 
 pub(crate) fn is_our_folder(is_dir: bool, is_link: bool, owner: &str, us: &str) -> bool {
     is_dir && !is_link && owner == us
+}
+
+pub fn private_files_dir(shared: PathBuf) -> std::io::Result<PathBuf> {
+    let dir = shared.join("loka-private");
+    create_dir_with_private_acl(&dir)?;
+    Ok(dir)
+}
+
+pub fn git_credentials_dir() -> std::io::Result<PathBuf> {
+    private_files_dir(std::env::temp_dir())
+}
+
+pub fn is_own_folder(dir: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let checked = || {
+        let folder = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir)?;
+        let found = folder.metadata()?;
+        let ours = is_our_owner(&owner_sid(&folder, SE_FILE_OBJECT)?, &current_user_sid()?, is_elevated()?);
+        Ok::<bool, std::io::Error>(found.is_dir() && !found.file_type().is_symlink() && ours)
+    };
+    checked().unwrap_or(false)
+}
+
+const ADMINISTRATORS: &str = "S-1-5-32-544";
+
+pub(crate) fn is_our_owner(owner: &str, us: &str, elevated: bool) -> bool {
+    owner == us || (elevated && owner == ADMINISTRATORS)
+}
+
+pub fn is_same_file(one: &Path, other: &Path) -> std::io::Result<bool> {
+    let (one, other) = (std::fs::File::open(one)?, std::fs::File::open(other)?);
+    Ok(file_identity(&one)? == file_identity(&other)?)
+}
+
+fn file_identity(file: &std::fs::File) -> std::io::Result<(u64, [u8; 16])> {
+    let mut info = FILE_ID_INFO::default();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+}
+
+fn is_elevated() -> std::io::Result<bool> {
+    let mut raw_token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let token = WinHandle(raw_token);
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut read = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut read,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(elevation.TokenIsElevated != 0)
+}
+
+pub fn is_private_owner_file(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+pub fn shell_path(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\\', "/").replace('\'', r"'\''"))
+}
+
+pub struct StopSignals {
+    ctrl_c: tokio::signal::windows::CtrlC,
+    ctrl_break: tokio::signal::windows::CtrlBreak,
+    close: tokio::signal::windows::CtrlClose,
+}
+
+impl StopSignals {
+    pub fn listen() -> std::io::Result<Self> {
+        Ok(Self {
+            ctrl_c: tokio::signal::windows::ctrl_c()?,
+            ctrl_break: tokio::signal::windows::ctrl_break()?,
+            close: tokio::signal::windows::ctrl_close()?,
+        })
+    }
+
+    pub async fn recv(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.ctrl_c.recv() => "Ctrl+C",
+            _ = self.ctrl_break.recv() => "Ctrl+Break",
+            _ = self.close.recv() => "a closed console window",
+        }
+    }
+}
+
+pub fn exec(_command: &mut std::process::Command) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Unsupported, "Windows cannot replace this program with another one")
 }
 
 fn access_rules(sddl: &str) -> Option<String> {

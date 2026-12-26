@@ -1022,8 +1022,8 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         let repo = base.join("task").join("app");
         std::fs::create_dir_all(&repo).unwrap();
-        std::os::unix::fs::symlink(&outside, repo.join("node_modules")).unwrap();
-        std::os::unix::fs::symlink(&outside, base.join("task").join("linked-repo")).unwrap();
+        crate::cli::link_folder(&outside, &repo.join("node_modules"));
+        crate::cli::link_folder(&outside, &base.join("task").join("linked-repo"));
         assert!(rebuildable_dirs(&base.join("task")).is_empty());
         std::fs::remove_dir_all(&base).unwrap();
     }
@@ -1055,6 +1055,7 @@ mod tests {
             std::fs::write(repo.join("Cargo.toml"), "[package]").unwrap();
             std::fs::create_dir_all(repo.join("target")).unwrap();
             std::fs::write(repo.join("target").join("out.bin"), vec![1u8; workspace_bytes]).unwrap();
+            loka_shared::platform::create_dir_with_private_acl(&self.temp(id)).unwrap();
             std::fs::create_dir_all(self.temp(id).join("cargo-target")).unwrap();
             std::fs::write(self.temp(id).join("cargo-target").join("out.bin"), vec![2u8; temp_bytes]).unwrap();
             std::fs::create_dir_all(self.temp(id).join("pglite").join("base")).unwrap();
@@ -1098,6 +1099,17 @@ mod tests {
         assert_eq!(clear_idle_builds(&quests.root, None, NO_PROCESSES(), |_| false).await, 0, "nothing is left to clear");
     }
 
+    fn set_age(path: &Path, at: SystemTime) {
+        let mut options = std::fs::File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.access_mode(0x100).custom_flags(0x0200_0000);
+        }
+        options.open(path).unwrap().set_modified(at).unwrap();
+    }
+
     fn idle_for(path: &Path, minutes: u64) {
         let at = SystemTime::now() - Duration::from_secs(minutes * 60);
         let mut stack = vec![path.to_path_buf()];
@@ -1106,10 +1118,10 @@ mod tests {
                 if entry.path().is_dir() {
                     stack.push(entry.path());
                 }
-                std::fs::File::open(entry.path()).unwrap().set_modified(at).unwrap();
+                set_age(&entry.path(), at);
             }
         }
-        std::fs::File::open(path).unwrap().set_modified(at).unwrap();
+        set_age(path, at);
     }
 
     fn idle_quest(quests: &mut Quests, bytes: usize, minutes: u64) -> Uuid {

@@ -28,14 +28,12 @@ pub fn note(launcher: &str) -> String {
 }
 
 pub(crate) fn owned_dir(dir: &Path) -> Option<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
     let name = dir.file_name()?.to_str()?;
     let hex = name.strip_prefix(crate::cli::QUEST_TEMP_PREFIX).or_else(|| name.strip_prefix(crate::cli::SESSION_TEMP_PREFIX))?;
     if hex.len() != 12 || !hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
         return None;
     }
-    let meta = std::fs::symlink_metadata(dir).ok()?;
-    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+    if !loka_shared::platform::is_own_folder(dir) {
         return None;
     }
     crate::cli::private_temp_owner(dir)?;
@@ -203,6 +201,9 @@ fn run(args: &[String]) -> Result<i32, String> {
     }
     Ok(if refused || !left.is_empty() { 1 } else { 0 })
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests;
 
 #[cfg(test)]
 mod tests {
