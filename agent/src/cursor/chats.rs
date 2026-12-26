@@ -11,7 +11,7 @@ pub(crate) fn data_dir() -> Option<PathBuf> {
     let set = |name: &str| std::env::var_os(name).filter(|dir| !dir.is_empty()).map(PathBuf::from);
     set("CURSOR_CONFIG_DIR")
         .or_else(|| set("XDG_CONFIG_HOME").map(|dir| dir.join("cursor")))
-        .or_else(|| set(loka_shared::platform::HOME_VAR).map(|home| home.join(".cursor")))
+        .or_else(|| loka_shared::platform::home_dir().filter(|home| !home.is_empty()).map(PathBuf::from).map(|home| home.join(".cursor")))
 }
 
 fn workspace_key(working_dir: &Path) -> String {
