@@ -370,7 +370,7 @@ pub(crate) fn alive(pid: u32) -> bool {
     loka_shared::platform::process::is_process_alive(pid)
 }
 
-fn spellings(dir: &Path) -> Vec<String> {
+pub(crate) fn spellings(dir: &Path) -> Vec<String> {
     let mut dirs = vec![dir.to_string_lossy().into_owned()];
     let real = std::fs::canonicalize(dir).ok();
     let aliases = [Some(dir), real.as_deref()].into_iter().flatten().flat_map(loka_shared::platform::path_aliases);
