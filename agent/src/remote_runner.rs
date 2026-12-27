@@ -7523,7 +7523,8 @@ providers:
             "expected command rule block, got {result:?}"
         );
 
-        let non_repo_key = format!("tasks/{}/notes", Uuid::new_v4());
+        let non_repo_quest = Uuid::new_v4();
+        let non_repo_key = format!("tasks/{non_repo_quest}/notes");
         let mut non_repo_job = quest_job(loka_shared::script_schedules::KIND);
         non_repo_job.workspace.key = non_repo_key.clone();
         non_repo_job.workspace.repo = None;
@@ -7554,6 +7555,7 @@ providers:
         assert!(repo_res.terminal, "missing repo dir must fail terminally: {repo_res:?}");
         assert!(!dir.join("workspaces").join(&missing_repo_key).exists(), "must never create a fake empty repo directory");
 
+        let _ = std::fs::remove_dir_all(crate::cli::private_temp_root().join(crate::cli::quest_temp_name(non_repo_quest)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

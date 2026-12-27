@@ -2622,6 +2622,7 @@ mod environment_tests {
             .output()
             .unwrap();
         std::fs::remove_dir_all(&base).ok();
+        std::fs::remove_dir_all(quest_temp.parent().unwrap()).ok();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
         assert!(stdout.contains(&format!("test result: ok. {} passed", tests.len())), "{stdout}");

@@ -1399,8 +1399,30 @@ mod tests {
         assert_eq!(quests.build_survives(idle), !CLEANS_UP_WITHOUT_PROCESS_LIST, "{removed:?}");
     }
 
+    fn passes_in_a_temp_folder_of_its_own() -> bool {
+        const ALONE: &str = "TEST_HAS_ITS_OWN_TEMP";
+        if std::env::var_os(ALONE).is_some() {
+            return false;
+        }
+        let temp = std::env::temp_dir().join(format!("loka-own-{}", &Uuid::new_v4().simple().to_string()[..8]));
+        std::fs::create_dir(&temp).unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", std::thread::current().name().unwrap()]).env(ALONE, "1");
+        for name in ["TMPDIR", "TEMP", "TMP", "LOKA_PRIVATE_TEMP_ROOT"] {
+            command.env(name, &temp);
+        }
+        let output = command.output().unwrap();
+        let _ = std::fs::remove_dir_all(&temp);
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&output.stderr));
+        true
+    }
+
     #[tokio::test]
     async fn a_refusal_with_only_running_quests_left_asks_nothing_of_the_person() {
+        if passes_in_a_temp_folder_of_its_own() {
+            return;
+        }
         let _isolated = NOTICE_STATE.lock().await;
         *LAST_NOTICE.lock().unwrap() = None;
         let mut quests = Quests::new();

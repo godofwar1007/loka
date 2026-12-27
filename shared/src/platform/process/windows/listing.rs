@@ -421,8 +421,13 @@ mod tests {
 
     #[test]
     fn a_program_whose_parent_is_just_closing_belongs_to_the_next_one_above() {
-        let seen = (0..5).find_map(|_| parents_while_the_middle_one_closes());
-        let [child, closing, outer] = seen.expect("the middle one closed before it could be listed");
+        let until = Instant::now() + Duration::from_secs(180);
+        let [child, closing, outer] = loop {
+            if let Some(seen) = parents_while_the_middle_one_closes() {
+                break seen;
+            }
+            assert!(Instant::now() < until, "the middle one always closed before it could be listed");
+        };
         assert_eq!((child, closing), (outer, None));
     }
 
