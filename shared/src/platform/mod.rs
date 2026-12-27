@@ -28,6 +28,7 @@ pub use unix::{
     is_same_folder,
     login_shell,
     normal_path,
+    no_git_hooks,
     npm_script_in,
     open_files,
     own_env,
@@ -66,6 +67,7 @@ pub use windows::{
     is_same_folder,
     login_shell,
     normal_path,
+    no_git_hooks,
     npm_script_in,
     open_files,
     own_env,
@@ -85,6 +87,34 @@ mod tests {
     use super::*;
     use std::path::Path;
     use uuid::Uuid;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_git_hooks_folder_is_empty_and_ours_or_can_never_exist() {
+        let temp = std::env::temp_dir().join(format!("loka-hooks-{}", Uuid::new_v4().simple()));
+        let folder = temp.join("loka-private").join("no-git-hooks");
+        for _ in 0..2 {
+            assert_eq!(windows::no_git_hooks_in(temp.clone()), folder.to_str().unwrap());
+            assert!(is_own_folder(&folder));
+        }
+        std::fs::write(folder.join("post-checkout"), "#!/bin/sh").unwrap();
+        let elsewhere = windows::no_git_hooks_in(temp.clone());
+        assert_ne!(elsewhere, folder.to_str().unwrap(), "a planted hook is never used");
+        assert!(std::fs::create_dir_all(&elsewhere).is_err(), "nobody can make {elsewhere}");
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::create_dir(temp.join("empty")).unwrap();
+        let made = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(&folder).arg(temp.join("empty")).output().unwrap();
+        assert!(made.status.success());
+        assert_eq!(windows::no_git_hooks_in(temp.clone()), elsewhere, "a link is never followed");
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_finds_no_hooks_in_the_null_device() {
+        assert_eq!(no_git_hooks(), "/dev/null");
+    }
 
     #[cfg(unix)]
     #[test]

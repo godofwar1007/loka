@@ -179,6 +179,10 @@ pub fn create_dir_with_private_acl(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+pub fn no_git_hooks() -> String {
+    "/dev/null".into()
+}
+
 pub fn private_files_dir(shared: PathBuf) -> std::io::Result<PathBuf> {
     Ok(shared)
 }

@@ -777,20 +777,13 @@ pub(crate) fn job_std_command(program: impl AsRef<std::ffi::OsStr>) -> std::proc
     command
 }
 
-pub(crate) const TRUSTED_GIT_ARGS: [&str; 6] = [
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "protocol.ext.allow=never",
-];
+const TRUSTED_GIT_ARGS: [&str; 4] = ["-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never"];
 
 pub(crate) fn job_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
     let is_git = Path::new(program.as_ref()).file_name().is_some_and(|name| name == "git");
     let mut command = job_std_command(program);
     if is_git {
-        command.args(TRUSTED_GIT_ARGS);
+        command.args(["-c", &format!("core.hooksPath={}", loka_shared::platform::no_git_hooks())]).args(TRUSTED_GIT_ARGS);
     }
     command.into()
 }
@@ -798,8 +791,7 @@ pub(crate) fn job_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::proces
 const JOB_GIT_CONFIG: [(&str, &str); 2] =
     [("safe.directory", "*"), ("credential.https://github.com.helper", "!gh auth git-credential")];
 
-const WORKSPACE_GIT_CONFIG: [(&str, &str); 8] = [
-    ("core.hooksPath", "/dev/null"),
+const WORKSPACE_GIT_CONFIG: [(&str, &str); 7] = [
     ("core.fsmonitor", "false"),
     ("core.alternateRefsCommand", ""),
     ("protocol.ext.allow", "never"),
@@ -849,8 +841,10 @@ fn workspace_std_command(program: &str, dir: &Path, repo_config: &[(String, Stri
     if dir.join(".git").exists() {
         command.env("GIT_WORK_TREE", dir);
     }
-    let config = WORKSPACE_GIT_CONFIG
+    let hooks = loka_shared::platform::no_git_hooks();
+    let config = [("core.hooksPath", hooks.as_str())]
         .into_iter()
+        .chain(WORKSPACE_GIT_CONFIG)
         .chain(JOB_GIT_CONFIG)
         .chain(repo_config.iter().map(|(key, value)| (key.as_str(), value.as_str())));
     set_git_config(&mut command, config);

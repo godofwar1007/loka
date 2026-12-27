@@ -730,6 +730,22 @@ pub fn private_files_dir(shared: PathBuf) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+const NEVER_A_FOLDER: &str = r"C:\loka<no-hooks>";
+
+pub fn no_git_hooks() -> String {
+    no_git_hooks_in(std::env::temp_dir())
+}
+
+pub(super) fn no_git_hooks_in(temp: PathBuf) -> String {
+    let empty = || {
+        let dir = std::path::absolute(private_files_dir(temp)?)?.join("no-git-hooks");
+        create_dir_with_private_acl(&dir)?;
+        let is_empty = std::fs::read_dir(&dir)?.next().is_none();
+        Ok::<_, std::io::Error>(dir.into_os_string().into_string().ok().filter(|_| is_empty))
+    };
+    empty().ok().flatten().unwrap_or_else(|| NEVER_A_FOLDER.into())
+}
+
 pub fn git_credentials_dir() -> std::io::Result<PathBuf> {
     private_files_dir(std::env::temp_dir())
 }

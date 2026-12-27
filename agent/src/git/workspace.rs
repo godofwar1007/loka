@@ -2059,8 +2059,23 @@ mod tests {
     fn runtime_git_ignores_repo_hooks_and_fsmonitor() {
         let command = job_command("git");
         let args: Vec<String> = command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert!(args.windows(2).any(|w| w == ["-c", "core.hooksPath=/dev/null"]));
+        assert!(args.windows(2).any(|w| w[0] == "-c" && w[1] == format!("core.hooksPath={}", loka_shared::platform::no_git_hooks())));
         assert!(args.windows(2).any(|w| w == ["-c", "core.fsmonitor=false"]));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn git_looks_for_hooks_only_in_an_empty_folder_nobody_else_can_open() {
+        let repo = TestRepo(std::env::temp_dir().join(format!("loka-hooks-{}", Uuid::new_v4().simple())));
+        std::fs::create_dir(&repo.0).unwrap();
+        assert!(job_command("git").args(["init", "-q"]).current_dir(&repo.0).status().await.unwrap().success());
+        let private = crate::cli::secret_temp_dir().unwrap().canonicalize().unwrap();
+        for mut git in [job_command("git"), workspace_command("git", &repo.0).await] {
+            let output = git.args(["rev-parse", "--path-format=absolute", "--git-path", "hooks"]).current_dir(&repo.0).output().await.unwrap();
+            let hooks = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+            assert!(hooks.has_root() && hooks.canonicalize().unwrap().parent() == Some(&private), "{}", hooks.display());
+            assert_eq!(std::fs::read_dir(hooks).unwrap().count(), 0);
+        }
     }
 
     #[test]
