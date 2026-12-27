@@ -5044,19 +5044,29 @@ async fn secure_create_dir(root: &Path, relative: &Path, for_job: bool) -> Resul
             bail!("invalid runner path");
         };
         let candidate = current.join(name);
-        match tokio::fs::symlink_metadata(&candidate).await {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                bail!("runner path contains a symlink");
-            }
-            Ok(metadata) if !metadata.is_dir() => bail!("runner path is not a directory"),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                tokio::fs::create_dir(&candidate).await?;
-                if for_job {
-                    cli::share_with_jobs(&candidate, 0o2770)?;
+        let mut made_by_another = false;
+        loop {
+            match tokio::fs::symlink_metadata(&candidate).await {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    bail!("runner path contains a symlink");
                 }
+                Ok(metadata) if !metadata.is_dir() => bail!("runner path is not a directory"),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    match tokio::fs::create_dir(&candidate).await {
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && !made_by_another => {
+                            made_by_another = true;
+                            continue;
+                        }
+                        made => made?,
+                    }
+                    if for_job {
+                        cli::share_with_jobs(&candidate, 0o2770)?;
+                    }
+                }
+                Err(error) => return Err(error.into()),
             }
-            Err(error) => return Err(error.into()),
+            break;
         }
         current = tokio::fs::canonicalize(&candidate).await?;
         if !current.starts_with(&root) {
@@ -5841,6 +5851,31 @@ mod tests {
         }
         assert_eq!(std::fs::read_dir(made[0].path.parent().unwrap()).unwrap().count(), names.len());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn quests_that_make_the_same_folder_at_once_all_get_it_and_a_link_is_still_refused() {
+        let base = std::env::temp_dir().join(format!("loka-same-folder-{}", Uuid::new_v4().simple()));
+        let (root, elsewhere) = (base.join("root"), base.join("elsewhere"));
+        for dir in [&root, &elsewhere] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for round in 0..200 {
+            let mut quests = tokio::task::JoinSet::new();
+            for _ in 0..8 {
+                let root = root.clone();
+                quests.spawn(async move { secure_create_dir(&root, Path::new(&format!("{round}/tasks/world")), false).await });
+            }
+            while let Some(made) = quests.join_next().await {
+                let made = made.unwrap().unwrap_or_else(|error| panic!("round {round}: {error:#}"));
+                assert!(made.is_dir());
+            }
+        }
+        cli::link_folder(&elsewhere, &root.join("planted"));
+        let error = secure_create_dir(&root, Path::new("planted/world"), false).await.unwrap_err();
+        assert!(error.to_string().contains("symlink"), "{error:#}");
+        assert!(!elsewhere.join("world").exists());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[tokio::test]
