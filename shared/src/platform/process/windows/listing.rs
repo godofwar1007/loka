@@ -564,7 +564,7 @@ mod tests {
         let shell = Helper(command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
         let deadline = Instant::now() + Duration::from_secs(20);
         let seen = loop {
-            let tails: Vec<Row> = marked.rows().into_iter().filter(|row| row.command.contains("-f")).collect();
+            let tails: Vec<Row> = marked.rows().into_iter().filter(|row| row.command.contains("-f ")).collect();
             if let [tail] = &tails[..] {
                 break tail.command.clone();
             }
