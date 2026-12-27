@@ -753,11 +753,32 @@ pub(crate) async fn own_cli_state() -> tokio::sync::MutexGuard<'static, ()> {
     state
 }
 
+#[derive(Debug)]
+pub(crate) struct CliExitError {
+    pub(crate) exit_code: i32,
+    pub(crate) message: String,
+}
+
+impl std::fmt::Display for CliExitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CliExitError {}
+
+pub(crate) fn cli_exit_error(exit_code: i32, message: String) -> anyhow::Error {
+    anyhow::Error::new(CliExitError { exit_code, message })
+}
+
 pub(crate) fn job_std_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let Some((uid, gid)) = job_user() else {
-        return std::process::Command::new(program);
+        let mut command = std::process::Command::new(program);
+        loka_shared::platform::process::isolate_console_group(&mut command);
+        return command;
     };
     let mut command = std::process::Command::new("setpriv");
+    loka_shared::platform::process::isolate_console_group(&mut command);
     command
         .arg(format!("--reuid={uid}"))
         .arg(format!("--regid={gid}"))

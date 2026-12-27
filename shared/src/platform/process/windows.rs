@@ -23,8 +23,9 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, GetProcessId, GetProcessTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, GetProcessId, GetProcessTimes, INFINITE, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+    TerminateProcess, WaitForSingleObject,
 };
 
 use super::{ProcessId, ProcessLookup, ProcessRoot, Termination};
@@ -36,6 +37,17 @@ pub use listing::{
 pub use ports::port_listeners;
 
 const EXITED_PARENT_DEPTH: usize = 64;
+const STATUS_CONTROL_C_EXIT: i32 = 0xC000_013Au32 as i32;
+
+pub fn isolate_console_group(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+
+    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+}
+
+pub fn is_console_interrupt_exit(exit_code: i32) -> bool {
+    exit_code == STATUS_CONTROL_C_EXIT
+}
 
 #[repr(C)]
 struct ProcessBasicInformation {
@@ -483,13 +495,13 @@ fn attach_and_resume(proc_handle: HANDLE) -> std::io::Result<ProcessTreeGuard> {
 }
 
 fn spawn_suspended(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
-    cmd.creation_flags(CREATE_SUSPENDED).spawn()
+    cmd.creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP).spawn()
 }
 
 fn spawn_suspended_std(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
 
-    cmd.creation_flags(CREATE_SUSPENDED).spawn()
+    cmd.creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP).spawn()
 }
 
 impl ProcessTreeGuard {
@@ -1253,5 +1265,65 @@ mod tests {
     #[test]
     fn clearing_an_invalid_job_reports_an_error() {
         assert!(set_job_limits(&JobHandle(std::ptr::null_mut()), 0).is_err());
+    }
+
+    #[test]
+    #[ignore]
+    fn process_tree_guard_ctrl_c_helper() {
+        extern "system" {
+            fn GenerateConsoleCtrlEvent(ctrl_event: u32, process_group_id: u32) -> i32;
+            fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+        }
+        extern "system" fn ignore_ctrl(_event: u32) -> i32 {
+            1
+        }
+        let mut std_cmd = std::process::Command::new("ping.exe");
+        std_cmd.args(["-n", "30", "127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let (mut std_child, std_guard) = ProcessTreeGuard::spawn_std(&mut std_cmd).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (mut tokio_child, tokio_guard) = rt.block_on(async {
+            let mut tokio_cmd = tokio::process::Command::new("ping.exe");
+            tokio_cmd.args(["-n", "30", "127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            ProcessTreeGuard::spawn_tokio(&mut tokio_cmd).unwrap()
+        });
+
+        std::thread::sleep(Duration::from_millis(150));
+        unsafe {
+            SetConsoleCtrlHandler(Some(ignore_ctrl), 1);
+            assert_ne!(GenerateConsoleCtrlEvent(0, 0), 0, "GenerateConsoleCtrlEvent failed");
+        }
+        std::thread::sleep(Duration::from_millis(400));
+
+        let std_status = std_child.try_wait().unwrap();
+        let tokio_status = tokio_child.try_wait().unwrap();
+        drop(std_guard);
+        drop(tokio_guard);
+        let _ = std_child.wait();
+        let _ = rt.block_on(tokio_child.wait());
+        assert!(std_status.is_none(), "spawn_std child died from parent Ctrl+C: {std_status:?}");
+        assert!(tokio_status.is_none(), "spawn_tokio child died from parent Ctrl+C: {tokio_status:?}");
+    }
+
+    #[test]
+    fn process_tree_guard_isolates_children_from_parent_ctrl_c() {
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::process::windows::tests::process_tree_guard_ctrl_c_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

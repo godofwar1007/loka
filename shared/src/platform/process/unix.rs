@@ -351,3 +351,9 @@ impl ProcessTreeGuard {
 
     pub fn release(self) {}
 }
+
+pub fn isolate_console_group(_cmd: &mut std::process::Command) {}
+
+pub fn is_console_interrupt_exit(_exit_code: i32) -> bool {
+    false
+}

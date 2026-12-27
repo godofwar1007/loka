@@ -84,7 +84,9 @@ use windows::{identify_child, process_start_to_stop};
 pub use unix::{
     CLEANS_UP_WITHOUT_PROCESS_LIST,
     ProcessTreeGuard,
+    is_console_interrupt_exit,
     is_process_alive,
+    isolate_console_group,
     list_commands,
     list_commands_with_age,
     list_commands_with_parent,
@@ -103,7 +105,9 @@ pub use unix::{
 pub use windows::{
     CLEANS_UP_WITHOUT_PROCESS_LIST,
     ProcessTreeGuard,
+    is_console_interrupt_exit,
     is_process_alive,
+    isolate_console_group,
     list_commands,
     list_commands_with_age,
     list_commands_with_parent,
@@ -516,5 +520,14 @@ mod tests {
         .await;
         assert!(found.is_empty());
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn console_interrupt_exit_code_matches_only_windows_ctrl_c_status() {
+        let ctrl_c = 0xC000_013Au32 as i32;
+        assert_eq!(is_console_interrupt_exit(ctrl_c), cfg!(windows));
+        assert!(!is_console_interrupt_exit(0));
+        assert!(!is_console_interrupt_exit(1));
+        assert!(!is_console_interrupt_exit(-1));
     }
 }

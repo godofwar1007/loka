@@ -110,6 +110,8 @@ struct RunProgress {
     delta_output: String,
     redactor: Redactor,
     pids: SpawnedPids,
+    shutting_down: Arc<AtomicBool>,
+    wind_down_reason: Option<String>,
 }
 
 impl RunProgress {
@@ -130,7 +132,26 @@ impl RunProgress {
             delta_output: String::new(),
             redactor,
             pids,
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            wind_down_reason: None,
         }
+    }
+
+    fn with_shutdown(mut self, shutting_down: Arc<AtomicBool>) -> Self {
+        self.shutting_down = shutting_down;
+        self
+    }
+
+    fn mark_wind_down(&mut self, reason: String) {
+        self.wind_down_reason = Some(reason);
+    }
+
+    fn wind_down_reason(&self) -> Option<String> {
+        self.wind_down_reason.clone()
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
     }
 
     fn set_workspace(&mut self, dir: PathBuf) {
@@ -616,6 +637,7 @@ fn job_metrics(kind: &str, cli: &str, outcome: &str, claim_ms: u128, stages: &St
 pub async fn run() -> Result<()> {
     let (stop_tx, stop_rx) = mpsc::channel::<()>(2);
     let stop_tx_control = stop_tx.clone();
+    let shutting_down = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     let sigusr2_drain = {
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -637,8 +659,10 @@ pub async fn run() -> Result<()> {
     #[cfg(not(unix))]
     let _stop_signals_task = {
         let mut signals = loka_shared::platform::StopSignals::listen()?;
+        let signal_shutdown = shutting_down.clone();
         AbortOnDrop(tokio::spawn(async move {
             let signal = signals.recv().await;
+            signal_shutdown.store(true, Ordering::Release);
             info!(signal, "Runner was asked to stop");
             let _ = stop_tx.send(()).await;
             loop {
@@ -779,7 +803,7 @@ pub async fn run() -> Result<()> {
 
     info!(runner_id = %runner_id, pid, root = %root.display(), "Local runner starting");
     watch_disk(root.clone());
-    let runner = runner_loop(api, root, storage.map(Arc::new), budget, running, outbox, stop_rx, control_handle, control_dir, git_bash);
+    let runner = runner_loop(api, root, storage.map(Arc::new), budget, running, outbox, stop_rx, control_handle, control_dir, git_bash, shutting_down);
     if let Some(health) = health {
         tokio::select! {
             result = runner => result,
@@ -807,8 +831,9 @@ pub(crate) async fn run_direct(
     let outbox = Outbox::open(&root, Arc::new(transport.clone()))?;
     let (stop_tx, stop_rx) = mpsc::channel::<()>(2);
     let stop_tx_control = stop_tx.clone();
+    let watch_shutdown = shutdown.clone();
     tokio::spawn(async move {
-        while !shutdown.load(Ordering::SeqCst) {
+        while !watch_shutdown.load(Ordering::SeqCst) {
             shutdown_notify.notified().await;
         }
         let _ = stop_tx.send(()).await;
@@ -863,7 +888,7 @@ pub(crate) async fn run_direct(
     }
     info!(pid, root = %root.display(), "Unified cloud runner starting");
     watch_disk(root.clone());
-    runner_loop(transport, root, None, budget, running, outbox, stop_rx, control_handle, control_dir, git_bash).await
+    runner_loop(transport, root, None, budget, running, outbox, stop_rx, control_handle, control_dir, git_bash, shutdown).await
 }
 
 async fn wake_stream(api: Arc<dyn RunnerTransport>, wake: Arc<Notify>, nudge: Arc<Notify>) {
@@ -1089,6 +1114,7 @@ async fn runner_loop(
     control: Arc<control::ControlHandle>,
     control_dir: PathBuf,
     git_bash: loka_shared::platform::GitBashHold,
+    shutting_down: Arc<AtomicBool>,
 ) -> Result<()> {
     runner_loop_with_heartbeat(
         api,
@@ -1101,6 +1127,7 @@ async fn runner_loop(
         control,
         control_dir,
         git_bash,
+        shutting_down,
         HEARTBEAT_INTERVAL,
     )
     .await
@@ -1118,6 +1145,7 @@ async fn runner_loop_with_heartbeat(
     control: Arc<control::ControlHandle>,
     control_dir: PathBuf,
     git_bash: loka_shared::platform::GitBashHold,
+    shutting_down: Arc<AtomicBool>,
     heartbeat_interval: Duration,
 ) -> Result<()> {
     let mut git_bash = GitBashWatcher::new(git_bash);
@@ -1155,12 +1183,12 @@ async fn runner_loop_with_heartbeat(
     let mut poll_outage = Outage::new("poll");
     loop {
         if stop_rx.try_recv().is_ok() {
-            return stop_after_sigterm(api.as_ref(), &root, &warm, &running, &active_progress, &outbox, &freed, &control_dir).await;
+            return stop_after_sigterm(api.as_ref(), &root, &warm, &running, &active_progress, &outbox, &freed, &control_dir, &shutting_down).await;
         }
         if control.is_draining() {
             drop(_listener);
             drop(_rpc_listener);
-            return drain_until_idle(api.as_ref(), &root, &warm, &running, &active_progress, &outbox, &freed, &mut stop_rx, &control_dir).await;
+            return drain_until_idle(api.as_ref(), &root, &warm, &running, &active_progress, &outbox, &freed, &mut stop_rx, &control_dir, &shutting_down).await;
         }
         let cleanup_due = cleaned_at.elapsed() >= WORKSPACE_CLEANUP_INTERVAL
             || (cleaned_at.elapsed() >= workspaces::LOW_DISK_RECHECK && workspaces::low_disk(&root));
@@ -1366,12 +1394,15 @@ async fn runner_loop_with_heartbeat(
                 job.fork || job.rewind_to.is_some(),
             );
             let pids: SpawnedPids = Arc::new(Mutex::new(Vec::new()));
-            let progress = Arc::new(Mutex::new(RunProgress::new(
-                workspace_key.clone(),
-                initial_session_id,
-                Redactor::new(redaction_values(&job)),
-                pids.clone(),
-            )));
+            let progress = Arc::new(Mutex::new(
+                RunProgress::new(
+                    workspace_key.clone(),
+                    initial_session_id,
+                    Redactor::new(redaction_values(&job)),
+                    pids.clone(),
+                )
+                .with_shutdown(shutting_down.clone()),
+            ));
             let span = tracing::info_span!("job", run = %job.run_id, agent = %job.agent_id, kind = %job.kind, lease = %lease_id);
             running.lock().unwrap_or_else(|e| e.into_inner()).insert(lease_id, workspace_key.clone());
             active_progress
@@ -1500,10 +1531,10 @@ async fn runner_loop_with_heartbeat(
             _ = control.drain_requested() => {
                 drop(_listener);
                 drop(_rpc_listener);
-                return drain_until_idle(api.as_ref(), &root, &warm, &running, &active_progress, &outbox, &freed, &mut stop_rx, &control_dir).await;
+                return drain_until_idle(api.as_ref(), &root, &warm, &running, &active_progress, &outbox, &freed, &mut stop_rx, &control_dir, &shutting_down).await;
             }
             Some(()) = stop_rx.recv() => {
-                return stop_after_sigterm(api.as_ref(), &root, &warm, &running, &active_progress, &outbox, &freed, &control_dir).await;
+                return stop_after_sigterm(api.as_ref(), &root, &warm, &running, &active_progress, &outbox, &freed, &control_dir, &shutting_down).await;
             }
         }
     }
@@ -1664,8 +1695,14 @@ where
             error!(%lease_id, error = %format!("{error:#}"), "Runner job failed fatally; isolating failure to this job");
             let pids = progress.lock().unwrap_or_else(|e| e.into_inner()).pids();
             terminate_processes(&pids).await;
-            let cp = progress.lock().unwrap_or_else(|e| e.into_inner()).snapshot(false);
-            let failure = checkpointed_failure_completion(workspace_key, loka_shared::cli_errors::chain(&error), Some(cp), true);
+            let exit_code = error.downcast_ref::<cli::CliExitError>().map(|e| e.exit_code);
+            let shutdown_reason = windows_shutdown_reason(&progress, exit_code).await;
+            let (reason, interrupted) = match shutdown_reason {
+                Some(reason) => (reason, true),
+                None => (loka_shared::cli_errors::chain(&error), false),
+            };
+            let cp = progress.lock().unwrap_or_else(|e| e.into_inner()).snapshot(interrupted);
+            let failure = checkpointed_failure_completion(workspace_key, reason, Some(cp), true);
             let _ = tokio::time::timeout(FATAL_DRAIN, lane.complete(failure)).await;
             "crashed"
         }
@@ -1693,6 +1730,7 @@ async fn drain_until_idle(
     freed: &Notify,
     stop_rx: &mut mpsc::Receiver<()>,
     control_dir: &Path,
+    shutting_down: &AtomicBool,
 ) -> Result<()> {
     info!("Runner entering drain mode; stopping new claims while active leases finish");
     warm.clear();
@@ -1726,7 +1764,7 @@ async fn drain_until_idle(
             _ = outbox.flush(HEARTBEAT_INTERVAL), if outbox_only => {}
             _ = tokio::time::sleep(HEARTBEAT_INTERVAL) => {}
             Some(()) = stop_rx.recv() => {
-                return stop_after_sigterm(api, root, warm, running, active_progress, outbox, freed, control_dir).await;
+                return stop_after_sigterm(api, root, warm, running, active_progress, outbox, freed, control_dir, shutting_down).await;
             }
         }
     }
@@ -1741,7 +1779,11 @@ async fn stop_after_sigterm(
     outbox: &Outbox,
     freed: &Notify,
     control_dir: &Path,
+    shutting_down: &AtomicBool,
 ) -> Result<()> {
+    if cfg!(windows) {
+        shutting_down.store(true, Ordering::Release);
+    }
     if pausing_for_update() {
         wind_down(api, warm, running, active_progress, outbox, freed, UPDATE_DRAIN, loka_shared::run_causes::UPDATE_PAUSE.to_string()).await;
         if !control::other_live_workers(control_dir, std::process::id()) {
@@ -1757,6 +1799,40 @@ async fn stop_after_sigterm(
     }
     Ok(())
 }
+
+fn windows_shutdown_interruption(progress: &RunProgress, exit_code: Option<i32>) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    if let Some(reason) = progress.wind_down_reason() {
+        return Some(reason);
+    }
+    if progress.is_shutting_down()
+        && exit_code.is_some_and(loka_shared::platform::process::is_console_interrupt_exit)
+    {
+        return Some(RUNNER_INTERRUPTED_ERROR.to_string());
+    }
+    None
+}
+
+async fn windows_shutdown_reason(progress: &Mutex<RunProgress>, exit_code: Option<i32>) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    if let Some(reason) = windows_shutdown_interruption(&progress.lock().unwrap_or_else(|e| e.into_inner()), exit_code) {
+        return Some(reason);
+    }
+    if exit_code.is_some_and(loka_shared::platform::process::is_console_interrupt_exit) {
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if let Some(reason) = windows_shutdown_interruption(&progress.lock().unwrap_or_else(|e| e.into_inner()), exit_code) {
+                return Some(reason);
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn wind_down(
     api: &dyn RunnerTransport,
@@ -1784,7 +1860,13 @@ async fn wind_down(
     for (lease_id, workspace_key) in unfinished {
         let checkpoint = match progress_map.remove(&lease_id) {
             Some(progress) => {
-                let pids = progress.lock().unwrap_or_else(|e| e.into_inner()).pids();
+                let pids = {
+                    let mut guard = progress.lock().unwrap_or_else(|e| e.into_inner());
+                    if cfg!(windows) {
+                        guard.mark_wind_down(reason.clone());
+                    }
+                    guard.pids()
+                };
                 terminate_processes(&pids).await;
                 refresh_git_head(&progress, Duration::from_secs(1)).await;
                 progress.lock().unwrap_or_else(|e| e.into_inner()).snapshot(true)
@@ -2359,6 +2441,18 @@ async fn execute_job(
                     captured_span = Some(span);
                 }
             }
+            if outcome.result.exit_code != 0 {
+                if let Some(reason) = windows_shutdown_reason(&progress, Some(outcome.result.exit_code)).await {
+                    refresh_git_head(&progress, Duration::from_secs(1)).await;
+                    let mut cp = progress.lock().unwrap_or_else(|e| e.into_inner()).snapshot(true);
+                    if cp.cli_session_id.is_none() {
+                        cp.cli_session_id = session_id;
+                    }
+                    let mut completion = checkpointed_failure_completion(workspace_key, reason, Some(cp), true);
+                    completion.transcript_span = captured_span;
+                    return Ok(completion);
+                }
+            }
             let mut completion = success_completion(outcome, session_id, workspace_key, delivered.lock().unwrap().clone());
             completion.transcript_span = captured_span;
             completion
@@ -2387,30 +2481,38 @@ async fn execute_job(
                     captured_span = Some(span);
                 }
             }
+            let exit_code = error.downcast_ref::<cli::CliExitError>().map(|e| e.exit_code);
+            let shutdown_reason = windows_shutdown_reason(&progress, exit_code).await;
             refresh_git_head(&progress, Duration::from_secs(1)).await;
-            let interrupted = pausing_for_update();
+            let interrupted = pausing_for_update() || shutdown_reason.is_some();
             let mut cp = progress.lock().unwrap_or_else(|e| e.into_inner()).snapshot(interrupted);
             if cp.cli_session_id.is_none() {
                 cp.cli_session_id = session_id.clone();
             }
-            let has_progress = cp.cli_session_id.is_some()
-                || cp.last_tool_seq > 0
-                || cp.partial_output.is_some()
-                || cp.interrupted;
-            let mut completion = errored_completion(
-                &error,
-                session_id,
-                workspace_key,
-                interrupted,
-            );
-            if has_progress {
-                if let Some(partial) = cp.partial_output.clone() {
-                    completion.output = partial;
+            if let Some(reason) = shutdown_reason {
+                let mut completion = checkpointed_failure_completion(workspace_key, reason, Some(cp), true);
+                completion.transcript_span = captured_span;
+                completion
+            } else {
+                let has_progress = cp.cli_session_id.is_some()
+                    || cp.last_tool_seq > 0
+                    || cp.partial_output.is_some()
+                    || cp.interrupted;
+                let mut completion = errored_completion(
+                    &error,
+                    session_id,
+                    workspace_key,
+                    interrupted,
+                );
+                if has_progress {
+                    if let Some(partial) = cp.partial_output.clone() {
+                        completion.output = partial;
+                    }
+                    completion.checkpoint = cp.encode().ok();
                 }
-                completion.checkpoint = cp.encode().ok();
+                completion.transcript_span = captured_span;
+                completion
             }
-            completion.transcript_span = captured_span;
-            completion
         }
     })
 }
@@ -3168,7 +3270,13 @@ async fn execute_job_inner(
         None => secrets,
     };
     drop(broker_for_redaction);
-    let mut result = outcome.map_err(|error| anyhow!(secrets.redact(&with_vertex_denial(loka_shared::cli_errors::chain(&error), vertex_denied.as_ref()))))?;
+    let mut result = outcome.map_err(|error| {
+        let redacted = secrets.redact(&with_vertex_denial(loka_shared::cli_errors::chain(&error), vertex_denied.as_ref()));
+        match error.downcast_ref::<cli::CliExitError>() {
+            Some(exit) => cli::cli_exit_error(exit.exit_code, redacted),
+            None => anyhow!(redacted),
+        }
+    })?;
     result.output = secrets.redact(&result.output);
     let has_report = crate::world::prompts::parse_report(&result.output).is_some();
     let work_summary = match (job.kind.as_str(), job.workspace.base_branch.as_deref()) {
@@ -7382,7 +7490,7 @@ providers:
             freed_bg.notify_waiters();
         });
 
-        drain_until_idle(&api, &dir, &warm, &running, &active_progress, &outbox, &freed, &mut stop_rx, &control_dir)
+        drain_until_idle(&api, &dir, &warm, &running, &active_progress, &outbox, &freed, &mut stop_rx, &control_dir, &AtomicBool::new(false))
             .await
             .unwrap();
         finisher.await.unwrap();
@@ -7426,7 +7534,7 @@ providers:
             let _ = stop_tx.send(()).await;
         });
         std::env::set_var("WORLD_RUNNER_DRAIN_SECS", "0");
-        drain_until_idle(&api, &dir, &warm, &running, &active_progress, &outbox, &freed, &mut stop_rx, &control_dir)
+        drain_until_idle(&api, &dir, &warm, &running, &active_progress, &outbox, &freed, &mut stop_rx, &control_dir, &AtomicBool::new(false))
             .await
             .unwrap();
         std::env::remove_var("WORLD_RUNNER_DRAIN_SECS");
@@ -7537,6 +7645,7 @@ providers:
             old_control.clone(),
             control_dir.clone(),
             loka_shared::platform::GitBashHold::default(),
+            Arc::new(AtomicBool::new(false)),
         ));
 
         let new_api = make_api("tok-new");
@@ -7561,6 +7670,7 @@ providers:
             new_control.clone(),
             control_dir.clone(),
             loka_shared::platform::GitBashHold::default(),
+            Arc::new(AtomicBool::new(false)),
         ));
 
         let waited = new_polled_notify.notified();
@@ -8055,6 +8165,7 @@ providers:
             control,
             control_dir,
             loka_shared::platform::GitBashHold::default(),
+            Arc::new(AtomicBool::new(false)),
             Duration::from_millis(120),
         ));
 
@@ -8107,6 +8218,140 @@ providers:
             !loka_shared::platform::process::is_process_alive(fake_pid),
             "hung fake Git Bash {fake_pid} survived runner_loop drop"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_shutdown_interruption_only_rewrites_wind_down_and_console_interrupt() {
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let mut progress = RunProgress::new(
+            "tasks/a3/repo".into(),
+            Some("ses_a3".into()),
+            Redactor::new(std::iter::empty::<String>()),
+            Arc::new(Mutex::new(Vec::new())),
+        )
+        .with_shutdown(shutting_down.clone());
+        let ctrl_c_exit = 0xC000_013Au32 as i32;
+
+        assert_eq!(windows_shutdown_interruption(&progress, Some(ctrl_c_exit)), None);
+        assert_eq!(windows_shutdown_interruption(&progress, Some(1)), None);
+
+        shutting_down.store(true, Ordering::Release);
+        assert_eq!(windows_shutdown_interruption(&progress, Some(1)), None);
+        assert_eq!(windows_shutdown_interruption(&progress, None), None);
+        if cfg!(windows) {
+            assert_eq!(
+                windows_shutdown_interruption(&progress, Some(ctrl_c_exit)).as_deref(),
+                Some(RUNNER_INTERRUPTED_ERROR)
+            );
+        } else {
+            assert_eq!(windows_shutdown_interruption(&progress, Some(ctrl_c_exit)), None);
+        }
+
+        progress.mark_wind_down(RUNNER_INTERRUPTED_ERROR.to_string());
+        if cfg!(windows) {
+            assert_eq!(
+                windows_shutdown_interruption(&progress, Some(1)).as_deref(),
+                Some(RUNNER_INTERRUPTED_ERROR)
+            );
+        } else {
+            assert_eq!(windows_shutdown_interruption(&progress, Some(1)), None);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn wind_down_marks_progress_before_stopping_the_child_so_job_reports_interrupted() {
+        let dir = std::env::temp_dir().join(format!("loka-wind-down-order-{}", Uuid::new_v4().simple()));
+        let job_dir = dir.join("job");
+        let wind_dir = dir.join("wind");
+        std::fs::create_dir_all(&job_dir).unwrap();
+        std::fs::create_dir_all(&wind_dir).unwrap();
+
+        let job_recorded = Arc::new(Mutex::new(Vec::new()));
+        let wind_recorded = Arc::new(Mutex::new(Vec::new()));
+        let job_outbox = Outbox::open(&job_dir, Arc::new(RecordingDeliver { completions: job_recorded.clone() })).unwrap();
+        let wind_outbox = Outbox::open(&wind_dir, Arc::new(RecordingDeliver { completions: wind_recorded.clone() })).unwrap();
+
+        let mut cmd = tokio::process::Command::new("ping");
+        cmd.args(["-n", "60", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let (mut child, guard) = loka_shared::platform::process::ProcessTreeGuard::spawn_tokio(&mut cmd).unwrap();
+        let child_pid = child.id().unwrap();
+        let root = cli::ProcessRoot::of(&child).unwrap();
+        let pids: SpawnedPids = Arc::new(Mutex::new(vec![root]));
+
+        let lease_id = Uuid::new_v4();
+        let workspace_key = "tasks/r2-wind-down/repo".to_string();
+        let progress = Arc::new(Mutex::new(
+            RunProgress::new(
+                workspace_key.clone(),
+                Some("ses_wind_down".into()),
+                Redactor::new(std::iter::empty::<String>()),
+                pids,
+            )
+            .with_shutdown(Arc::new(AtomicBool::new(true))),
+        ));
+        let running = Arc::new(Mutex::new(BTreeMap::from([(lease_id, workspace_key.clone())])));
+        let active_progress: ActiveProgress = Arc::new(Mutex::new(BTreeMap::from([(lease_id, progress.clone())])));
+
+        let job_task = tokio::spawn(supervise_job(
+            lease_id,
+            workspace_key,
+            progress,
+            job_outbox.lane(lease_id),
+            Instant::now(),
+            async move {
+                let status = child.wait().await?;
+                drop(guard);
+                let code = status.code().unwrap_or(1);
+                Err(cli::cli_exit_error(code, format!("fake cli exited with code {code}")))
+            },
+        ));
+
+        let api = HttpRunnerTransport {
+            client: Client::builder().build().unwrap(),
+            stream_client: Client::builder().build().unwrap(),
+            base_url: "http://127.0.0.1:1".to_string(),
+            runner_id: Uuid::new_v4(),
+            token: "tok-r2".to_string(),
+        };
+        let warm = Pool::new(0);
+        let freed = Notify::new();
+        wind_down(
+            &api,
+            &warm,
+            &running,
+            &active_progress,
+            &wind_outbox,
+            &freed,
+            Duration::ZERO,
+            RUNNER_INTERRUPTED_ERROR.to_string(),
+        )
+        .await;
+
+        tokio::time::timeout(Duration::from_secs(5), job_task)
+            .await
+            .expect("supervised job did not finish after wind_down stopped child")
+            .unwrap();
+
+        let completions = job_recorded.lock().unwrap();
+        assert_eq!(completions.len(), 1, "expected exactly one completion from supervised job");
+        let completion = &completions[0].1;
+        assert_eq!(
+            completion.error.as_deref(),
+            Some(RUNNER_INTERRUPTED_ERROR),
+            "supervised job lost interrupted error: {completion:?}"
+        );
+        assert!(completion.retryable, "expected retryable completion: {completion:?}");
+        let raw_cp = completion.checkpoint.as_deref().expect("missing checkpoint");
+        let cp = loka_shared::runners::RunCheckpoint::parse(raw_cp).expect("valid checkpoint");
+        assert!(cp.interrupted, "checkpoint must be marked interrupted: {cp:?}");
+        assert_eq!(cp.cli_session_id.as_deref(), Some("ses_wind_down"));
+        assert!(!loka_shared::platform::process::is_process_alive(child_pid));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

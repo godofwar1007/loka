@@ -621,7 +621,7 @@ async fn run_inner(opts: &CliOptions<'_>, config: Option<&Path>) -> Result<CliRe
         anyhow::bail!("opencode returned error: {error}");
     }
     if exit_code != 0 && output.is_empty() {
-        anyhow::bail!("opencode CLI exited with code {exit_code}: {stderr}");
+        return Err(crate::cli::cli_exit_error(exit_code, format!("opencode CLI exited with code {exit_code}: {stderr}")));
     }
     info!(exit_code, cost_usd = turn.cost_usd, session_id = turn.session_id.as_deref().unwrap_or("none"), "opencode CLI completed");
 

@@ -2345,7 +2345,7 @@ async fn run_print(opts: CliOptions<'_>) -> Result<CliResult> {
             anyhow::bail!("omp model call failed: {error}");
         }
         if exit_code != 0 {
-            anyhow::bail!("omp exited with code {exit_code}: {stderr}");
+            return Err(crate::cli::cli_exit_error(exit_code, format!("omp exited with code {exit_code}: {stderr}")));
         }
     }
 

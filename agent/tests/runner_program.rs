@@ -611,7 +611,8 @@ mod windows {
             assert!(output.status.success(), "events={events} status={:?}\n{logs}", output.status);
             assert!(logs.contains("ignoring repeated stop signal"), "events={events} missing repeated signal log\n{logs}");
             let result = api.result_of(&lease).unwrap_or_else(|| panic!("events={events} no completion reported\n{logs}"));
-            assert!(result["error"].as_str().is_some_and(|e| !e.is_empty()), "events={events} result={result}\n{logs}");
+            assert_eq!(result["error"].as_str(), Some(loka_shared::runners::RUNNER_INTERRUPTED_ERROR), "events={events} result={result}\n{logs}");
+            assert_eq!(result["retryable"].as_bool(), Some(true), "events={events} result={result}\n{logs}");
             assert_eq!(spawned.len(), 2, "events={events} pids={pids_text:?}\n{logs}");
             for child in &spawned {
                 assert!(!child.runs(), "events={events} leaked pid {}\n{logs}", child.0);
@@ -787,5 +788,211 @@ mod windows {
         assert!(runner.text().contains("Git Bash was not found"), "{}", runner.text());
         assert_eq!(runner.ask("stop").unwrap()["state"], "running");
         assert!(runner.ends().success(), "{}", runner.text());
+    }
+
+    fn compile_ctrl_c_host(folder: &Path) -> PathBuf {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("programs").join("ctrl_c_host.rs");
+        std::fs::create_dir_all(folder).unwrap();
+        let program = folder.join("ctrl_c_host.exe");
+        let built = Command::new("rustc").args(["--edition", "2021", "-o"]).arg(&program).arg(source).output().unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        program
+    }
+
+    fn assert_interrupted_completion(result: &Value, expected_session: &str, context: &str) {
+        assert_eq!(
+            result["error"].as_str(),
+            Some(loka_shared::runners::RUNNER_INTERRUPTED_ERROR),
+            "{context}: {result}"
+        );
+        assert_eq!(result["retryable"].as_bool(), Some(true), "{context}: {result}");
+        assert_eq!(result["session_id"].as_str(), Some(expected_session), "{context}: {result}");
+        let raw_cp = result["checkpoint"].as_str().unwrap_or_else(|| panic!("{context}: missing checkpoint: {result}"));
+        let cp = loka_shared::runners::RunCheckpoint::parse(raw_cp)
+            .unwrap_or_else(|| panic!("{context}: invalid checkpoint {raw_cp}: {result}"));
+        assert!(cp.interrupted, "{context}: checkpoint not interrupted: {cp:?}");
+        assert_eq!(cp.cli_session_id.as_deref(), Some(expected_session), "{context}: {cp:?}");
+    }
+
+    fn run_ctrl_event_round(
+        host_bin: &Path,
+        fake_bin_dir: &Path,
+        event: u32,
+        drain_secs: &str,
+        delay_ms: &str,
+        prompt_body: &str,
+    ) -> (ExitStatus, Value, Option<u32>, String) {
+        let (api, place) = (Api::new(), Place::new());
+        std::fs::create_dir_all(place.0.join("bin")).unwrap();
+        std::fs::copy(fake_bin_dir.join("opencode.exe"), place.0.join("bin").join("opencode.exe")).unwrap();
+        let marker = place.0.join("cli.pid");
+        let id = uuid::Uuid::new_v4();
+        let prompt = format!("marker: {}\n{prompt_body}", marker.display());
+        let job = quest(id, None, &prompt);
+        let lease = job["lease_id"].as_str().unwrap().to_string();
+        api.asked.jobs.lock().unwrap().push(job);
+        let log_file = place.0.join("log");
+        let err_file = place.0.join("errors");
+        let mut command = Command::new(host_bin);
+        for (name, _) in std::env::vars_os() {
+            let name = name.to_string_lossy();
+            if name.starts_with("WORLD_") || name.starts_with("LOKA_") || name == "PORT" {
+                command.env_remove(name.as_ref());
+            }
+        }
+        with_the_fake_cli(&place, &mut command);
+        command
+            .arg(env!("CARGO_BIN_EXE_loka-agent"))
+            .arg(&marker)
+            .arg(event.to_string())
+            .arg(&log_file)
+            .arg(&err_file)
+            .arg(delay_ms)
+            .env(HOME_VAR, place.0.join("home"))
+            .env("GIT_CONFIG_GLOBAL", place.0.join("home").join("gitconfig"))
+            .env("TMPDIR", place.0.join("temp"))
+            .env("TEMP", place.0.join("temp"))
+            .env("TMP", place.0.join("temp"))
+            .env("WORLD_RUNNER_URL", &api.address)
+            .env("WORLD_RUNNER_ID", id.to_string())
+            .env("WORLD_RUNNER_TOKEN", "test-token")
+            .env("WORLD_RUNNER_ROOT", place.root())
+            .env("WORLD_RUNNER_DRAIN_SECS", drain_secs)
+            .env("WORLD_TASK_SANDBOX", "off")
+            .stdin(Stdio::null());
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+        let output = command.output().unwrap();
+        let status = output.status;
+        let logs = format!(
+            "{}\n{}\n{}",
+            std::fs::read_to_string(&log_file).unwrap_or_default(),
+            std::fs::read_to_string(&err_file).unwrap_or_default(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(wait_for(|| api.result_of(&lease).is_some()), "no completion after ctrl event {event} (host status={status:?}):\n{logs}");
+        let result = api.result_of(&lease).unwrap();
+        let cli_pid = std::fs::read_to_string(&marker).ok().and_then(|s| s.trim().parse::<u32>().ok());
+        (status, result, cli_pid, logs)
+    }
+
+    #[test]
+    fn ctrl_c_mid_run_reports_interrupted_with_checkpoint_ten_times() {
+        let dir = std::env::temp_dir().join(format!("loka-ctrlc-host-{}", uuid::Uuid::new_v4().simple()));
+        let host = compile_ctrl_c_host(&dir);
+        fake_opencode(&dir);
+        for round in 0..10 {
+            let (status, result, cli_pid, logs) =
+                run_ctrl_event_round(&host, &dir, 0, "1", "150", "sleep_ms: 60000\nsession: ses_ctrl_c\n");
+            assert!(status.success(), "ctrl+c round {round} failed ({status:?}):\n{logs}");
+            assert_interrupted_completion(&result, "ses_ctrl_c", &format!("ctrl+c round {round}\n{logs}"));
+            let pid = cli_pid.expect("fake cli recorded pid");
+            assert!(wait_for(|| !is_process_alive(pid)), "ctrl+c round {round}: fake cli {pid} still alive");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ctrl_break_mid_run_reports_interrupted_with_checkpoint_ten_times() {
+        let dir = std::env::temp_dir().join(format!("loka-ctrlb-host-{}", uuid::Uuid::new_v4().simple()));
+        let host = compile_ctrl_c_host(&dir);
+        fake_opencode(&dir);
+        for round in 0..10 {
+            let (status, result, cli_pid, logs) =
+                run_ctrl_event_round(&host, &dir, 1, "1", "150", "sleep_ms: 60000\nsession: ses_ctrl_break\n");
+            assert!(status.success(), "ctrl+break round {round} failed ({status:?}):\n{logs}");
+            assert_interrupted_completion(&result, "ses_ctrl_break", &format!("ctrl+break round {round}\n{logs}"));
+            let pid = cli_pid.expect("fake cli recorded pid");
+            assert!(wait_for(|| !is_process_alive(pid)), "ctrl+break round {round}: fake cli {pid} still alive");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_pipe_stop_mid_run_reports_interrupted_with_checkpoint_twenty_times() {
+        let shared_bin = std::env::temp_dir().join(format!("loka-stop-bin-{}", uuid::Uuid::new_v4().simple()));
+        fake_opencode(&shared_bin);
+        for round in 0..20 {
+            let (api, place) = (Api::new(), Place::new());
+            std::fs::create_dir_all(place.0.join("bin")).unwrap();
+            std::fs::copy(shared_bin.join("opencode.exe"), place.0.join("bin").join("opencode.exe")).unwrap();
+            let repo = a_repo(&place);
+            let marker = place.0.join("cli.pid");
+            let id = uuid::Uuid::new_v4();
+            let prompt = format!("marker: {}\nsleep_ms: 60000\nsession: ses_stop\n", marker.display());
+            let job = quest(id, Some("test/world"), &prompt);
+            let lease = job["lease_id"].as_str().unwrap().to_string();
+            api.asked.jobs.lock().unwrap().push(job);
+            let mut runner = place.runner_with(&api.address, id, |command| {
+                with_the_fake_cli(&place, command);
+                command
+                    .env("WORLD_RUNNER_REPOSITORIES", json!({ "test/world": repo }).to_string())
+                    .env("WORLD_RUNNER_DRAIN_SECS", "0")
+                    .env("WORLD_TASK_SANDBOX", "off");
+            });
+            assert!(
+                wait_for(|| std::fs::read_to_string(&marker).is_ok_and(|s| !s.trim().is_empty())),
+                "stop round {round}: fake cli did not start:\n{}",
+                runner.text()
+            );
+            std::thread::sleep(Duration::from_millis(150));
+            let cli_pid: u32 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+            assert_eq!(runner.ask("stop").unwrap()["state"], "running");
+            assert!(runner.ends().success(), "stop round {round}:\n{}", runner.text());
+            assert!(wait_for(|| api.result_of(&lease).is_some()), "stop round {round}:\n{}", runner.text());
+            let result = api.result_of(&lease).unwrap();
+            assert_interrupted_completion(&result, "ses_stop", &format!("stop round {round}\n{}", runner.text()));
+            assert!(wait_for(|| !is_process_alive(cli_pid)), "stop round {round}: fake cli {cli_pid} still alive");
+        }
+        let _ = std::fs::remove_dir_all(&shared_bin);
+    }
+
+    #[test]
+    fn good_end_and_real_failure_during_shutdown_keep_their_own_outcome() {
+        let dir = std::env::temp_dir().join(format!("loka-shutdown-outcomes-{}", uuid::Uuid::new_v4().simple()));
+        let host = compile_ctrl_c_host(&dir);
+        fake_opencode(&dir);
+        let (status, result, _, logs) = run_ctrl_event_round(
+            &host,
+            &dir,
+            0,
+            "5",
+            "50",
+            "sleep_ms: 600\nsession: ses_good\noutput: finished cleanly\n",
+        );
+        assert!(status.success(), "good end during ctrl+c failed ({status:?}):\n{logs}");
+        assert_eq!(result["exit_code"].as_i64(), Some(0), "good end lost during ctrl+c: {result}\n{logs}");
+        assert!(result["error"].is_null(), "good end got error: {result}\n{logs}");
+        assert_eq!(result["output"].as_str(), Some("finished cleanly"), "{result}\n{logs}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (api, place) = (Api::new(), Place::new());
+        fake_opencode(&place.0.join("bin"));
+        let marker = place.0.join("cli.pid");
+        let id = uuid::Uuid::new_v4();
+        let prompt = format!(
+            "marker: {}\nsleep_ms: 500\nsession: ses_real_err\nstderr: usage limit reached\nexit_code: 1\n",
+            marker.display()
+        );
+        let job = quest(id, None, &prompt);
+        let lease = job["lease_id"].as_str().unwrap().to_string();
+        api.asked.jobs.lock().unwrap().push(job);
+        let mut runner = place.runner_with(&api.address, id, |command| {
+            with_the_fake_cli(&place, command);
+            command
+                .env("WORLD_RUNNER_DRAIN_SECS", "5")
+                .env("WORLD_TASK_SANDBOX", "off");
+        });
+        assert!(
+            wait_for(|| std::fs::read_to_string(&marker).is_ok_and(|s| !s.trim().is_empty())),
+            "fake cli did not start:\n{}",
+            runner.text()
+        );
+        assert_eq!(runner.ask("stop").unwrap()["state"], "running");
+        assert!(runner.ends().success(), "{}", runner.text());
+        assert!(wait_for(|| api.result_of(&lease).is_some()), "{}", runner.text());
+        let result = api.result_of(&lease).unwrap();
+        let error = result["error"].as_str().unwrap_or_default();
+        assert!(error.contains("usage limit reached"), "real failure was overwritten: {result}");
+        assert_ne!(error, loka_shared::runners::RUNNER_INTERRUPTED_ERROR, "{result}");
     }
 }

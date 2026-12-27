@@ -458,7 +458,7 @@ async fn run_exec(opts: CliOptions<'_>) -> Result<CliResult> {
     }
 
     if exit_code != 0 && last_agent_message.is_empty() {
-        anyhow::bail!("Codex CLI exited with code {exit_code}: {stderr}");
+        return Err(crate::cli::cli_exit_error(exit_code, format!("Codex CLI exited with code {exit_code}: {stderr}")));
     }
 
     info!(

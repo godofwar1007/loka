@@ -1,5 +1,6 @@
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 #[cfg(windows)]
 fn keep_own_output() {
@@ -36,9 +37,32 @@ fn main() {
     keep_own_output();
     let mut prompt = String::new();
     std::io::stdin().read_to_string(&mut prompt).unwrap();
-    let asked = |name: &str| prompt.lines().find_map(|line| line.strip_prefix(name)).map(str::to_string);
+    let field = |name: &str| prompt.lines().find_map(|line| line.strip_prefix(name)).map(str::to_string);
+    if let Some(sleep_ms) = field("sleep_ms: ") {
+        let session = field("session: ").unwrap_or_else(|| "ses_fake".to_string());
+        println!(r#"{{"type":"step_start","sessionID":"{session}"}}"#);
+        let _ = std::io::stdout().flush();
+        if let Some(marker) = field("marker: ") {
+            std::fs::write(&marker, std::process::id().to_string()).unwrap();
+        }
+        let ms: u64 = sleep_ms.trim().parse().unwrap();
+        std::thread::sleep(Duration::from_millis(ms));
+        if let Some(error) = field("stderr: ") {
+            eprintln!("{error}");
+        }
+        if let Some(code) = field("exit_code: ") {
+            let code: i32 = code.trim().parse().unwrap();
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        let text = field("output: ").unwrap_or_else(|| "done".to_string());
+        println!(r#"{{"type":"text","sessionID":"{session}","part":{{"messageID":"msg_fake","text":"{text}"}}}}"#);
+        let _ = std::io::stdout().flush();
+        return;
+    }
     let temp = std::env::var("TMPDIR").unwrap().replace('\\', "/");
-    if let Some(pid_file) = asked("hold_child: ") {
+    if let Some(pid_file) = field("hold_child: ") {
         ignore_console_ctrl();
         let mut cmd = Command::new("ping.exe");
         cmd.args(["-n", "60", "127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -50,7 +74,7 @@ fn main() {
         let _ = child.wait();
         return;
     }
-    let script = asked("script: ").unwrap().replace("{temp}", &temp);
-    let shell = Command::new(asked("bash: ").unwrap()).args(["-c", &script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
+    let script = field("script: ").unwrap().replace("{temp}", &temp);
+    let shell = Command::new(field("bash: ").unwrap()).args(["-c", &script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
     println!(r#"{{"type":"text","sessionID":"ses_fake","part":{{"messageID":"msg_fake","text":"the shell ended with {}"}}}}"#, shell.code().unwrap_or(-1));
 }

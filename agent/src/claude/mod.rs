@@ -1187,7 +1187,7 @@ async fn run_inner(opts: &CliOptions<'_>, mcp_config_path: Option<&Path>, launch
     }
 
     if exit_code != 0 && reader.result_text.is_empty() {
-        anyhow::bail!("Claude Code exited with code {exit_code}: {stderr}");
+        return Err(crate::cli::cli_exit_error(exit_code, format!("Claude Code exited with code {exit_code}: {stderr}")));
     }
 
     info!(
@@ -1529,7 +1529,7 @@ async fn run_steerable_with_watchdog(
     }
     if outputs.is_empty() {
         let tail = stderr.lock().unwrap().trim().to_string();
-        anyhow::bail!("Claude Code exited with code {exit_code}: {tail}");
+        return Err(crate::cli::cli_exit_error(exit_code, format!("Claude Code exited with code {exit_code}: {tail}")));
     }
     reader.result_text = outputs.join("\n\n");
     let timing = reader.timing;

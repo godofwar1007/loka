@@ -935,7 +935,7 @@ async fn run_inner(opts: &CliOptions<'_>, plugin_dir: Option<&Path>) -> Result<C
     }
 
     if exit_code != 0 && output.is_empty() {
-        anyhow::bail!("Cursor Agent exited with code {exit_code}: {stderr}");
+        return Err(crate::cli::cli_exit_error(exit_code, format!("Cursor Agent exited with code {exit_code}: {stderr}")));
     }
 
     if exit_code == 0 || exit_code == 143 {
