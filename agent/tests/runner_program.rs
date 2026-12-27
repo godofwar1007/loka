@@ -6,10 +6,11 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_secs(60);
+static RUNNER_ACCESS: RwLock<()> = RwLock::new(());
 
 fn an_api_without_work() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -28,16 +29,25 @@ fn an_api_without_work() -> String {
     address
 }
 
-struct Place(PathBuf);
+struct Place(PathBuf, #[allow(dead_code)] Option<RwLockReadGuard<'static, ()>>);
 
 impl Place {
     fn new() -> Self {
+        Self::create(Some(RUNNER_ACCESS.read().unwrap_or_else(|e| e.into_inner())))
+    }
+
+    #[cfg(windows)]
+    fn exclusive() -> Self {
+        Self::create(None)
+    }
+
+    fn create(access: Option<RwLockReadGuard<'static, ()>>) -> Self {
         let dir = std::env::temp_dir().join(format!("loka-run-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
         std::fs::create_dir_all(dir.join("home")).unwrap();
         std::fs::create_dir_all(dir.join("temp")).unwrap();
         #[cfg(unix)]
         let dir = std::fs::canonicalize(&dir).unwrap();
-        Self(dir)
+        Self(dir, access)
     }
 
     fn root(&self) -> PathBuf {
@@ -68,6 +78,10 @@ impl Place {
     }
 
     fn runner_with(&self, api: &str, id: uuid::Uuid, change: impl FnOnce(&mut Command)) -> Runner {
+        self.spawn_runner(api, id, change)
+    }
+
+    fn spawn_runner(&self, api: &str, id: uuid::Uuid, change: impl FnOnce(&mut Command)) -> Runner {
         let mut command = self.agent(&["runner"]);
         command
             .env("WORLD_RUNNER_URL", api)
@@ -604,5 +618,174 @@ mod windows {
             }
         }
         let _ = std::fs::remove_dir_all(&bin_dir);
+    }
+
+    fn git_bash_hold_pids(runner_pid: u32) -> (Option<u32>, Option<u32>) {
+        let Some(list) = loka_shared::platform::process::list_commands_with_parent_blocking(false) else {
+            return (None, None);
+        };
+        let rows: Vec<(u32, u32, String)> = list
+            .text
+            .lines()
+            .filter_map(|line| {
+                let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
+                let (parent, cmd) = rest.trim_start().split_once(char::is_whitespace)?;
+                Some((pid.parse().ok()?, parent.parse().ok()?, cmd.to_lowercase()))
+            })
+            .collect();
+        let starter = rows
+            .iter()
+            .find(|(_, parent, cmd)| *parent == runner_pid && cmd.contains("bash.exe") && cmd.contains("read _"))
+            .map(|(pid, _, _)| *pid);
+        let inner = starter.and_then(|parent_pid| {
+            rows.iter()
+                .find(|(_, parent, cmd)| *parent == parent_pid && cmd.contains("bash.exe"))
+                .map(|(pid, _, _)| *pid)
+        });
+        (starter, inner)
+    }
+
+    fn wait_for_no_git_msys_processes(bash: &Path) {
+        let usr_bin = bash
+            .parent()
+            .and_then(Path::parent)
+            .map(|root| root.join("usr").join("bin").to_string_lossy().to_lowercase());
+        let until = Instant::now() + Duration::from_secs(45);
+        while Instant::now() < until {
+            let Some(list) = loka_shared::platform::process::list_commands_with_parent_blocking(false) else {
+                return;
+            };
+            let busy = list.text.lines().any(|line| {
+                let lower = line.to_lowercase();
+                usr_bin.as_deref().is_some_and(|dir| lower.contains(dir))
+                    || lower.contains("bash.exe")
+                    || lower.contains("sleep.exe")
+            });
+            if !busy {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    fn wait_within(limit: Duration, mut what: impl FnMut() -> bool) -> bool {
+        let until = Instant::now() + limit;
+        while !what() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        what()
+    }
+
+    #[test]
+    fn git_bash_hold_pins_tmp_survives_cleanup_and_ends_with_runner() {
+        let Some(bash) = bash() else {
+            eprintln!("skipped: Git Bash is not installed");
+            return;
+        };
+        let _exclusive = RUNNER_ACCESS.write().unwrap_or_else(|e| e.into_inner());
+        wait_for_no_git_msys_processes(&bash);
+        let (api, place) = (Api::new(), Place::exclusive());
+        fake_opencode(&place.0.join("bin"));
+        let normal_temp = loka_shared::platform::normal_path(std::fs::canonicalize(place.0.join("temp")).unwrap());
+        let id = uuid::Uuid::new_v4();
+        let mut runner = place.runner_with(&api.address, id, |command| {
+            with_the_fake_cli(&place, command);
+            command
+                .env("CLAUDE_CODE_GIT_BASH_PATH", &bash)
+                .env("WORLD_RUNNER_TOKEN", "secret-a2-token-value")
+                .env("WORLD_TASK_SANDBOX", "off");
+        });
+        let runner_pid = runner.child.id();
+        let mut hold = (None, None);
+        assert!(
+            wait_within(Duration::from_secs(5), || {
+                hold = git_bash_hold_pids(runner_pid);
+                hold.0.is_some() && hold.1.is_some()
+            }),
+            "runner did not hold both Git Bash processes immediately: {hold:?}\n{}",
+            runner.text()
+        );
+        let (starter_pid, inner_pid) = (hold.0.unwrap(), hold.1.unwrap());
+
+        let q1 = quest(id, None, &format!("bash: {}\nscript: cygpath -w /tmp > \"{{temp}}/seen_tmp\" && touch /tmp/loka-a2-1\n", bash.display()));
+        let q1_lease = q1["lease_id"].as_str().unwrap().to_string();
+        let q1_temp = place.quest_temp(q1["task_id"].as_str().unwrap());
+        api.asked.jobs.lock().unwrap().push(q1);
+        assert!(wait_for(|| api.result_of(&q1_lease).is_some()), "{}", runner.text());
+        let r1 = api.result_of(&q1_lease).unwrap();
+        assert_eq!(r1["exit_code"].as_i64(), Some(0), "{r1}\n{}", runner.text());
+        let seen1 = std::fs::read_to_string(q1_temp.join("seen_tmp")).unwrap();
+        let seen1 = loka_shared::platform::normal_path(std::fs::canonicalize(seen1.trim()).unwrap());
+        assert_eq!(seen1, normal_temp, "quest 1 /tmp must be runner temp, not quest temp");
+
+        assert!(is_process_alive(starter_pid), "starter Git Bash died after quest cleanup");
+        assert!(is_process_alive(inner_pid), "inner Git Bash died after quest cleanup");
+
+        let stop_out = place
+            .agent(&["stop", q1_temp.to_str().unwrap(), &starter_pid.to_string(), &inner_pid.to_string()])
+            .output()
+            .unwrap();
+        let stop_stdout = String::from_utf8_lossy(&stop_out.stdout);
+        assert!(!stop_out.status.success(), "loka-agent stop must refuse runner Git Bash: {stop_stdout}");
+        assert!(stop_stdout.contains(&format!("Left process {starter_pid} alone")), "{stop_stdout}");
+        assert!(stop_stdout.contains(&format!("Left process {inner_pid} alone")), "{stop_stdout}");
+        assert!(is_process_alive(starter_pid), "loka-agent stop killed starter Git Bash");
+        assert!(is_process_alive(inner_pid), "loka-agent stop killed inner Git Bash");
+
+        std::fs::remove_dir_all(&q1_temp).unwrap();
+
+        let q2 = quest(id, None, &format!("bash: {}\nscript: cygpath -w /tmp > \"{{temp}}/seen_tmp\" && echo ok > /tmp/loka-a2-2 && cat /tmp/loka-a2-2 > \"{{temp}}/read_back\"\n", bash.display()));
+        let q2_lease = q2["lease_id"].as_str().unwrap().to_string();
+        let q2_temp = place.quest_temp(q2["task_id"].as_str().unwrap());
+        api.asked.jobs.lock().unwrap().push(q2);
+        assert!(wait_for(|| api.result_of(&q2_lease).is_some()), "{}", runner.text());
+        let r2 = api.result_of(&q2_lease).unwrap();
+        assert_eq!(r2["exit_code"].as_i64(), Some(0), "{r2}\n{}", runner.text());
+        let seen2 = std::fs::read_to_string(q2_temp.join("seen_tmp")).unwrap();
+        let seen2 = loka_shared::platform::normal_path(std::fs::canonicalize(seen2.trim()).unwrap());
+        assert_eq!(seen2, normal_temp, "quest 2 /tmp must still be runner temp after quest 1 temp removal");
+        assert_eq!(std::fs::read_to_string(q2_temp.join("read_back")).unwrap().trim(), "ok");
+
+        assert_eq!(runner.ask("stop").unwrap()["state"], "running");
+        assert!(runner.ends().success(), "{}", runner.text());
+        assert!(wait_for(|| !is_process_alive(starter_pid) && !is_process_alive(inner_pid)), "Git Bash survived clean runner stop");
+
+        let mut killed = place.runner_with(&api.address, uuid::Uuid::new_v4(), |command| {
+            command.env("CLAUDE_CODE_GIT_BASH_PATH", &bash);
+        });
+        let killed_pid = killed.child.id();
+        let mut hold2 = (None, None);
+        assert!(
+            wait_for(|| {
+                hold2 = git_bash_hold_pids(killed_pid);
+                hold2.0.is_some() && hold2.1.is_some()
+            }),
+            "second runner did not hold both Git Bash processes: {hold2:?}\n{}",
+            killed.text()
+        );
+        let (starter2, inner2) = (hold2.0.unwrap(), hold2.1.unwrap());
+        killed.child.kill().unwrap();
+        killed.child.wait().unwrap();
+        assert!(wait_for(|| !is_process_alive(starter2) && !is_process_alive(inner2)), "Git Bash survived runner kill");
+    }
+
+    #[test]
+    fn runner_starts_with_a_warning_when_git_bash_is_missing() {
+        let api = an_api_without_work();
+        let place = Place::new();
+        let empty = place.0.join("empty-programs");
+        std::fs::create_dir_all(&empty).unwrap();
+        let mut runner = place.runner_with(&api, uuid::Uuid::new_v4(), |command| {
+            command
+                .env_remove("CLAUDE_CODE_GIT_BASH_PATH")
+                .env("PATH", &empty)
+                .env("ProgramFiles", &empty)
+                .env("ProgramW6432", &empty);
+        });
+        assert_eq!(runner.ask("status").unwrap()["state"], "running");
+        assert_eq!(git_bash_hold_pids(runner.child.id()), (None, None));
+        assert!(runner.text().contains("Git Bash was not found"), "{}", runner.text());
+        assert_eq!(runner.ask("stop").unwrap()["state"], "running");
+        assert!(runner.ends().success(), "{}", runner.text());
     }
 }

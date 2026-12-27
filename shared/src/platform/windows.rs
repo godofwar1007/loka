@@ -4,7 +4,9 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, FILETIME,
@@ -907,6 +909,251 @@ pub fn lean_claude_deny_rule(working_dir: &Path) -> std::io::Result<Option<Strin
     Ok(Some(format!("Read({rule}/**)")))
 }
 
+const GIT_BASH_HOLD_ENV: &[&str] = &["SystemRoot", "TEMP", "TMP", "USERPROFILE"];
+const GIT_BASH_HOLD_SCRIPT: &str = "printf 'ok\\n'; read _";
+const GIT_BASH_READY_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn git_bash_under(root: &Path) -> Option<PathBuf> {
+    for rel in [Path::new("bin").join("bash.exe"), Path::new("usr").join("bin").join("bash.exe")] {
+        let candidate = root.join(rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn normalized_lower(path: &Path) -> Option<String> {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = normal_path(resolved).to_str()?.replace('/', "\\");
+    Some(text.trim_end_matches('\\').to_ascii_lowercase())
+}
+
+fn path_is_under_folder(path: &Path, folder: &Path) -> bool {
+    let (Some(child), Some(root)) = (normalized_lower(path), normalized_lower(folder)) else {
+        return false;
+    };
+    child == root || child.starts_with(&format!("{root}\\"))
+}
+
+fn is_valid_configured_git_bash(path: &Path, windows_dir: Option<&Path>) -> bool {
+    let is_bash_exe = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("bash.exe"));
+    path.is_absolute()
+        && path.is_file()
+        && is_bash_exe
+        && !windows_dir.is_some_and(|win| path_is_under_folder(path, win))
+}
+
+pub(crate) fn resolve_git_bash(
+    claude_bash: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+    program_files: Option<&OsStr>,
+    windows_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(configured) = claude_bash.filter(|v| !v.is_empty()).map(PathBuf::from) {
+        if is_valid_configured_git_bash(&configured, windows_dir) {
+            return Some(configured);
+        }
+        tracing::warn!(
+            path = %configured.display(),
+            "Ignoring CLAUDE_CODE_GIT_BASH_PATH because it must point to a Git Bash bash.exe outside the Windows folder"
+        );
+    }
+    if let Some(path_env) = path_env {
+        for dir in std::env::split_paths(path_env) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            if dir.join("git.exe").is_file() {
+                for ancestor in dir.ancestors().take(3) {
+                    if let Some(found) = git_bash_under(ancestor) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+    let default_root = program_files
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+        .join("Git");
+    git_bash_under(&default_root)
+}
+
+fn find_git_bash() -> Option<PathBuf> {
+    let win_dir = git_bash_work_dir();
+    resolve_git_bash(
+        std::env::var_os("CLAUDE_CODE_GIT_BASH_PATH").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("ProgramFiles").as_deref(),
+        Some(&win_dir),
+    )
+}
+
+fn git_bash_work_dir() -> PathBuf {
+    windows_system_dir()
+        .and_then(|dir| dir.parent().map(Path::to_path_buf))
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+fn git_bash_command(bash: &Path, work_dir: &Path, script: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(bash);
+    cmd.args(["--noprofile", "--norc", "-c", script])
+        .current_dir(work_dir)
+        .env_clear()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    for name in GIT_BASH_HOLD_ENV {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    if std::env::var_os("SystemRoot").is_none() {
+        cmd.env("SystemRoot", work_dir);
+    }
+    cmd
+}
+
+fn wait_for_ready_line(stdout: std::process::ChildStdout, timeout: Duration, cancel: &AtomicBool) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let mut line = String::new();
+        let ok = BufReader::new(stdout).read_line(&mut line).is_ok() && line.trim() == "ok";
+        let _ = tx.send(ok);
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        match rx.recv_timeout(left.min(Duration::from_millis(50))) {
+            Ok(ok) => return ok,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+}
+
+struct RunningGitBash {
+    child: std::process::Child,
+    _stdin: std::process::ChildStdin,
+    guard: crate::platform::process::ProcessTreeGuard,
+}
+
+impl Drop for RunningGitBash {
+    fn drop(&mut self) {
+        self.guard.terminate_force();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Default)]
+pub struct GitBashHold {
+    running: Option<RunningGitBash>,
+    warned: bool,
+    warning: Option<String>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl GitBashHold {
+    pub fn start() -> Self {
+        let mut hold = Self::default();
+        hold.restart_once();
+        hold
+    }
+
+    pub fn take_warning(&mut self) -> Option<String> {
+        self.warning.take()
+    }
+
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+
+    fn warn_once(&mut self, message: impl Into<String>) {
+        if !self.warned {
+            self.warning = Some(message.into());
+            self.warned = true;
+        }
+    }
+
+    pub fn check_running(&mut self) -> bool {
+        let Some(running) = self.running.as_mut() else {
+            return false;
+        };
+        match running.child.try_wait() {
+            Ok(None) => {
+                self.warned = false;
+                true
+            }
+            Ok(Some(status)) => {
+                self.warn_once(format!("Runner Git Bash exited early ({status}); restarting it"));
+                self.running = None;
+                false
+            }
+            Err(error) => {
+                self.warn_once(format!("Could not check runner Git Bash ({error}); restarting it"));
+                self.running = None;
+                false
+            }
+        }
+    }
+
+    pub fn restart_once(&mut self) {
+        if self.cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(bash) = find_git_bash() else {
+            self.warn_once("Git Bash was not found on this PC; quests that use /tmp may share a quest temp folder");
+            return;
+        };
+        let work_dir = git_bash_work_dir();
+        let mut cmd = git_bash_command(&bash, &work_dir, GIT_BASH_HOLD_SCRIPT);
+        let (mut child, guard) = match crate::platform::process::ProcessTreeGuard::spawn_std(&mut cmd) {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                self.warn_once(format!(
+                    "Could not start runner Git Bash at {} ({error}); quests that use /tmp may share a quest temp folder",
+                    bash.display()
+                ));
+                return;
+            }
+        };
+        let Some(stdin) = child.stdin.take() else {
+            guard.terminate_force();
+            let _ = child.wait();
+            return;
+        };
+        let Some(stdout) = child.stdout.take() else {
+            guard.terminate_force();
+            let _ = child.wait();
+            return;
+        };
+        let ready = wait_for_ready_line(stdout, GIT_BASH_READY_TIMEOUT, &self.cancel);
+        let alive = ready && matches!(child.try_wait(), Ok(None));
+        if !alive {
+            guard.terminate_force();
+            let _ = child.wait();
+            if !self.cancel.load(Ordering::Acquire) {
+                self.warn_once(format!("Runner Git Bash at {} ended before it became ready", bash.display()));
+            }
+            return;
+        }
+        self.running = Some(RunningGitBash { child, _stdin: stdin, guard });
+    }
+}
+
 pub struct StopSignals {
     ctrl_c: tokio::signal::windows::CtrlC,
     ctrl_break: tokio::signal::windows::CtrlBreak,
@@ -1188,6 +1435,111 @@ mod tests {
         for invalid in [Path::new(""), Path::new(r"C:\"), Path::new("."), Path::new("..")] {
             let err = temp_sibling_path(invalid).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "expected InvalidInput for {:?}", invalid);
+        }
+    }
+
+    #[test]
+    fn resolve_git_bash_follows_order_and_never_picks_bash_on_path() {
+        let root = std::env::temp_dir().join(format!("loka-git-bash-{}", Uuid::new_v4().simple()));
+        let wsl = root.join("wsl");
+        let path_git = root.join("path-git");
+        let pf = root.join("pf");
+        let pf_git = pf.join("Git");
+        let configured = root.join("configured").join("bin").join("bash.exe");
+        let empty = root.join("empty");
+
+        std::fs::create_dir_all(&wsl).unwrap();
+        std::fs::write(wsl.join("bash.exe"), b"").unwrap();
+        std::fs::create_dir_all(path_git.join("cmd")).unwrap();
+        std::fs::create_dir_all(path_git.join("bin")).unwrap();
+        std::fs::write(path_git.join("cmd").join("git.exe"), b"").unwrap();
+        std::fs::write(path_git.join("bin").join("bash.exe"), b"").unwrap();
+        std::fs::create_dir_all(pf_git.join("usr").join("bin")).unwrap();
+        std::fs::write(pf_git.join("usr").join("bin").join("bash.exe"), b"").unwrap();
+        std::fs::create_dir_all(configured.parent().unwrap()).unwrap();
+        std::fs::write(&configured, b"").unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+
+        let win_root = root.join("Windows");
+        let wsl_sys32 = win_root.join("System32").join("bash.exe");
+        let text_file = root.join("not_bash.txt");
+        std::fs::create_dir_all(wsl_sys32.parent().unwrap()).unwrap();
+        std::fs::write(&wsl_sys32, b"").unwrap();
+        std::fs::write(&text_file, b"hello").unwrap();
+
+        let wsl_only = std::env::join_paths([&wsl]).unwrap();
+        assert_eq!(resolve_git_bash(None, Some(&wsl_only), Some(empty.as_os_str()), Some(&win_root)), None);
+
+        let relative_path = std::env::join_paths([Path::new("."), Path::new("relative")]).unwrap();
+        assert_eq!(
+            resolve_git_bash(Some(OsStr::new(r"relative\bash.exe")), Some(&relative_path), Some(empty.as_os_str()), Some(&win_root)),
+            None
+        );
+
+        assert_eq!(
+            resolve_git_bash(None, Some(&wsl_only), Some(pf.as_os_str()), Some(&win_root)),
+            Some(pf_git.join("usr").join("bin").join("bash.exe"))
+        );
+
+        let with_git = std::env::join_paths([&wsl, &path_git.join("cmd")]).unwrap();
+        assert_eq!(
+            resolve_git_bash(None, Some(&with_git), Some(pf.as_os_str()), Some(&win_root)),
+            Some(path_git.join("bin").join("bash.exe"))
+        );
+
+        assert_eq!(
+            resolve_git_bash(Some(text_file.as_os_str()), Some(&with_git), Some(pf.as_os_str()), Some(&win_root)),
+            Some(path_git.join("bin").join("bash.exe"))
+        );
+        assert_eq!(
+            resolve_git_bash(Some(wsl_sys32.as_os_str()), Some(&with_git), Some(pf.as_os_str()), Some(&win_root)),
+            Some(path_git.join("bin").join("bash.exe"))
+        );
+
+        assert_eq!(
+            resolve_git_bash(Some(configured.as_os_str()), Some(&with_git), Some(pf.as_os_str()), Some(&win_root)),
+            Some(configured)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_bash_hold_command_starts_with_clean_environment_and_neutral_folder() {
+        let work_dir = git_bash_work_dir();
+        let cmd = git_bash_command(Path::new(r"C:\Program Files\Git\bin\bash.exe"), &work_dir, GIT_BASH_HOLD_SCRIPT);
+        assert_eq!(cmd.get_current_dir(), Some(work_dir.as_path()));
+        let envs: Vec<(String, Option<OsString>)> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(OsStr::to_os_string)))
+            .collect();
+        assert!(envs.iter().all(|(k, _)| GIT_BASH_HOLD_ENV.contains(&k.as_str())), "{envs:?}");
+        assert!(!envs.iter().any(|(k, _)| k.eq_ignore_ascii_case("WORLD_RUNNER_TOKEN")));
+        assert!(!envs.iter().any(|(k, _)| k.eq_ignore_ascii_case("CARGO_PKG_NAME")));
+
+        if let Some(bash) = find_git_bash() {
+            let mut probe = git_bash_command(&bash, &work_dir, "env");
+            probe.stdin(std::process::Stdio::null());
+            let out = probe.output().unwrap();
+            assert!(out.status.success());
+            let env_text = String::from_utf8_lossy(&out.stdout);
+            assert!(!env_text.contains("CARGO_PKG_NAME="), "{env_text}");
+            assert!(!env_text.contains("WORLD_RUNNER_TOKEN="), "{env_text}");
+
+            let mut hold = GitBashHold::start();
+            assert!(hold.check_running());
+            let first_pid = hold.running.as_ref().unwrap().child.id();
+            hold.running.as_mut().unwrap().guard.terminate_force();
+            let _ = hold.running.as_mut().unwrap().child.wait();
+            assert!(!hold.check_running());
+            assert!(hold.warned);
+            hold.restart_once();
+            assert!(hold.check_running());
+            assert!(!hold.warned);
+            let second_pid = hold.running.as_ref().unwrap().child.id();
+            assert_ne!(first_pid, second_pid);
+            drop(hold);
+            assert!(!crate::platform::process::is_process_alive(second_pid));
         }
     }
 }
