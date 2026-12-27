@@ -5878,6 +5878,8 @@ mod tests {
         for (name, skill) in names.iter().zip(&made) {
             assert_eq!((skill.name.as_str(), std::fs::read_to_string(&skill.path).unwrap()), (*name, format!("about {name}")));
             assert_eq!(skill.path.file_name().unwrap() == format!("{name}.md").as_str(), cfg!(unix) || matches!(*name, "review" | "up"));
+            assert!(!skill.path.to_string_lossy().starts_with(r"\\?\"));
+            assert_eq!(skill.path, loka_shared::platform::normal_path(std::fs::canonicalize(&skill.path).unwrap()));
         }
         assert_eq!(std::fs::read_dir(made[0].path.parent().unwrap()).unwrap().count(), names.len());
         std::fs::remove_dir_all(root).unwrap();

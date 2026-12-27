@@ -14,6 +14,7 @@ pub use unix::{
     account_shell,
     check_home,
     child_home,
+    claude_rule_path,
     create_dir_with_private_acl,
     disk_bytes,
     disk_space,
@@ -26,6 +27,8 @@ pub use unix::{
     is_own_folder,
     is_private_owner_file,
     is_same_folder,
+    lean_claude_allow_rule,
+    lean_claude_deny_rule,
     login_shell,
     normal_path,
     no_git_hooks,
@@ -54,6 +57,7 @@ pub use windows::{
     account_shell,
     check_home,
     child_home,
+    claude_rule_path,
     create_dir_with_private_acl,
     disk_bytes,
     disk_space,
@@ -66,6 +70,8 @@ pub use windows::{
     is_own_folder,
     is_private_owner_file,
     is_same_folder,
+    lean_claude_allow_rule,
+    lean_claude_deny_rule,
     login_shell,
     normal_path,
     no_git_hooks,
@@ -1064,5 +1070,54 @@ mod tests {
         assert_eq!(entries, vec![std::ffi::OsString::from("secret.key")]);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_rule_path_preserves_unix_paths_verbatim() {
+        assert_eq!(claude_rule_path("/tmp/mcp.json").as_deref(), Some("//tmp/mcp.json"));
+        assert_eq!(claude_rule_path("/tmp/mcp.json/").as_deref(), Some("//tmp/mcp.json"));
+        assert_eq!(claude_rule_path("~/.aws").as_deref(), Some("~/.aws"));
+        assert_eq!(claude_rule_path("relative/path").as_deref(), Some("relative/path"));
+        assert_eq!(claude_rule_path("relative/path/").as_deref(), Some("relative/path"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn claude_rule_path_formats_windows_drive_paths_and_rejects_unrepresentable_ones() {
+        assert_eq!(claude_rule_path(r"C:\dev\x").as_deref(), Some("//c/dev/x"));
+        assert_eq!(claude_rule_path(r"c:\dev\x\").as_deref(), Some("//c/dev/x"));
+        assert_eq!(claude_rule_path(r"D:\Users\Parth\Skill.md").as_deref(), Some("//d/Users/Parth/Skill.md"));
+        assert_eq!(claude_rule_path("D:/Users/Parth/Skill.md").as_deref(), Some("//d/Users/Parth/Skill.md"));
+        assert_eq!(claude_rule_path(r"\\?\C:\dev\x").as_deref(), Some("//c/dev/x"));
+        assert_eq!(claude_rule_path(r"\\?\C:\dev\x\").as_deref(), Some("//c/dev/x"));
+        assert_eq!(claude_rule_path(r"C:\").as_deref(), Some("//c"));
+        assert_eq!(claude_rule_path(r"\\?\D:\").as_deref(), Some("//d"));
+        assert_eq!(
+            claude_rule_path(r"C:\dev\loka exp (1)\Café テスト\note.md").as_deref(),
+            Some("//c/dev/loka exp (1)/Café テスト/note.md")
+        );
+        assert_eq!(
+            claude_rule_path(r"C:\dev\loka [a]\app\[id]\secret.txt").as_deref(),
+            Some(r"//c/dev/loka \[a\]/app/\[id\]/secret.txt")
+        );
+        assert_eq!(
+            lean_claude_allow_rule(Path::new(r"C:\dev\loka [a]\skill.md")).as_deref(),
+            Some(r"Read(//c/dev/loka \[a\]/skill.md)")
+        );
+        assert_eq!(
+            lean_claude_deny_rule(Path::new(r"C:\dev\loka [a]\world")).unwrap().as_deref(),
+            Some(r"Read(//c/dev/loka \[a\]/world/**)")
+        );
+        assert_eq!(claude_rule_path("~/.aws").as_deref(), Some("~/.aws"));
+        assert_eq!(claude_rule_path("~/.aws/").as_deref(), Some("~/.aws"));
+        assert_eq!(claude_rule_path("/tmp/mcp.json").as_deref(), Some("//tmp/mcp.json"));
+        assert_eq!(claude_rule_path(r"\\server\share\dir"), None);
+        assert_eq!(claude_rule_path(r"\\?\UNC\server\share\dir"), None);
+        assert_eq!(claude_rule_path("//server/share/dir"), None);
+        assert_eq!(claude_rule_path(r"relative\dir"), None);
+        assert_eq!(claude_rule_path("C:relative"), None);
+        assert_eq!(claude_rule_path(r"C:\dev\..\secret"), None);
+        assert_eq!(claude_rule_path(""), None);
     }
 }

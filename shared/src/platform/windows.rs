@@ -848,6 +848,65 @@ pub fn shell_path(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\\', "/").replace('\'', r"'\''"))
 }
 
+pub fn claude_rule_path(path: &str) -> Option<String> {
+    if path.starts_with('~') {
+        return Some(path.trim_end_matches(['/', '\\']).to_string());
+    }
+    if path.starts_with('/') && !path.starts_with("//") {
+        let trimmed = path.trim_end_matches('/');
+        return Some(if trimmed.starts_with('/') { format!("/{trimmed}") } else { trimmed.to_string() });
+    }
+    let mut components = Path::new(path).components();
+    let drive = match components.next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => (letter as char).to_ascii_lowercase(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return None;
+    }
+    let mut rule = format!("//{drive}");
+    for component in components {
+        match component {
+            Component::Normal(part) => {
+                rule.push('/');
+                for ch in part.to_str()?.chars() {
+                    if matches!(ch, '[' | ']') {
+                        rule.push('\\');
+                    }
+                    rule.push(ch);
+                }
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(rule)
+}
+
+pub fn lean_claude_allow_rule(path: &Path) -> Option<String> {
+    path.is_absolute()
+        .then(|| path.to_str().and_then(claude_rule_path))
+        .flatten()
+        .map(|rule| format!("Read({rule})"))
+}
+
+pub fn lean_claude_deny_rule(working_dir: &Path) -> std::io::Result<Option<String>> {
+    let rule = working_dir
+        .is_absolute()
+        .then(|| working_dir.to_str().and_then(claude_rule_path))
+        .flatten()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("working folder cannot be expressed as a Claude read rule: {}", working_dir.display()),
+            )
+        })?;
+    Ok(Some(format!("Read({rule}/**)")))
+}
+
 pub struct StopSignals {
     ctrl_c: tokio::signal::windows::CtrlC,
     ctrl_break: tokio::signal::windows::CtrlBreak,

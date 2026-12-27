@@ -213,6 +213,19 @@ pub fn shell_path(path: &Path) -> String {
     path.display().to_string()
 }
 
+pub fn claude_rule_path(path: &str) -> Option<String> {
+    let p = path.trim_end_matches('/');
+    Some(if p.starts_with('/') { format!("/{p}") } else { p.to_string() })
+}
+
+pub fn lean_claude_allow_rule(path: &Path) -> Option<String> {
+    path.is_absolute().then(|| format!("Read(/{})", path.display()))
+}
+
+pub fn lean_claude_deny_rule(working_dir: &Path) -> std::io::Result<Option<String>> {
+    Ok(working_dir.is_absolute().then(|| format!("Read(/{}/**)", working_dir.display())))
+}
+
 pub fn exec(command: &mut std::process::Command) -> std::io::Error {
     std::os::unix::process::CommandExt::exec(command)
 }

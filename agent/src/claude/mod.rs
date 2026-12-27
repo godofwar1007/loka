@@ -201,21 +201,20 @@ fn owner_allow(
 
 const READ_ONLY_TOOLS: &str = "Read,Glob,Grep,LS,WebFetch,WebSearch,TodoWrite,Task,Bash(git status),Bash(ls:*)";
 
-fn lean_read_settings(files: &[PathBuf], working_dir: &Path, fast: bool) -> serde_json::Value {
+fn lean_read_settings(files: &[PathBuf], working_dir: &Path, fast: bool) -> Result<serde_json::Value> {
     let allow: Vec<String> = files
         .iter()
-        .filter(|path| path.is_absolute())
-        .map(|path| format!("Read(/{})", path.display()))
+        .filter_map(|path| loka_shared::platform::lean_claude_allow_rule(path))
         .collect();
     let mut deny = vec!["Read(//proc/**)".to_string()];
-    if working_dir.is_absolute() {
-        deny.push(format!("Read(/{}/**)", working_dir.display()));
+    if let Some(working) = loka_shared::platform::lean_claude_deny_rule(working_dir)? {
+        deny.push(working);
     }
     let mut settings = serde_json::json!({ "permissions": { "allow": allow, "deny": deny } });
     if fast {
         settings["fastMode"] = serde_json::json!(true);
     }
-    settings
+    Ok(settings)
 }
 
 const AUTH_SETTINGS: &[&str] = &["apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "forceLoginMethod", "forceLoginOrgUUID"];
@@ -494,7 +493,7 @@ pub(crate) fn command(opts: &CliOptions<'_>, mcp_config_path: Option<&Path>, lau
     if lean_reads {
         cmd.arg("--tools").arg(if tool_search { "Read,ToolSearch" } else { "Read" });
         cmd.arg("--setting-sources").arg("");
-        let read_settings = Some(lean_read_settings(&opts.readable_files, opts.working_dir, opts.fast));
+        let read_settings = Some(lean_read_settings(&opts.readable_files, opts.working_dir, opts.fast)?);
         let settings = sign_in.settings(read_settings).unwrap_or_default();
         cmd.arg("--settings").arg(settings.to_string());
         let servers = mcp_server_rules(opts.mcp_config_json.as_deref());
@@ -1568,7 +1567,7 @@ mod tests {
 
     fn options(lean: bool, readable_files: Vec<PathBuf>, fast: bool, approval: Approval, model: &'static str) -> CliOptions<'static> {
         CliOptions {
-            working_dir: Path::new("/tmp"),
+            working_dir: if cfg!(windows) { Path::new(r"C:\tmp") } else { Path::new("/tmp") },
             prompt: "hi",
             system_prompt: Some("persona"),
             allowed_tools: None,
@@ -1878,6 +1877,22 @@ mod tests {
         assert!(!bare.iter().any(|arg| arg == "--settings") || user_auth_settings().is_some());
 
         if cfg!(windows) {
+            let skill = PathBuf::from(r"\\?\C:\runner\skills\session\atlas-notes.md");
+            let unrepresentable = PathBuf::from(r"\\server\share\skill.md");
+            let args = lean_args(vec![skill, unrepresentable, PathBuf::from("relative.md")], false);
+            assert_eq!(after(&args, "--tools"), Some("Read"));
+            assert_eq!(after(&args, "--permission-mode"), Some("dontAsk"));
+            assert!(!args.iter().any(|arg| arg == "--dangerously-skip-permissions"));
+            let settings: serde_json::Value = serde_json::from_str(after(&args, "--settings").unwrap()).unwrap();
+            assert_eq!(settings["permissions"]["allow"], serde_json::json!(["Read(//c/runner/skills/session/atlas-notes.md)"]));
+            assert_eq!(after(&args, "--allowedTools"), Some("mcp__world"));
+            assert_eq!(settings["permissions"]["deny"], serde_json::json!(["Read(//proc/**)", "Read(//c/tmp/**)"]));
+
+            let fast = lean_args(vec![PathBuf::from(r"C:\tmp\skills\notes.md")], true);
+            assert_eq!(fast.iter().filter(|arg| *arg == "--settings").count(), 1);
+            let settings: serde_json::Value = serde_json::from_str(after(&fast, "--settings").unwrap()).unwrap();
+            assert_eq!(settings["fastMode"], serde_json::json!(true));
+            assert_eq!(settings["permissions"]["deny"], serde_json::json!(["Read(//proc/**)", "Read(//c/tmp/**)"]));
             return;
         }
         let skill = PathBuf::from("/runner/skills/session/atlas-notes.md");
@@ -1895,6 +1910,60 @@ mod tests {
         let settings: serde_json::Value = serde_json::from_str(after(&fast, "--settings").unwrap()).unwrap();
         assert_eq!(settings["fastMode"], serde_json::json!(true));
         assert_eq!(settings["permissions"]["deny"], serde_json::json!(["Read(//proc/**)", "Read(//tmp/**)"]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lean_turn_refuses_to_start_when_working_folder_has_no_read_rule() {
+        use std::os::windows::ffi::OsStringExt;
+        let skill = PathBuf::from(r"C:\runner\skills\note.md");
+        let non_utf8 = PathBuf::from(std::ffi::OsString::from_wide(&[b'C' as u16, b':' as u16, b'\\' as u16, 0xD800]));
+        for bad in [
+            Path::new("relative/work"),
+            Path::new(r"\\server\share\work"),
+            Path::new(r"\\?\UNC\server\share\work"),
+            Path::new("C:work"),
+            Path::new("/tmp"),
+            non_utf8.as_path(),
+        ] {
+            let mut opts = options(true, vec![skill.clone()], false, Approval::Full, "sonnet");
+            opts.working_dir = bad;
+            assert!(command(&opts, None, &Launch::assume("claude")).is_err(), "{}", bad.display());
+        }
+        let mut root_opts = options(true, vec![skill], false, Approval::Full, "sonnet");
+        root_opts.working_dir = Path::new(r"C:\");
+        let built = args(&root_opts, &Launch::assume("claude"));
+        let settings: serde_json::Value = serde_json::from_str(after(&built, "--settings").unwrap()).unwrap();
+        assert_eq!(settings["permissions"]["deny"], serde_json::json!(["Read(//proc/**)", "Read(//c/**)"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lean_turn_keeps_unix_rules_for_relative_root_and_non_utf8_paths() {
+        use std::os::unix::ffi::OsStrExt;
+        let skill = PathBuf::from("/runner/skills/note.md");
+
+        let mut rel = options(true, vec![skill.clone()], false, Approval::Full, "sonnet");
+        rel.working_dir = Path::new("relative/work");
+        let built = args(&rel, &Launch::assume("claude"));
+        let settings: serde_json::Value = serde_json::from_str(after(&built, "--settings").unwrap()).unwrap();
+        assert_eq!(settings["permissions"]["allow"], serde_json::json!(["Read(//runner/skills/note.md)"]));
+        assert_eq!(settings["permissions"]["deny"], serde_json::json!(["Read(//proc/**)"]));
+
+        let mut root = options(true, vec![skill], false, Approval::Full, "sonnet");
+        root.working_dir = Path::new("/");
+        let built = args(&root, &Launch::assume("claude"));
+        let settings: serde_json::Value = serde_json::from_str(after(&built, "--settings").unwrap()).unwrap();
+        assert_eq!(settings["permissions"]["deny"], serde_json::json!(["Read(//proc/**)", "Read(///**)"]));
+
+        let bad_skill = PathBuf::from(std::ffi::OsStr::from_bytes(b"/runner/skill-\xff.md"));
+        let bad_work = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/work-\xff"));
+        let mut non_utf8 = options(true, vec![bad_skill], false, Approval::Full, "sonnet");
+        non_utf8.working_dir = &bad_work;
+        let built = args(&non_utf8, &Launch::assume("claude"));
+        let settings: serde_json::Value = serde_json::from_str(after(&built, "--settings").unwrap()).unwrap();
+        assert_eq!(settings["permissions"]["allow"], serde_json::json!(["Read(//runner/skill-\u{fffd}.md)"]));
+        assert_eq!(settings["permissions"]["deny"], serde_json::json!(["Read(//proc/**)", "Read(//tmp/work-\u{fffd}/**)"]));
     }
 
     #[test]

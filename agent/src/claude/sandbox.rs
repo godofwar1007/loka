@@ -423,10 +423,12 @@ pub fn settings(
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .flat_map(|p| {
-            let p = p.trim_end_matches('/');
-            let p = if p.starts_with('/') { format!("/{p}") } else { p.to_string() };
-            [format!("Read({p})"), format!("Read({p}/**)")]
+        .flat_map(|p| match loka_shared::platform::claude_rule_path(p) {
+            Some(rule) => vec![format!("Read({rule})"), format!("Read({rule}/**)")],
+            None => {
+                tracing::warn!(path = p, "Could not express a hidden path as a Claude read rule");
+                Vec::new()
+            }
         })
         .chain(PROCESS_INFO.iter().map(|rule| rule.to_string()))
         .collect();
@@ -556,10 +558,10 @@ pub(crate) fn allow_approved_read_paths(settings: &mut Value, paths: &[PathBuf])
     };
     let mut read_rules: Vec<String> = Vec::new();
     for p in &spellings {
-        let p = p.trim_end_matches('/');
-        let p = if p.starts_with('/') { format!("/{p}") } else { p.to_string() };
-        read_rules.push(format!("Read({p})"));
-        read_rules.push(format!("Read({p}/**)"));
+        if let Some(rule) = loka_shared::platform::claude_rule_path(p) {
+            read_rules.push(format!("Read({rule})"));
+            read_rules.push(format!("Read({rule}/**)"));
+        }
     }
     if let Some(deny) = settings["sandbox"]["filesystem"]["denyRead"].as_array_mut() {
         deny.retain(|value| value.as_str().is_none_or(|entry| !matches_approved(entry)));
@@ -1269,5 +1271,45 @@ mod live_tests {
         assert!(tracked.success());
         assert!(std::fs::read_to_string(repo.join(".git/config")).unwrap().contains("[branch \"tracked\"]"), "plain git must track, so the test sees the difference");
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn approved_read_paths_remove_the_exact_rules_settings_built() {
+        let dir = std::env::temp_dir().join(format!("loka-sandbox-rule-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let adc = loka_shared::platform::normal_path(std::fs::canonicalize(&dir).unwrap()).join("adc.json");
+        std::fs::write(&adc, "{}").unwrap();
+        let expected_rule = loka_shared::platform::claude_rule_path(adc.to_str().unwrap()).unwrap();
+        let exact = format!("Read({expected_rule})");
+        let subtree = format!("Read({expected_rule}/**)");
+
+        let granted = BTreeMap::from([("GOOGLE_APPLICATION_CREDENTIALS".to_string(), adc.display().to_string())]);
+        let mut built = settings(Mode::Strict, &granted, None, &[], false).unwrap();
+        let denied = |value: &Value| {
+            value["permissions"]["deny"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert!(denied(&built).contains(&exact), "missing {exact} in {:?}", denied(&built));
+        assert!(denied(&built).contains(&subtree), "missing {subtree} in {:?}", denied(&built));
+
+        allow_approved_read_paths(&mut built, std::slice::from_ref(&adc));
+        assert!(!denied(&built).contains(&exact), "approved rule remained: {exact}");
+        assert!(!denied(&built).contains(&subtree), "approved rule remained: {subtree}");
+        assert!(!built["sandbox"]["filesystem"]["denyRead"].as_array().unwrap().iter().any(|v| v == adc.to_str().unwrap()));
+
+        #[cfg(windows)]
+        {
+            let unc = BTreeMap::from([("GOOGLE_APPLICATION_CREDENTIALS".to_string(), r"\\server\share\adc.json".to_string())]);
+            let with_unc = settings(Mode::Strict, &unc, None, &[], false).unwrap();
+            assert!(!denied(&with_unc).iter().any(|r| r.contains("server")));
+            assert!(denied(&with_unc).contains(&"Read(~/.aws/**)".to_string()));
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
