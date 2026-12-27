@@ -1,9 +1,12 @@
 use loka_shared::platform::ipc::{connect_within, SyncIpcStream};
+use loka_shared::platform::process::{identify_processes, is_process_alive, terminate_checked_blocking};
 use loka_shared::platform::HOME_VAR;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -54,11 +57,19 @@ impl Place {
         command
     }
 
+    fn quest_temp(&self, quest: &str) -> PathBuf {
+        self.0.join("temp").join(format!("loka-q-{}", &quest.replace('-', "")[..12]))
+    }
+
     fn runner(&self, api: &str) -> Runner {
+        self.runner_with(api, uuid::Uuid::new_v4(), |_| {})
+    }
+
+    fn runner_with(&self, api: &str, id: uuid::Uuid, change: impl FnOnce(&mut Command)) -> Runner {
         let mut command = self.agent(&["runner"]);
         command
             .env("WORLD_RUNNER_URL", api)
-            .env("WORLD_RUNNER_ID", uuid::Uuid::new_v4().to_string())
+            .env("WORLD_RUNNER_ID", id.to_string())
             .env("WORLD_RUNNER_TOKEN", "test-token")
             .env("WORLD_RUNNER_ROOT", self.root())
             .stdin(Stdio::null())
@@ -66,6 +77,7 @@ impl Place {
             .stderr(std::fs::File::create(self.0.join("errors")).unwrap());
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0000_0200);
+        change(&mut command);
         let child = command.spawn().unwrap();
         let socket = self.root().join("workers").join(format!("{}.sock", child.id()));
         let mut runner = Runner { child, socket, logs: self.0.clone() };
@@ -193,6 +205,188 @@ fn a_program_outside_every_run_gets_no_tools_from_a_real_runner() {
     let reply: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(reply["error"]["code"], -32000, "{reply}");
     assert!(wait_for(|| runner.text().contains("not part of a running job")), "{reply}\n{}", runner.text());
+}
+
+struct Api {
+    address: String,
+    asked: Arc<Asked>,
+}
+
+#[derive(Default)]
+struct Asked {
+    jobs: Mutex<Vec<Value>>,
+    clear_caches: AtomicBool,
+    finished: Mutex<Vec<(String, Value)>>,
+}
+
+impl Asked {
+    fn answer(&self, path: &str, body: &Value) -> Value {
+        if path.ends_with("/poll") {
+            let mut jobs = self.jobs.lock().unwrap();
+            let kinds = body["kinds"].as_array().cloned().unwrap_or_default();
+            let next = jobs.iter().position(|job| kinds.contains(&job["kind"]));
+            return json!({ "status": "online", "job": next.map(|at| jobs.remove(at)), "clean_caches": self.clear_caches.swap(false, Ordering::SeqCst) });
+        }
+        if let Some(lease) = path.strip_suffix("/complete") {
+            self.finished.lock().unwrap().push((lease.rsplit('/').next().unwrap().to_string(), body.clone()));
+        }
+        json!({ "status": "online", "retry": false })
+    }
+}
+
+impl Api {
+    fn new() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = Self { address: format!("http://{}", listener.local_addr().unwrap()), asked: Arc::default() };
+        let asked = api.asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let asked = asked.clone();
+                std::thread::spawn(move || {
+                    let _ = serve(stream, &asked);
+                });
+            }
+        });
+        api
+    }
+
+    fn result_of(&self, lease: &str) -> Option<Value> {
+        self.asked.finished.lock().unwrap().iter().find(|(finished, _)| finished == lease).map(|(_, result)| result.clone())
+    }
+}
+
+fn serve(mut stream: std::net::TcpStream, asked: &Asked) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut head = Vec::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+            break;
+        }
+        head.push(line.trim().to_lowercase());
+    }
+    let header = |name: &str| head.iter().find_map(|line| line.strip_prefix(name)).map(|value| value.trim().to_string());
+    let mut body = vec![0; header("content-length:").and_then(|length| length.parse().ok()).unwrap_or(0)];
+    reader.read_exact(&mut body)?;
+    let path = head.first().and_then(|line| line.split_whitespace().nth(1)).unwrap_or_default();
+    if path.ends_with("/stream") {
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")?;
+        loop {
+            write!(stream, "event: wake\n\n")?;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let (status, reply) = match header("content-encoding:") {
+        Some(_) => ("415 Unsupported Media Type", Value::Null),
+        None => ("200 OK", asked.answer(path, &serde_json::from_slice(&body).unwrap_or_default())),
+    };
+    let reply = reply.to_string();
+    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len())
+}
+
+fn fake_opencode(folder: &Path) {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("programs").join("opencode.rs");
+    std::fs::create_dir_all(folder).unwrap();
+    let program = folder.join(format!("opencode{}", std::env::consts::EXE_SUFFIX));
+    let built = Command::new("rustc").args(["--edition", "2021", "-o"]).arg(&program).arg(source).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+}
+
+fn bash() -> Option<PathBuf> {
+    if cfg!(unix) {
+        return Some("bash".into());
+    }
+    let output = Command::new("git").arg("--exec-path").output().ok()?;
+    let folder = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
+    folder.ancestors().map(|above| above.join("bin").join("bash.exe")).find(|bash| bash.is_file() && bash.with_file_name("git.exe").is_file())
+}
+
+fn a_repo(place: &Place) -> PathBuf {
+    let repo = place.0.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git").args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"]).args(args).current_dir(&repo).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+    git(&["branch", "loka/test"]);
+    repo
+}
+
+fn quest(runner: uuid::Uuid, repo: Option<&str>, prompt: &str) -> Value {
+    let id = uuid::Uuid::new_v4();
+    let new = uuid::Uuid::new_v4;
+    json!({
+        "lease_id": new(), "run_id": new(), "session_id": new(), "agent_id": new(), "runner_id": runner, "task_id": id,
+        "kind": "task", "cli": "opencode", "model": "fake/model", "prompt": prompt, "system_prompt": null,
+        "workspace": { "key": format!("tasks/{id}/world"), "repo": repo, "branch": repo.map(|_| "loka/test"), "base_branch": repo.map(|_| "main"), "create": false },
+        "cli_session_id": null, "resume": false, "fork": false, "lean": false, "max_turns": 0, "timeout_secs": 60,
+        "effort": null, "fast": false, "mcp_token": "t", "publish": null, "omp_models": null,
+    })
+}
+
+#[test]
+fn a_server_left_running_and_build_output_are_cleaned_up_after_a_run() {
+    let Some(bash) = bash().filter(|_| Command::new("node").arg("--version").output().is_ok()) else {
+        eprintln!("skipped: node or Git Bash is not installed");
+        return;
+    };
+    let (api, place) = (Api::new(), Place::new());
+    fake_opencode(&place.0.join("bin"));
+    let repo = a_repo(&place);
+    let id = uuid::Uuid::new_v4();
+    let server = "require('fs').writeFileSync('server.pid', String(process.pid)); setTimeout(() => {}, 120000)";
+    let script = format!(r#"cd "{{temp}}"; mkdir node_modules; head -c 2000000 /dev/zero > node_modules/big; echo "{server}" > server.js; node server.js & while [ ! -s "{{temp}}/server.pid" ]; do sleep 0.1; done"#);
+    let prompt = format!("bash: {}\nscript: {script}\n", bash.display());
+    let quests = [quest(id, None, &prompt), quest(id, Some("test/world"), &prompt)];
+    let temps: Vec<PathBuf> = quests.iter().map(|quest| place.quest_temp(quest["task_id"].as_str().unwrap())).collect();
+    api.asked.jobs.lock().unwrap().extend(quests.clone());
+    let paths = std::env::join_paths(std::iter::once(place.0.join("bin")).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let runner = place.runner_with(&api.address, id, |command| {
+        command
+            .env("PATH", &paths)
+            .env("WORLD_RUNNER_REPOSITORIES", json!({ "test/world": repo }).to_string())
+            .env("WORLD_ENABLE_OPENCODE", "1")
+            .env("WORLD_TASK_SANDBOX", "off")
+            .env("LOKA_PRIVATE_TEMP_ROOT", place.0.join("temp"));
+    });
+    let mut left = Vec::new();
+    for (quest, temp) in quests.iter().zip(&temps) {
+        let lease = quest["lease_id"].as_str().unwrap();
+        assert!(wait_for(|| api.result_of(lease).is_some()), "{:?}\n{}", api.asked.finished.lock().unwrap(), runner.text());
+        let result = api.result_of(lease).unwrap();
+        assert_eq!((result["output"].as_str(), result["exit_code"].as_i64()), (Some("the shell ended with 0"), Some(0)), "{result}\n{}", runner.text());
+        let server: u32 = std::fs::read_to_string(temp.join("server.pid")).unwrap().parse().unwrap();
+        left.push(Leftover(server));
+    }
+    let until = Instant::now() + Duration::from_secs(20);
+    while left.iter().any(Leftover::runs) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let running: Vec<bool> = left.iter().map(Leftover::runs).collect();
+    let builds = || temps.iter().map(|temp| temp.join("node_modules").exists()).collect::<Vec<_>>();
+    assert_eq!(builds(), [true, true]);
+    api.asked.clear_caches.store(true, Ordering::SeqCst);
+    let until = Instant::now() + Duration::from_secs(20);
+    while builds() != [false, false] && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!((running, builds()), (vec![false; 2], vec![false; 2]), "servers still running and build output still there, without and with a repo\n{}", runner.text());
+}
+
+struct Leftover(u32);
+
+impl Leftover {
+    fn runs(&self) -> bool {
+        is_process_alive(self.0)
+    }
+}
+
+impl Drop for Leftover {
+    fn drop(&mut self) {
+        terminate_checked_blocking(&identify_processes([self.0]), Duration::ZERO);
+    }
 }
 
 #[cfg(windows)]
