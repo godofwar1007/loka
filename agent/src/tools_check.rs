@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 use tokio::process::Command;
+use tracing::warn;
 
 const SETTLED_EVERY: Duration = Duration::from_secs(15 * 60);
 const MISSING_EVERY: Duration = Duration::from_secs(30);
@@ -45,7 +46,12 @@ async fn check_all() -> Map<String, Value> {
     tools
 }
 
-pub(crate) fn missing() -> Value {
+pub(crate) fn missing(bin: &'static str) -> Value {
+    static TOLD: Mutex<BTreeSet<&str>> = Mutex::new(BTreeSet::new());
+    let npm_only = std::env::var_os("PATH").is_some_and(|paths| crate::model_catalog::only_npm_script(bin, &paths));
+    if npm_only && TOLD.lock().unwrap().insert(bin) {
+        warn!("{bin} was found only as an npm install ({bin}.cmd). Loka on Windows needs the native install ({bin}.exe).");
+    }
     json!({ "installed": false, "signed_in": false })
 }
 
@@ -67,9 +73,9 @@ pub(crate) async fn run(mut cmd: Command) -> Option<(bool, String)> {
     Some((out.status.success(), text))
 }
 
-pub(crate) async fn by_exit(bin: &str, args: &[&str]) -> Value {
+pub(crate) async fn by_exit(bin: &'static str, args: &[&str]) -> Value {
     if !crate::model_catalog::command_exists(bin) {
-        return missing();
+        return missing(bin);
     }
     let Some(mut cmd) = command(bin) else {
         return status(None);
@@ -80,7 +86,7 @@ pub(crate) async fn by_exit(bin: &str, args: &[&str]) -> Value {
 
 async fn gh() -> Value {
     if !crate::model_catalog::command_exists("gh") {
-        return missing();
+        return missing("gh");
     }
     if ["GH_TOKEN", "GITHUB_TOKEN"].iter().any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty())) {
         return status(Some(true));
@@ -111,7 +117,7 @@ mod tests {
         tools.insert("claude".into(), status(Some(true)));
         tools.insert("gh".into(), status(None));
         assert!(settled(&tools));
-        tools.insert("codex".into(), missing());
+        tools.insert("codex".into(), missing("codex"));
         assert!(!settled(&tools));
         tools.insert("codex".into(), status(Some(false)));
         assert!(!settled(&tools));

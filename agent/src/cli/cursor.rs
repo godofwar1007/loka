@@ -84,7 +84,7 @@ impl CliRuntimeAdapter for CursorAdapter {
     fn check_tool_status(&self) -> BoxFuture<'_, Option<Value>> {
         Box::pin(async {
             if !crate::model_catalog::command_exists("cursor-agent") {
-                return Some(crate::tools_check::missing());
+                return Some(crate::tools_check::missing("cursor-agent"));
             }
             let Some(mut cmd) = crate::tools_check::command("cursor-agent") else {
                 return Some(crate::tools_check::status(None));

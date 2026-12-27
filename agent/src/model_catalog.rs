@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use loka_shared::effort::{Effort, EffortCatalog};
+use loka_shared::platform::{npm_script_in, program_in};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
@@ -111,8 +112,16 @@ async fn refresh() {
 }
 
 pub fn command_exists(command: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|path| path.join(command).is_file()))
+    std::env::var_os("PATH").is_some_and(|paths| command_in(command, &paths))
+}
+
+pub(crate) fn command_in(command: &str, paths: &std::ffi::OsStr) -> bool {
+    std::env::split_paths(paths).filter_map(|dir| program_in(&dir, command)).any(|program| program.is_file())
+}
+
+pub(crate) fn only_npm_script(command: &str, paths: &std::ffi::OsStr) -> bool {
+    !command_in(command, paths)
+        && std::env::split_paths(paths).filter_map(|dir| npm_script_in(&dir, command)).any(|script| script.is_file())
 }
 
 pub async fn discover(backend: &str) -> Result<Vec<ModelOption>> {
@@ -309,6 +318,29 @@ pub(crate) fn parse_lines(text: &str, keep: impl Fn(&str) -> bool) -> Vec<ModelO
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_command_is_an_exe_in_a_full_path_and_an_npm_script_alone_is_noticed() {
+        let root = std::env::temp_dir().join(format!("loka-commands-{}", uuid::Uuid::new_v4().simple()));
+        let planted = std::path::PathBuf::from(format!("planted-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&planted).unwrap();
+        for name in ["codex.exe", "codex.cmd"] {
+            std::fs::write(planted.join(name), "").unwrap();
+        }
+        let paths = std::env::join_paths([planted.as_path(), &root]).unwrap();
+        let seen = || (command_in("codex", &paths), only_npm_script("codex", &paths));
+        let nothing = seen();
+        std::fs::write(root.join("codex"), "").unwrap();
+        std::fs::write(root.join("codex.cmd"), "").unwrap();
+        let npm = seen();
+        std::fs::write(root.join("codex.exe"), "").unwrap();
+        let native = seen();
+        std::fs::remove_dir_all(&planted).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!((nothing, npm, native), ((false, false), (false, true), (true, false)));
+    }
 
     #[test]
     fn claude_skips_the_default_alias() {

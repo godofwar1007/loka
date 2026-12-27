@@ -26,11 +26,13 @@ pub use unix::{
     is_own_folder,
     is_private_owner_file,
     login_shell,
+    npm_script_in,
     open_files,
     own_env,
     path_aliases,
     private_files_dir,
     process_cpu_seconds,
+    program_in,
     raise_open_files,
     resident_bytes,
     same_env_name,
@@ -60,11 +62,13 @@ pub use windows::{
     is_own_folder,
     is_private_owner_file,
     login_shell,
+    npm_script_in,
     open_files,
     own_env,
     path_aliases,
     private_files_dir,
     process_cpu_seconds,
+    program_in,
     raise_open_files,
     resident_bytes,
     same_env_name,
@@ -77,6 +81,29 @@ mod tests {
     use super::*;
     use std::path::Path;
     use uuid::Uuid;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_is_its_name_in_any_folder() {
+        assert_eq!(program_in(Path::new("/usr/bin"), "claude"), Some("/usr/bin/claude".into()));
+        assert_eq!(program_in(Path::new("bin"), "claude"), Some("bin/claude".into()));
+        assert_eq!(npm_script_in(Path::new("/usr/bin"), "claude"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_is_an_exe_in_a_full_path() {
+        let bin = Path::new(r"C:\Tools\bin");
+        assert_eq!(program_in(bin, "claude"), Some(bin.join("claude.exe")));
+        assert_eq!(program_in(bin, "gpg.EXE"), Some(bin.join("gpg.EXE")));
+        assert_eq!(program_in(bin, "node.js"), Some(bin.join("node.js.exe")));
+        assert_eq!(npm_script_in(bin, "claude"), Some(bin.join("claude.cmd")));
+        for unsafe_dir in ["", ".", "bin", r".\bin", r"\bin", "C:bin", "C:"] {
+            assert_eq!(program_in(Path::new(unsafe_dir), "claude"), None, "{unsafe_dir}");
+            assert_eq!(npm_script_in(Path::new(unsafe_dir), "claude"), None, "{unsafe_dir}");
+        }
+        assert_eq!(program_in(bin, "C:claude"), None);
+    }
 
     #[test]
     fn disk_bytes_counts_what_a_file_holds() {

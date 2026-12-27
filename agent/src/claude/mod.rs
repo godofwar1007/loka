@@ -57,7 +57,7 @@ pub async fn run_timed(opts: CliOptions<'_>) -> Result<(CliResult, Timing)> {
 pub(crate) fn spawn(cmd: &mut Command) -> Result<tokio::process::Child> {
     cmd.spawn().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            anyhow::anyhow!(detect::NOT_FOUND)
+            anyhow::anyhow!(detect::not_found())
         } else {
             anyhow::Error::new(error).context("Failed to start Claude Code")
         }

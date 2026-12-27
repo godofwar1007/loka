@@ -25,6 +25,14 @@ pub fn check_home() -> std::io::Result<()> {
 
 pub const SHORT_SOCKET_PATHS: bool = true;
 
+pub fn program_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    Some(dir.join(name))
+}
+
+pub fn npm_script_in(_dir: &Path, _name: &str) -> Option<PathBuf> {
+    None
+}
+
 pub fn path_aliases(_path: &Path) -> Vec<PathBuf> {
     Vec::new()
 }

@@ -743,10 +743,10 @@ impl GitSigning {
 }
 
 fn on_path(program: &str, path: Option<&std::ffi::OsStr>) -> bool {
-    if program.contains('/') {
+    if program.contains(std::path::is_separator) {
         return Path::new(program).is_file();
     }
-    path.is_some_and(|paths| std::env::split_paths(paths).any(|dir| dir.join(program).is_file()))
+    path.is_some_and(|paths| crate::model_catalog::command_in(program, paths))
 }
 
 pub fn signing_choice(git: &GitSigning, home: Option<&Path>, path: Option<&std::ffi::OsStr>) -> Signing {
@@ -2902,6 +2902,21 @@ mod tests {
         assert!(bare.problem(None, Some(&empty_path)).unwrap().contains("gpg is not installed"));
         let ssh_only = GitSigning::from_config_list("commit.gpgsign\ntrue\0gpg.format\nssh\0");
         assert!(!ssh_only.configured(std::env::var_os("PATH").as_deref()), "ssh signing needs a key");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_signer_is_found_as_an_exe_on_the_path_or_by_its_full_path() {
+        let dir = std::env::temp_dir().join(format!("loka-signer-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("gpg"), "").unwrap();
+        let path = Some(dir.as_os_str());
+        assert!(!on_path("gpg", path));
+        std::fs::write(dir.join("gpg.exe"), "").unwrap();
+        assert!(on_path("gpg", path));
+        assert!(on_path("gpg.exe", path));
+        assert!(on_path(&dir.join("gpg.exe").to_string_lossy(), None));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]

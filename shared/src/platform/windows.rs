@@ -87,6 +87,16 @@ pub fn check_home() -> std::io::Result<()> {
 
 pub const SHORT_SOCKET_PATHS: bool = false;
 
+pub fn program_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    let is_exe = Path::new(name).extension().is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
+    let file = if is_exe { name.to_string() } else { format!("{name}.exe") };
+    Some(dir.join(file)).filter(|program| program.is_absolute())
+}
+
+pub fn npm_script_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    Some(dir.join(format!("{name}.cmd"))).filter(|script| script.is_absolute())
+}
+
 fn plain_path(path: &Path) -> Option<PathBuf> {
     let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else { return None };

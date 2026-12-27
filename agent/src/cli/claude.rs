@@ -126,7 +126,7 @@ impl CliRuntimeAdapter for ClaudeAdapter {
     fn check_tool_status(&self) -> BoxFuture<'_, Option<Value>> {
         Box::pin(async {
             if !crate::claude::detect::installed() {
-                return Some(crate::tools_check::missing());
+                return Some(crate::tools_check::missing("claude"));
             }
             if ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
                 .iter()

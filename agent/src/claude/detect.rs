@@ -5,9 +5,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
+use loka_shared::platform::{npm_script_in, program_in};
 use tracing::{info, warn};
 
-pub(crate) const NOT_FOUND: &str = "Claude Code is not installed on this device, or Loka cannot find the claude command. Install it (curl -fsSL https://claude.ai/install.sh | bash) or put it on the PATH, then restart the Loka app or runner.";
+const NOT_FOUND: &str = "Claude Code is not installed on this device, or Loka cannot find the claude command. Install it (curl -fsSL https://claude.ai/install.sh | bash) or put it on the PATH, then restart the Loka app or runner.";
+const NATIVE_NEEDED: &str = "Claude Code was found on this device only as an npm install (claude.cmd), and Loka on Windows needs the native install. Run irm https://claude.ai/install.ps1 | iex in PowerShell, then restart the Loka app or runner.";
 
 const REQUIRED_FLAGS: &[&str] = &["--tools", "--setting-sources", "--strict-mcp-config", "--fork-session", "--system-prompt", "--output-format"];
 const EFFORT_ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max"];
@@ -243,7 +245,7 @@ fn newest_nvm_bin(nvm: &Path) -> Option<PathBuf> {
         .ok()?
         .flatten()
         .map(|entry| entry.path().join("bin"))
-        .filter(|bin| executable(&bin.join("claude")))
+        .filter(|bin| program_in(bin, "claude").is_some_and(|program| executable(&program)))
         .collect();
     versions.sort_by_key(|bin| bin.parent().and_then(Path::file_name).map(|name| version_key(&name.to_string_lossy())).unwrap_or_default());
     versions.pop()
@@ -288,7 +290,7 @@ pub(crate) fn search_dirs(env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> 
 
 pub(crate) fn locate_with(env: &dyn Fn(&str) -> Option<String>) -> Option<(PathBuf, Option<OsString>)> {
     let on_path: Vec<PathBuf> = env("PATH").map(|path| std::env::split_paths(&path).collect()).unwrap_or_default();
-    let found = search_dirs(env).into_iter().map(|dir| dir.join("claude")).find(|bin| executable(bin))?;
+    let found = search_dirs(env).into_iter().filter_map(|dir| program_in(&dir, "claude")).find(|bin| executable(bin))?;
     let dir = found.parent().map(Path::to_path_buf).unwrap_or_default();
     let path = (!on_path.contains(&dir)).then(|| std::env::join_paths(std::iter::once(dir).chain(on_path)).ok()).flatten();
     Some((found, path))
@@ -296,6 +298,15 @@ pub(crate) fn locate_with(env: &dyn Fn(&str) -> Option<String>) -> Option<(PathB
 
 pub(crate) fn locate() -> Option<(PathBuf, Option<OsString>)> {
     locate_with(&loka_shared::platform::own_env)
+}
+
+fn not_found_with(env: &dyn Fn(&str) -> Option<String>) -> &'static str {
+    let npm_only = search_dirs(env).iter().filter_map(|dir| npm_script_in(dir, "claude")).any(|script| script.is_file());
+    if npm_only { NATIVE_NEEDED } else { NOT_FOUND }
+}
+
+pub(crate) fn not_found() -> &'static str {
+    not_found_with(&loka_shared::platform::own_env)
 }
 
 pub(crate) fn installed() -> bool {
@@ -518,7 +529,7 @@ pub(crate) fn wants_auto(opts: &crate::cli::CliOptions<'_>) -> bool {
 }
 
 pub(crate) async fn detected() -> Result<Launch> {
-    let (program, path) = locate().ok_or_else(|| anyhow::anyhow!(NOT_FOUND))?;
+    let (program, path) = locate().ok_or_else(|| anyhow::anyhow!(not_found()))?;
     let mut launch = Launch { program, path, caps: Arc::new(Caps::unknown()), auto_refused: false, plan_signed_in: false, uses_plan: false };
     launch.caps = caps_for(&launch).await;
     if let Some(message) = launch.caps.outdated() {
@@ -835,6 +846,45 @@ mod tests {
             assert_eq!(super::super::config_dir_from(&env).is_some(), found, "{home}");
             assert_eq!(search_dirs(&env).iter().any(|dir| dir.starts_with(home)), found, "{home}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn claude_is_an_exe_in_a_full_path_and_npm_alone_asks_for_the_native_install() {
+        let root = std::env::temp_dir().join(format!("claude-locate-{}", uuid::Uuid::new_v4()));
+        let planted = PathBuf::from(format!("planted-{}", uuid::Uuid::new_v4().simple()));
+        let (npm, home) = (root.join("npm"), root.join("home"));
+        let (native, nvm) = (home.join(".local/bin"), home.join(".nvm/versions/node"));
+        for dir in [&npm, &native, &planted, &nvm.join("v9.1.0/bin"), &nvm.join("v22.3.0/bin")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(planted.join("claude.exe"), "").unwrap();
+        let path = std::env::join_paths([planted.as_path(), Path::new("."), &npm]).unwrap().into_string().unwrap();
+        let env = |name: &str| match name {
+            loka_shared::platform::HOME_VAR => Some(home.display().to_string()),
+            "PATH" => Some(path.clone()),
+            _ => None,
+        };
+        let nothing = (locate_with(&env), not_found_with(&env));
+        std::fs::write(npm.join("claude"), "").unwrap();
+        std::fs::write(npm.join("claude.cmd"), "").unwrap();
+        let npm_only = (locate_with(&env), not_found_with(&env));
+        for version in ["v9.1.0", "v22.3.0"] {
+            std::fs::write(nvm.join(version).join("bin/claude.exe"), "").unwrap();
+        }
+        let from_nvm = locate_with(&env);
+        std::fs::write(native.join("claude.exe"), "").unwrap();
+        let from_native = locate_with(&env);
+        std::fs::remove_dir_all(&planted).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(nothing, (None, NOT_FOUND));
+        assert_eq!(npm_only, (None, NATIVE_NEEDED));
+        assert!(!NATIVE_NEEDED.contains("not installed"));
+        assert_eq!(from_nvm.unwrap().0, nvm.join("v22.3.0/bin/claude.exe"));
+        let (found, extended) = from_native.unwrap();
+        assert_eq!(found, native.join("claude.exe"));
+        assert_eq!(std::env::split_paths(&extended.unwrap()).next(), Some(native));
     }
 
     #[cfg(unix)]
