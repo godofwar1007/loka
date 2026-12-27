@@ -126,6 +126,18 @@ fn is_changed_in_short_form(name: &OsStr) -> bool {
         || port.is_some_and(|number| matches!(number, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
 }
 
+pub fn own_file_name(name: &str) -> String {
+    let is_plain = |letter: char| matches!(letter, 'a'..='z' | '0'..='9' | ' ' | '-' | '_' | '.');
+    if !name.is_empty() && name.chars().all(is_plain) && !is_changed_in_short_form(OsStr::new(name)) {
+        return name.into();
+    }
+    let allowed = |letter: char| !letter.is_control() && !r#"<>:"/\|?*"#.contains(letter);
+    let readable: String = name.chars().map(|letter| if allowed(letter) { letter } else { '_' }).collect();
+    let own = Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes()).simple().to_string();
+    let stem = if is_changed_in_short_form(OsStr::new(name)) { "_" } else { "" };
+    format!("{stem}{readable}-{}", &own[..12])
+}
+
 pub fn normal_path(path: PathBuf) -> PathBuf {
     let is_long_drive_path =
         matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_)));

@@ -183,6 +183,10 @@ pub fn no_git_hooks() -> String {
     "/dev/null".into()
 }
 
+pub fn own_file_name(name: &str) -> String {
+    name.into()
+}
+
 pub fn private_files_dir(shared: PathBuf) -> std::io::Result<PathBuf> {
     Ok(shared)
 }

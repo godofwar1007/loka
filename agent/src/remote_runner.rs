@@ -4757,7 +4757,7 @@ async fn materialize_skills(root: &Path, job: &RunnerJob) -> Result<Vec<Material
     let mut materialized = Vec::new();
     for skill in &job.skills {
         let name = validated_file_name(&skill.name)?;
-        let path = dir.join(format!("{name}.md"));
+        let path = dir.join(format!("{}.md", loka_shared::platform::own_file_name(&name)));
         tokio::fs::write(&path, &skill.body).await?;
         materialized.push(MaterializedSkill {
             name: skill.name.clone(),
@@ -5825,6 +5825,22 @@ mod tests {
             "main-desk turn must include private session TMPDIR {} in extra_media_roots: {roots:?}",
             expected.display()
         );
+    }
+
+    #[tokio::test]
+    async fn every_skill_of_a_run_has_a_file_of_its_own_whatever_it_is_called() {
+        let root = std::env::temp_dir().join(format!("loka-skills-test-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(root.join("skills")).unwrap();
+        let mut job = quest_job("task");
+        let names = if cfg!(target_os = "macos") { ["review", "fix: why? <now>", "nul"].as_slice() } else { &["review", "fix: why? <now>", "nul", "up", "Up"] };
+        job.skills = names.iter().map(|name| loka_shared::runners::RunnerSkill { name: name.to_string(), description: String::new(), body: format!("about {name}") }).collect();
+        let made = materialize_skills(&root, &job).await.unwrap();
+        for (name, skill) in names.iter().zip(&made) {
+            assert_eq!((skill.name.as_str(), std::fs::read_to_string(&skill.path).unwrap()), (*name, format!("about {name}")));
+            assert_eq!(skill.path.file_name().unwrap() == format!("{name}.md").as_str(), cfg!(unix) || matches!(*name, "review" | "up"));
+        }
+        assert_eq!(std::fs::read_dir(made[0].path.parent().unwrap()).unwrap().count(), names.len());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

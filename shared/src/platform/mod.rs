@@ -30,6 +30,7 @@ pub use unix::{
     normal_path,
     no_git_hooks,
     npm_script_in,
+    own_file_name,
     open_files,
     own_env,
     path_aliases,
@@ -69,6 +70,7 @@ pub use windows::{
     normal_path,
     no_git_hooks,
     npm_script_in,
+    own_file_name,
     open_files,
     own_env,
     path_aliases,
@@ -108,6 +110,35 @@ mod tests {
         assert_eq!(windows::no_git_hooks_in(temp.clone()), elsewhere, "a link is never followed");
         std::fs::remove_dir(&folder).unwrap();
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_keeps_the_name_it_was_given() {
+        for name in ["review", "Review", "fix: why?", "con", "ends.", "日本"] {
+            assert_eq!(own_file_name(name), name);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn every_name_gets_a_file_of_its_own_that_windows_can_make() {
+        for name in ["review", "a b", "eval-hillclimb", "v1.2_x", "console", "com10"] {
+            assert_eq!(own_file_name(name), name);
+        }
+        let folder = std::env::temp_dir().join(format!("loka-names-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir(&folder).unwrap();
+        let mut names: Vec<String> = ["up", "Up", "UP", "a:b", "a?b", "a<b", "a>b", "a*b", "a|b", "a\"b", "a\tb", "a/b", "a\\b", "a_b", "con", "CON", "nul.x", "com1", "aux ", "aux", "end.", "end", "end ", "ß", "SS", "ss", "日本", "", ".", ".."].map(String::from).to_vec();
+        names.push("é".repeat(60));
+        for name in &names {
+            let mut file = std::fs::File::create_new(folder.join(own_file_name(name))).unwrap_or_else(|error| panic!("{name:?}: {error}"));
+            std::io::Write::write_all(&mut file, name.as_bytes()).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), names.len());
+        for name in &names {
+            assert_eq!(std::fs::read_to_string(folder.join(own_file_name(name))).unwrap(), *name);
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[cfg(unix)]
