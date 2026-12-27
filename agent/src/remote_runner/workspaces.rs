@@ -181,7 +181,7 @@ fn own_session_temps(root: &Path) -> Vec<(Uuid, PathBuf)> {
         .filter(|entry| entry.file_name().to_string_lossy().starts_with(crate::cli::SESSION_TEMP_PREFIX))
         .filter_map(|entry| {
             let (id, owner) = crate::cli::private_temp_owner(&entry.path())?;
-            (owner == root).then(|| (id, entry.path()))
+            loka_shared::platform::is_same_folder(&owner, root).then(|| (id, entry.path()))
         })
         .collect()
 }
@@ -810,6 +810,7 @@ mod tests {
     #[tokio::test]
     async fn closing_a_folder_session_removes_its_temp_dir_and_only_its_own() {
         let root = std::env::temp_dir().join(format!("loka-runner-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
         let (closed, open, foreign) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         let (closed_dir, open_dir) = (session_temp(&root, closed, 2_000_000), session_temp(&root, open, 10));
         let foreign_dir = session_temp(&root.join("other-runner"), foreign, 10);
@@ -1271,6 +1272,33 @@ mod tests {
         let folders = quest_folders(&quests.root);
         let found = folders.iter().find(|folder| folder.id == id).expect("found by its marker");
         assert!(found.workspace.is_none() && found.temps == vec![quests.temp(id)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn markers_written_in_any_form_of_the_runner_folder_are_still_ours() {
+        let quests = Quests::new();
+        std::fs::create_dir_all(quests.root.join("workspaces").join("tasks")).unwrap();
+        let text = quests.root.to_str().unwrap();
+        let mut forms: Vec<PathBuf> = vec![text.to_uppercase().into(), text.to_lowercase().into(), std::fs::canonicalize(&quests.root).unwrap()];
+        forms.extend(loka_shared::platform::path_aliases(&quests.root).into_iter().filter(|form| form.is_absolute()));
+        for form in forms {
+            for has_checkout in [true, false] {
+                let (quest, session) = (Uuid::new_v4(), Uuid::new_v4());
+                if has_checkout {
+                    std::fs::create_dir(quests.workspace(quest)).unwrap();
+                }
+                std::fs::create_dir(quests.temp(quest)).unwrap();
+                crate::cli::mark_private_temp_owner(&quests.temp(quest), quest, &form).unwrap();
+                let kept = session_temp(&form, session, 10);
+                let found = quest_folders(&quests.root).into_iter().find(|folder| folder.id == quest);
+                let sessions = own_session_temps(&quests.root);
+                std::fs::remove_dir_all(quests.temp(quest)).unwrap();
+                std::fs::remove_dir_all(&kept).unwrap();
+                assert_eq!(found.map(|folder| folder.temps), Some(vec![quests.temp(quest)]), "{} {has_checkout}", form.display());
+                assert!(sessions.contains(&(session, kept)), "{}", form.display());
+            }
+        }
     }
 
     #[tokio::test]

@@ -25,6 +25,7 @@ pub use unix::{
     host_name,
     is_own_folder,
     is_private_owner_file,
+    is_same_folder,
     login_shell,
     normal_path,
     npm_script_in,
@@ -62,6 +63,7 @@ pub use windows::{
     host_name,
     is_own_folder,
     is_private_owner_file,
+    is_same_folder,
     login_shell,
     normal_path,
     npm_script_in,
@@ -699,6 +701,38 @@ mod tests {
         assert!(!is_same_file(&file, &copy).unwrap());
         assert!(is_same_file(&file, &base.join("missing")).is_err());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_is_known_by_its_exact_path() {
+        assert!(is_same_folder(Path::new("/not/there"), Path::new("/not/there")));
+        assert!(!is_same_folder(Path::new("/tmp"), Path::new("/TMP")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_is_known_by_every_form_of_its_path_but_never_by_a_guess() {
+        let base = std::env::temp_dir().join(format!("loka same folder {}", Uuid::new_v4().simple()));
+        let (folder, neighbour) = (base.join("Runner"), base.join("Runner 2"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir(&neighbour).unwrap();
+        let text = folder.to_str().unwrap();
+        let mut forms: Vec<std::path::PathBuf> = [text.to_uppercase(), text.to_lowercase(), text.replace('\\', "/"), format!("{text}\\")].into_iter().map(Into::into).collect();
+        forms.push(std::fs::canonicalize(&folder).unwrap());
+        forms.extend(path_aliases(&folder).into_iter().filter(|form| form.has_root() && form.is_absolute()));
+        assert!(forms.iter().any(|form| form.to_str().unwrap().starts_with(r"\\?\")));
+        for form in &forms {
+            assert!(is_same_folder(form, &folder) && is_same_folder(&folder, form), "{}", form.display());
+            assert!(!is_same_folder(form, &neighbour), "{}", form.display());
+        }
+        let beside = std::env::current_dir().unwrap();
+        let name = beside.file_name().unwrap();
+        for unknown in [Path::new(""), Path::new("."), Path::new(name), Path::new(r"\elsewhere\runner"), &base.join("missing"), Path::new(r"\\loka-no-host.invalid\share")] {
+            assert!(!is_same_folder(unknown, &folder) && !is_same_folder(unknown, &beside) && !is_same_folder(unknown, unknown), "{}", unknown.display());
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(!is_same_folder(&folder, &folder), "a folder that is gone cannot be checked");
     }
 
     #[test]

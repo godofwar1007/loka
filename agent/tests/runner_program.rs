@@ -326,8 +326,7 @@ fn quest(runner: uuid::Uuid, repo: Option<&str>, prompt: &str) -> Value {
     })
 }
 
-#[test]
-fn a_server_left_running_and_build_output_are_cleaned_up_after_a_run() {
+fn nothing_is_left_behind(root: impl Fn(&Place) -> PathBuf) {
     let Some(bash) = bash().filter(|_| Command::new("node").arg("--version").output().is_ok()) else {
         eprintln!("skipped: node or Git Bash is not installed");
         return;
@@ -343,9 +342,11 @@ fn a_server_left_running_and_build_output_are_cleaned_up_after_a_run() {
     let temps: Vec<PathBuf> = quests.iter().map(|quest| place.quest_temp(quest["task_id"].as_str().unwrap())).collect();
     api.asked.jobs.lock().unwrap().extend(quests.clone());
     let paths = std::env::join_paths(std::iter::once(place.0.join("bin")).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    std::fs::create_dir_all(place.root()).unwrap();
     let runner = place.runner_with(&api.address, id, |command| {
         command
             .env("PATH", &paths)
+            .env("WORLD_RUNNER_ROOT", root(&place))
             .env("WORLD_RUNNER_REPOSITORIES", json!({ "test/world": repo }).to_string())
             .env("WORLD_ENABLE_OPENCODE", "1")
             .env("WORLD_TASK_SANDBOX", "off")
@@ -375,6 +376,11 @@ fn a_server_left_running_and_build_output_are_cleaned_up_after_a_run() {
     assert_eq!((running, builds()), (vec![false; 2], vec![false; 2]), "servers still running and build output still there, without and with a repo\n{}", runner.text());
 }
 
+#[test]
+fn a_server_left_running_and_build_output_are_cleaned_up_after_a_run() {
+    nothing_is_left_behind(Place::root);
+}
+
 struct Leftover(u32);
 
 impl Leftover {
@@ -392,6 +398,11 @@ impl Drop for Leftover {
 #[cfg(windows)]
 mod windows {
     use super::*;
+
+    #[test]
+    fn leftovers_are_cleaned_up_when_the_runner_folder_is_written_in_another_case() {
+        nothing_is_left_behind(|place| place.root().to_str().unwrap().to_uppercase().into());
+    }
 
     #[test]
     fn only_this_user_and_the_system_may_open_the_folder_with_the_pipes() {

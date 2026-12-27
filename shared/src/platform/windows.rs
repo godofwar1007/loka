@@ -759,6 +759,11 @@ pub fn is_same_file(one: &Path, other: &Path) -> std::io::Result<bool> {
     Ok(file_identity(&one)? == file_identity(&other)?)
 }
 
+pub fn is_same_folder(recorded: &Path, ours: &Path) -> bool {
+    let on_a_drive = matches!(recorded.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
+    on_a_drive && recorded.is_absolute() && is_same_file(recorded, ours).unwrap_or(false)
+}
+
 fn file_identity(file: &std::fs::File) -> std::io::Result<(u64, [u8; 16])> {
     let mut info = FILE_ID_INFO::default();
     let ok = unsafe {

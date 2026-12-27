@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use loka_shared::platform::disk_bytes;
+use loka_shared::platform::{disk_bytes, is_same_folder};
 pub(crate) use loka_shared::platform::process::mentions;
 use loka_shared::platform::process::{ProcessId, identify_processes, leftover_trees, list_commands, list_commands_with_parent};
 use loka_shared::run_recording::LOW_DISK_BYTES;
@@ -113,7 +113,7 @@ pub(crate) fn find_quest_folders(layout: &Layout) -> QuestFolders {
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|temp| match &temp.owner {
-                    Some((_, place)) => place == &layout.owner,
+                    Some((_, place)) => is_same_folder(place, &layout.owner),
                     None => {
                         let _ = crate::cli::mark_private_temp_owner(&temp.path, id, &layout.owner);
                         true
@@ -129,7 +129,7 @@ pub(crate) fn find_quest_folders(layout: &Layout) -> QuestFolders {
         let mut mine: Vec<(Uuid, PathBuf)> = Vec::new();
         for temp in found {
             match temp.owner {
-                Some((id, place)) if place == layout.owner => mine.push((id, temp.path)),
+                Some((id, place)) if is_same_folder(&place, &layout.owner) => mine.push((id, temp.path)),
                 Some(_) => {}
                 None => unowned.push(temp.path),
             }

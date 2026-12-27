@@ -187,6 +187,10 @@ pub fn git_credentials_dir() -> std::io::Result<PathBuf> {
     Ok(PathBuf::from("/tmp"))
 }
 
+pub fn is_same_folder(recorded: &Path, ours: &Path) -> bool {
+    recorded == ours
+}
+
 pub fn is_own_folder(dir: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir() && meta.uid() == unsafe { libc::geteuid() })
