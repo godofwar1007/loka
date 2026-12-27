@@ -365,6 +365,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_caller_whose_user_is_unknown_controls_nothing() {
+        let dir = std::env::temp_dir().join(format!("loka-ctrl-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (stop_tx, mut stop_rx) = mpsc::channel(1);
+        let outbox = Outbox::open(&dir, Arc::new(NoopDeliver)).unwrap();
+        let handle = Arc::new(ControlHandle::new("0.7.0".into(), "cfg".into(), Arc::default(), outbox, stop_tx));
+        let listener = IpcListener::bind(dir.join("1.sock")).unwrap();
+        for op in ["drain", "stop"] {
+            let unknown = IpcStream::connect(dir.join("1.sock")).await.unwrap();
+            let (mut asks, _) = listener.accept().await.unwrap();
+            asks.write_all(format!("{{\"op\":\"{op}\"}}\n").as_bytes()).await.unwrap();
+            let error = answer(unknown, handle.clone()).await.unwrap_err();
+            assert!(error.to_string().contains("uid mismatch"), "{op}: {error:#}");
+        }
+        assert!(!handle.is_draining() && stop_rx.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn a_worker_that_no_longer_answers_is_given_up_on_soon() {
         let dir = std::env::temp_dir().join(format!("loka-ctrl-{}", Uuid::new_v4().simple()));

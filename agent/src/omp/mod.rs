@@ -2497,6 +2497,12 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_run_keeps_its_keys_in_the_private_folder() {
+        let dir = super::config_dir_from(None, std::path::Path::new("no-config")).await.unwrap();
+        assert_eq!(dir.0.parent().unwrap(), crate::cli::secret_temp_dir().unwrap());
+    }
+
+    #[tokio::test]
     #[ignore]
     async fn live_resume_and_fork() {
         let model = std::env::var("OMP_TEST_MODEL").expect("OMP_TEST_MODEL");

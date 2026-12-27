@@ -2379,6 +2379,7 @@ mod tests {
         let path = write_mcp_config_temp_file(mcp_json)
             .await
             .expect("temp mcp config should be written");
+        assert_eq!(path.as_ref().parent().unwrap(), crate::cli::secret_temp_dir().unwrap());
 
         let content = tokio::fs::read_to_string(&path)
             .await

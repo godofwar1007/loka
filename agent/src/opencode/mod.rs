@@ -633,6 +633,12 @@ mod tests {
     use super::{opencode_mcp, rewrite_export, Turn};
 
     #[tokio::test]
+    async fn a_run_keeps_its_keys_in_the_private_folder() {
+        let config = super::write_run_config(r#"{"mcpServers":{}}"#).await.unwrap();
+        assert_eq!(config.root.parent().unwrap(), crate::cli::secret_temp_dir().unwrap());
+    }
+
+    #[tokio::test]
     async fn a_project_folder_is_named_from_the_top_of_its_repo() {
         let repo = std::env::temp_dir().join(format!("opencode-project-{}", uuid::Uuid::new_v4().simple()));
         let inside = repo.join("inside");

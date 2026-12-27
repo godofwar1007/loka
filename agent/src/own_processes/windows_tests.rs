@@ -1,6 +1,6 @@
 use super::*;
 use crate::cli::{kill_recent_descendants, ProcessRoot};
-use crate::quest_storage::{dir_size, in_use, orphans_under, pids_under, process_listing, quest_run_ended, spellings as folder_spellings, stop_processes_in, Layout};
+use crate::quest_storage::{dir_size, in_use, orphans_under, pids_under, process_listing, activate, quest_run_ended, spellings as folder_spellings, stop_processes_in, Layout};
 use loka_shared::platform::process::{is_process_alive, parent_pid, terminate_checked_blocking};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
@@ -226,6 +226,34 @@ fn stop_by_port_reaches_only_programs_of_this_folder() {
     assert!(their_server.runs());
     assert_eq!(stop(&my_server), Ok(0));
     assert!(!my_server.runs());
+}
+
+#[test]
+fn stop_by_process_id_reaches_only_programs_of_this_folder() {
+    let (mine, theirs) = (Folder::new(), Folder::new());
+    let mut my_program = Helper::start("waits", &[mine.text()]);
+    let mut their_program = Helper::start("waits", &[theirs.text()]);
+    let mut other_program = Helper::start("waits", &[]);
+    for program in [&mut their_program, &mut other_program] {
+        assert_eq!(run(&[mine.text(), program.child.id().to_string()]), Ok(1));
+        assert!(program.runs());
+    }
+    assert_eq!(run(&[mine.text(), my_program.child.id().to_string(), their_program.child.id().to_string()]), Ok(1));
+    assert!(!my_program.runs() && their_program.runs());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_run_left_behind_stays_until_the_last_run_of_its_quest_ends() {
+    let folder = Folder::new();
+    let layout = Layout::runner(&folder.0);
+    let mut ended = Helper::start("leaves a child", &[folder.text()]);
+    wait_until_ended(&mut ended.child);
+    let [first, last] = [(); 2].map(|_| activate(&layout, uuid::Uuid::new_v4(), Some(folder.1)));
+    drop(first);
+    quest_run_ended(&layout, folder.1).await;
+    assert!(is_process_alive(ended.pids[0]), "another run of the quest may still use it");
+    drop(last);
+    assert!(ends(ended.pids[0]));
 }
 
 #[derive(Clone, Default)]

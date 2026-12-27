@@ -1031,6 +1031,7 @@ mod tests {
         let plugin = write_mcp_plugin(mcp_json)
             .await
             .expect("plugin should be written");
+        assert_eq!(plugin.root.parent().unwrap(), crate::cli::secret_temp_dir().unwrap());
         let path = plugin.path.clone();
         let manifest = tokio::fs::read_to_string(path.join(".cursor-plugin/plugin.json"))
             .await

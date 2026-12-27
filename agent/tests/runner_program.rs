@@ -216,6 +216,7 @@ struct Api {
 struct Asked {
     jobs: Mutex<Vec<Value>>,
     clear_caches: AtomicBool,
+    new_rules: AtomicBool,
     finished: Mutex<Vec<(String, Value)>>,
 }
 
@@ -229,6 +230,9 @@ impl Asked {
         }
         if let Some(lease) = path.strip_suffix("/complete") {
             self.finished.lock().unwrap().push((lease.rsplit('/').next().unwrap().to_string(), body.clone()));
+        }
+        if path.contains("/leases/") && path.ends_with("/heartbeat") && self.new_rules.load(Ordering::SeqCst) {
+            return json!({ "steers": [], "command_rules": { "deny": [["rm"]] } });
         }
         json!({ "status": "online", "retry": false })
     }
@@ -400,6 +404,33 @@ impl Drop for Leftover {
 #[cfg(windows)]
 mod windows {
     use super::*;
+
+    #[test]
+    fn rules_that_arrive_during_a_run_stop_it_and_the_owner_reads_why() {
+        let Some(bash) = bash() else {
+            eprintln!("skipped: Git Bash is not installed");
+            return;
+        };
+        let (api, place) = (Api::new(), Place::new());
+        fake_opencode(&place.0.join("bin"));
+        let id = uuid::Uuid::new_v4();
+        let script = r#"cat /proc/$$/winpid > "{temp}/pid"; sleep 50; true"#;
+        let job = quest(id, None, &format!("bash: {}\nscript: {script}\n", bash.display()));
+        let (lease, started) = (job["lease_id"].as_str().unwrap(), place.quest_temp(job["task_id"].as_str().unwrap()).join("pid"));
+        api.asked.jobs.lock().unwrap().push(job.clone());
+        let runner = place.runner_with(&api.address, id, |command| {
+            with_the_fake_cli(&place, command);
+            command.env("WORLD_TASK_SANDBOX", "off");
+        });
+        let shell = || std::fs::read_to_string(&started).ok()?.trim().parse::<u32>().ok();
+        assert!(wait_for(|| shell().is_some()), "{}", runner.text());
+        let shell = Leftover(shell().unwrap());
+        api.asked.new_rules.store(true, Ordering::SeqCst);
+        assert!(wait_for(|| api.result_of(lease).is_some()), "{}", runner.text());
+        let result = api.result_of(lease).unwrap();
+        assert!(result["error"].as_str().is_some_and(|error| error.contains("stopped when rules were added")), "{result}");
+        assert!(!shell.runs(), "the shell of the stopped run still runs");
+    }
 
     #[test]
     fn no_cli_works_without_a_sandbox_unless_the_owner_switched_it_off() {
