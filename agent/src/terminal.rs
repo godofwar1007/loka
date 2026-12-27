@@ -19,10 +19,10 @@ const OUT_QUEUE_CHUNKS: usize = 8;
 const EXIT_DRAIN_IDLE: Duration = Duration::from_millis(100);
 const PING_EVERY: Duration = Duration::from_secs(25);
 pub const SHELLS_OFF_FILE: &str = "terminals.off";
-pub const SHELLS_OFF_TEXT: &str = "Terminals from other devices are off on this Mac. Turn them on in the Loka app on it, under Devices.";
+pub const SHELLS_OFF_TEXT: &str = loka_shared::platform::SHELLS_OFF_TEXT;
 
 pub fn shells_allowed(root: &Path) -> bool {
-    std::fs::symlink_metadata(root.join(SHELLS_OFF_FILE)).is_err()
+    loka_shared::platform::SUPPORTS_TERMINALS && std::fs::symlink_metadata(root.join(SHELLS_OFF_FILE)).is_err()
 }
 
 fn start_dir(root: &Path) -> PathBuf {
@@ -331,5 +331,22 @@ mod tests {
             _ => panic!("unexpected terminal message"),
         };
         assert_eq!(last, TermFrame::Bye { reason: "shell exited".to_string() });
+    }
+
+    #[test]
+    fn shells_allowed_and_off_text_match_platform() {
+        let dir = std::env::temp_dir().join(format!("loka-term-allow-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        if cfg!(windows) {
+            assert!(!shells_allowed(&dir));
+            assert!(SHELLS_OFF_TEXT.contains("Windows"));
+            assert!(!SHELLS_OFF_TEXT.contains("Mac"));
+        } else {
+            assert!(shells_allowed(&dir));
+            std::fs::write(dir.join(SHELLS_OFF_FILE), b"").unwrap();
+            assert!(!shells_allowed(&dir));
+            assert!(SHELLS_OFF_TEXT.contains("Mac"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -134,6 +134,9 @@ fn path_with_shell_dir(current_path: Option<&OsStr>, shell: &Path) -> Option<OsS
 }
 
 pub fn spawn(cwd: &Path, command: &str, requested_shell: Option<&str>) -> Result<RunningShell> {
+    if !loka_shared::platform::SUPPORTS_CHAT_SHELL {
+        bail!("Chat shell commands are not supported on Windows yet.");
+    }
     let shell = resolve_shell(requested_shell)?;
     let mut cmd = job_command(&shell);
     if let Some(path) = path_with_shell_dir(std::env::var_os("PATH").as_deref(), &shell) {
@@ -334,6 +337,18 @@ mod tests {
             assert_eq!(fish.wait().await, Some(0));
             assert_eq!(String::from_utf8_lossy(&fish_out).trim(), "fish-ok");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn chat_shell_commands_fail_clearly_on_windows() {
+        let root = scratch_dir("win-off");
+        let err = match spawn(&root, "echo hi", None) {
+            Ok(_) => panic!("chat shell commands must fail on Windows"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("not supported on Windows"), "{err:#}");
         let _ = fs::remove_dir_all(&root);
     }
 }

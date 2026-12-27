@@ -6973,4 +6973,70 @@ mod tests {
         assert_eq!(healthy_finishing_status, "finishing");
         Ok(())
     }
+
+    #[tokio::test]
+    async fn script_and_check_jobs_are_not_given_to_a_runner_that_reports_false() -> Result<()> {
+        let Some(db) = crate::test_db::connect_isolated_db_with_max(4).await? else { return Ok(()) };
+        let pool = db.pool().clone();
+        let owner = user(&pool).await;
+        let store = RunnerStore::new(pool.clone());
+        let runner = registration(&store, owner, "Windows Runner").await.runner.id;
+        sqlx::query(
+            "UPDATE world_runners
+             SET platform = 'windows',
+                 capabilities = capabilities
+                     || '{\"terminal\": false, \"script_schedules\": false, \"conditional_schedules\": false}'::jsonb
+             WHERE id = $1",
+        )
+        .bind(runner)
+        .execute(&pool)
+        .await?;
+        let (agent, _main_session, init_turn) = queued_run(&pool, owner, runner).await;
+        sqlx::query("UPDATE session_runs SET status = 'completed' WHERE id = $1").bind(init_turn).execute(&pool).await?;
+
+        let script_sess: Uuid = sqlx::query_scalar(
+            "INSERT INTO agent_sessions (agent_id, role, backend, model, working_dir)
+             VALUES ($1, 'script', 'claude', 'sonnet', 'scripts/s1') RETURNING id",
+        )
+        .bind(agent)
+        .fetch_one(&pool)
+        .await?;
+        let check_sess: Uuid = sqlx::query_scalar(
+            "INSERT INTO agent_sessions (agent_id, role, backend, model, working_dir)
+             VALUES ($1, 'check', 'claude', 'sonnet', 'checks/c1') RETURNING id",
+        )
+        .bind(agent)
+        .fetch_one(&pool)
+        .await?;
+        for (sess, kind) in [(script_sess, "script"), (check_sess, "check")] {
+            sqlx::query(
+                "INSERT INTO session_runs (session_id, agent_id, kind, status, prompt)
+                 VALUES ($1, $2, $3, 'queued', 'echo check')",
+            )
+            .bind(sess)
+            .bind(agent)
+            .bind(kind)
+            .execute(&pool)
+            .await?;
+        }
+
+        let kinds = vec!["script".to_string(), "check".to_string()];
+        assert!(!store.has_work(runner).await?);
+        assert!(store.claim_kinds(runner, &token("win-no-script"), &kinds).await?.is_none());
+
+        sqlx::query(
+            "UPDATE world_runners
+             SET capabilities = capabilities
+                 || '{\"script_schedules\": true, \"conditional_schedules\": true}'::jsonb
+             WHERE id = $1",
+        )
+        .bind(runner)
+        .execute(&pool)
+        .await?;
+        assert!(store.has_work(runner).await?);
+        let first = store.claim_kinds(runner, &token("win-yes-1"), &kinds).await?;
+        let second = store.claim_kinds(runner, &token("win-yes-2"), &kinds).await?;
+        assert!(first.is_some() && second.is_some());
+        Ok(())
+    }
 }

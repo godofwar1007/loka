@@ -89,6 +89,11 @@ pub fn check_home() -> std::io::Result<()> {
 }
 
 pub const SHORT_SOCKET_PATHS: bool = false;
+pub const SUPPORTS_TERMINALS: bool = false;
+pub const SUPPORTS_SCRIPT_SCHEDULES: bool = false;
+pub const SUPPORTS_CONDITIONAL_SCHEDULES: bool = false;
+pub const SUPPORTS_CHAT_SHELL: bool = false;
+pub const SHELLS_OFF_TEXT: &str = "Terminals do not work on Windows yet.";
 
 pub fn program_in(dir: &Path, name: &str) -> Option<PathBuf> {
     let is_exe = Path::new(name).extension().is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));

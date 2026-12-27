@@ -231,6 +231,7 @@ struct Api {
 #[derive(Default)]
 struct Asked {
     jobs: Mutex<Vec<Value>>,
+    polls: Mutex<Vec<Value>>,
     clear_caches: AtomicBool,
     new_rules: AtomicBool,
     finished: Mutex<Vec<(String, Value)>>,
@@ -239,6 +240,7 @@ struct Asked {
 impl Asked {
     fn answer(&self, path: &str, body: &Value) -> Value {
         if path.ends_with("/poll") {
+            self.polls.lock().unwrap().push(body.clone());
             let mut jobs = self.jobs.lock().unwrap();
             let kinds = body["kinds"].as_array().cloned().unwrap_or_default();
             let next = jobs.iter().position(|job| kinds.contains(&job["kind"]));
@@ -401,6 +403,38 @@ fn nothing_is_left_behind(root: impl Fn(&Place) -> PathBuf) {
 #[test]
 fn a_server_left_running_and_build_output_are_cleaned_up_after_a_run() {
     nothing_is_left_behind(Place::root);
+}
+
+#[test]
+fn runner_heartbeat_reports_honest_capabilities_and_terminal_demand() {
+    let (api, place) = (Api::new(), Place::new());
+    let mut runner = place.runner(&api.address);
+    assert!(
+        wait_for(|| api.asked.polls.lock().unwrap().iter().any(|p| p.get("heartbeat").is_some_and(Value::is_object))),
+        "no heartbeat poll received:\n{}",
+        runner.text()
+    );
+    let poll = api
+        .asked
+        .polls
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|p| p.get("heartbeat").is_some_and(Value::is_object))
+        .unwrap()
+        .clone();
+    let caps = &poll["heartbeat"]["capabilities"];
+    let expected = !cfg!(windows);
+    assert_eq!(caps["terminal"].as_bool(), Some(expected), "{caps}");
+    assert_eq!(caps["script_schedules"].as_bool(), Some(expected), "{caps}");
+    assert_eq!(caps["conditional_schedules"].as_bool(), Some(expected), "{caps}");
+    assert_eq!(poll["terminal"].as_bool(), Some(expected), "{poll}");
+    assert_eq!(poll["views"].as_bool(), Some(true), "{poll}");
+    let kinds: Vec<&str> = poll["kinds"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(kinds.contains(&"script"), expected, "{poll}");
+    assert_eq!(kinds.contains(&"check"), expected, "{poll}");
+    assert_eq!(runner.ask("stop").unwrap()["state"], "running");
+    assert!(runner.ends().success(), "{}", runner.text());
 }
 
 struct Leftover(u32);
