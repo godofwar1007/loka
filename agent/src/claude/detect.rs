@@ -8,7 +8,7 @@ use anyhow::Result;
 use loka_shared::platform::{npm_script_in, program_in};
 use tracing::{info, warn};
 
-const NOT_FOUND: &str = "Claude Code is not installed on this device, or Loka cannot find the claude command. Install it (curl -fsSL https://claude.ai/install.sh | bash) or put it on the PATH, then restart the Loka app or runner.";
+const NOT_FOUND: &str = loka_shared::platform::CLAUDE_NOT_FOUND;
 const NATIVE_NEEDED: &str = "Claude Code was found on this device only as an npm install (claude.cmd), and Loka on Windows needs the native install. Run irm https://claude.ai/install.ps1 | iex in PowerShell, then restart the Loka app or runner.";
 
 const REQUIRED_FLAGS: &[&str] = &["--tools", "--setting-sources", "--strict-mcp-config", "--fork-session", "--system-prompt", "--output-format"];
@@ -920,5 +920,17 @@ mod tests {
         std::fs::set_permissions(newest.join("claude"), std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(locate_with(&env).unwrap().0, home.join(".nvm/versions/node/v18.20.1/bin/claude"));
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn not_found_text_names_the_install_command_for_this_platform() {
+        if cfg!(windows) {
+            assert!(NOT_FOUND.contains("irm https://claude.ai/install.ps1 | iex"), "{NOT_FOUND}");
+            assert!(NOT_FOUND.contains("PowerShell"), "{NOT_FOUND}");
+            assert!(!NOT_FOUND.contains("install.sh"), "{NOT_FOUND}");
+        } else {
+            assert!(NOT_FOUND.contains("curl -fsSL https://claude.ai/install.sh | bash"), "{NOT_FOUND}");
+            assert!(!NOT_FOUND.contains("install.ps1"), "{NOT_FOUND}");
+        }
     }
 }

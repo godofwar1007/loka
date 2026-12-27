@@ -94,6 +94,8 @@ pub const SUPPORTS_SCRIPT_SCHEDULES: bool = false;
 pub const SUPPORTS_CONDITIONAL_SCHEDULES: bool = false;
 pub const SUPPORTS_CHAT_SHELL: bool = false;
 pub const SHELLS_OFF_TEXT: &str = "Terminals do not work on Windows yet.";
+pub const CLAUDE_NOT_FOUND: &str = "Claude Code is not installed on this device, or Loka cannot find the claude command. Install it in PowerShell (irm https://claude.ai/install.ps1 | iex) or put it on the PATH, then restart the Loka app or runner.";
+pub const CLAUDE_PREFLIGHT_HINT: &str = "install Claude Code in PowerShell (irm https://claude.ai/install.ps1 | iex) and sign in with `claude` (or set CLAUDE_CODE_OAUTH_TOKEN)";
 
 pub fn program_in(dir: &Path, name: &str) -> Option<PathBuf> {
     let is_exe = Path::new(name).extension().is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));

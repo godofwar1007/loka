@@ -64,7 +64,7 @@ impl CliRuntimeAdapter for ClaudeAdapter {
             bin: "claude",
             args: &["--version"],
             is_login_probe: false,
-            hint: "install Claude Code (curl -fsSL https://claude.ai/install.sh | bash) and sign in with `claude` (or set CLAUDE_CODE_OAUTH_TOKEN)",
+            hint: loka_shared::platform::CLAUDE_PREFLIGHT_HINT,
         }
     }
 
@@ -245,5 +245,23 @@ impl CliRuntimeAdapter for ClaudeAdapter {
         lines: &[String],
     ) -> (Vec<super::StreamEvent>, Option<String>, super::Usage) {
         crate::claude::parse_contract_stream(lines)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_hint_names_the_install_command_for_this_platform() {
+        let hint = ADAPTER.preflight().hint;
+        if cfg!(windows) {
+            assert!(hint.contains("irm https://claude.ai/install.ps1 | iex"), "{hint}");
+            assert!(hint.contains("PowerShell"), "{hint}");
+            assert!(!hint.contains("install.sh"), "{hint}");
+        } else {
+            assert!(hint.contains("curl -fsSL https://claude.ai/install.sh | bash"), "{hint}");
+            assert!(!hint.contains("install.ps1"), "{hint}");
+        }
     }
 }

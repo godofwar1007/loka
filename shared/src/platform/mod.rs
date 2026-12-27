@@ -7,6 +7,8 @@ mod windows;
 
 #[cfg(unix)]
 pub use unix::{
+    CLAUDE_NOT_FOUND,
+    CLAUDE_PREFLIGHT_HINT,
     HOME_VAR,
     HOST_ENV,
     RESERVED_ENV,
@@ -56,6 +58,8 @@ pub use unix::{
 pub use windows::{StopSignals, is_same_file};
 #[cfg(windows)]
 pub use windows::{
+    CLAUDE_NOT_FOUND,
+    CLAUDE_PREFLIGHT_HINT,
     HOME_VAR,
     HOST_ENV,
     RESERVED_ENV,
