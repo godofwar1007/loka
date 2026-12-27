@@ -239,7 +239,7 @@ pub(crate) async fn writable_roots(dir: &Path, extra: &[PathBuf]) -> Vec<PathBuf
         roots.extend(owner_cache_roots(loka_shared::platform::home_dir().filter(|home| !home.is_empty()).map(PathBuf::from).as_deref()));
     }
     let homes: Vec<PathBuf> = env_dir("CODEX_HOME").into_iter().collect();
-    roots.retain(|root| homes.iter().all(|home| !home.starts_with(root) && !root.starts_with(home)));
+    roots.retain(|root| away_from(root, &homes));
     let mut deduped = Vec::new();
     for root in roots {
         if !deduped.contains(&root) {
@@ -247,6 +247,16 @@ pub(crate) async fn writable_roots(dir: &Path, extra: &[PathBuf]) -> Vec<PathBuf
         }
     }
     deduped
+}
+
+fn away_from(root: &Path, homes: &[PathBuf]) -> bool {
+    let forms = |path: &Path| {
+        let mut forms = loka_shared::platform::path_aliases(path);
+        forms.push(path.to_path_buf());
+        forms
+    };
+    let roots = forms(root);
+    homes.iter().flat_map(|home| forms(home)).all(|home| roots.iter().all(|root| !home.starts_with(root) && !root.starts_with(&home)))
 }
 
 fn owner_cache_roots(home: Option<&Path>) -> Vec<PathBuf> {
@@ -620,6 +630,8 @@ fn trust_roots(working_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
             .and_then(|gitdir| gitdir.ancestors().nth(3).map(|repo| repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf())));
         roots.extend(main_repo);
     }
+    let normal: Vec<_> = roots.iter().cloned().map(loka_shared::platform::normal_path).filter(|root| !roots.iter().any(|known| known.as_os_str() == root.as_os_str())).collect();
+    roots.extend(normal);
     roots
 }
 
@@ -1146,6 +1158,26 @@ mod tests {
     }
 
     #[test]
+    fn the_codex_home_is_never_writable_in_any_form() {
+        let base = std::env::temp_dir().join(format!("loka-codex-away-{}", uuid::Uuid::new_v4()));
+        let (home, work) = (base.join("codex"), base.join("work"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let homes = [home.clone()];
+        for near in [home.clone(), home.join("sessions"), base.clone()] {
+            assert!(!super::away_from(&near, &homes), "{}", near.display());
+        }
+        if cfg!(windows) {
+            for near in [&home, &base] {
+                let long = near.canonicalize().unwrap();
+                assert!(!super::away_from(&long, &homes), "{}", long.display());
+            }
+        }
+        assert!(super::away_from(&work, &homes) && super::away_from(&work.canonicalize().unwrap(), &homes));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn switches_off_only_host_servers_codex_will_load() {
         let root = std::env::temp_dir().join(format!("loka-codex-host-{}", uuid::Uuid::new_v4()));
         let (home, project) = (root.join("home"), root.join("project"));
@@ -1158,12 +1190,14 @@ mod tests {
         assert_eq!(names(Some(&home)), ["ghar"], "an untrusted project config is ignored by codex");
         assert!(names(None).is_empty(), "no codex home, nothing is loaded");
         let real = project.canonicalize().unwrap();
-        std::fs::write(
-            home.join("config.toml"),
-            format!("[mcp_servers.ghar]\nurl = \"https://y\"\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n", real.display()),
-        )
-        .unwrap();
-        assert_eq!(names(Some(&home)), ["context7", "ghar"], "a trusted project config is loaded by codex");
+        for real in [real.clone(), loka_shared::platform::normal_path(real)] {
+            std::fs::write(
+                home.join("config.toml"),
+                format!("[mcp_servers.ghar]\nurl = \"https://y\"\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n", real.display()),
+            )
+            .unwrap();
+            assert_eq!(names(Some(&home)), ["context7", "ghar"], "a trusted project config is loaded by codex");
+        }
         let main_repo = root.join("main");
         let worktree = main_repo.join(".git").join("worktrees").join("quest");
         let quest = root.join("quest");
@@ -1173,12 +1207,11 @@ mod tests {
         std::fs::write(quest.join(".codex").join("config.toml"), "[mcp_servers.context7]\nurl = \"https://x\"\n").unwrap();
         let in_quest = || super::loaded_host_mcp_names(Some(&home), &quest).into_iter().collect::<Vec<_>>();
         assert_eq!(in_quest(), ["ghar"]);
-        std::fs::write(
-            home.join("config.toml"),
-            format!("[projects.\"{}\"]\ntrust_level = \"trusted\"\n", main_repo.canonicalize().unwrap().display()),
-        )
-        .unwrap();
-        assert_eq!(in_quest(), ["context7"], "trusting the main checkout trusts its worktrees");
+        let main_repo = main_repo.canonicalize().unwrap();
+        for main_repo in [main_repo.clone(), loka_shared::platform::normal_path(main_repo)] {
+            std::fs::write(home.join("config.toml"), format!("[projects.\"{}\"]\ntrust_level = \"trusted\"\n", main_repo.display())).unwrap();
+            assert_eq!(in_quest(), ["context7"], "trusting the main checkout trusts its worktrees");
+        }
         let mut cmd = tokio::process::Command::new("true");
         cmd.env("CODEX_HOME", &home);
         assert_eq!(super::child_codex_home(&cmd), Some(home.clone()));

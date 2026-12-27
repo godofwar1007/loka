@@ -66,7 +66,7 @@ fn resolve_working_dir(cwd: Option<&str>, workspaces_root: Option<&Path>) -> Res
         .canonicalize()
         .map_err(|err| format!("could not resolve workspace root {}: {err}", root.display()))?;
     let Some(raw) = cwd else {
-        return Ok(canonical_root);
+        return Ok(loka_shared::platform::normal_path(canonical_root));
     };
     let path = Path::new(raw);
     if path.components().any(|c| matches!(c, Component::ParentDir | Component::Prefix(_))) {
@@ -86,7 +86,7 @@ fn resolve_working_dir(cwd: Option<&str>, workspaces_root: Option<&Path>) -> Res
     if !canonical.starts_with(&canonical_root) {
         return Err(format!("working directory {raw} must stay inside the workspace"));
     }
-    Ok(canonical)
+    Ok(loka_shared::platform::normal_path(canonical))
 }
 
 fn filter_script_env(granted_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -364,10 +364,29 @@ mod tests {
             previous_hash: None,
         };
         let (_, resolved_fresh, _) = prepare_command(&omitted_cwd_job, Some(&fresh_root), &BTreeMap::new()).unwrap();
-        assert_eq!(resolved_fresh, fresh_root.canonicalize().unwrap());
+        assert_eq!(resolved_fresh, loka_shared::platform::normal_path(fresh_root.canonicalize().unwrap()));
         let _ = std::fs::remove_dir_all(&base);
         if let Some(temp) = crate::cli::private_temp_dir(&repo_dir) {
             let _ = std::fs::remove_dir_all(temp);
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn a_script_works_in_the_normal_form_of_a_folder_inside_the_workspaces() {
+        let base = std::env::temp_dir().join(format!("loka-script-dir-{}", uuid::Uuid::new_v4().simple()));
+        let root = base.join("workspaces");
+        std::fs::create_dir_all(root.join("tasks")).unwrap();
+        let normal = |path: &Path| loka_shared::platform::normal_path(path.canonicalize().unwrap());
+        let resolve = |cwd: Option<&str>| resolve_working_dir(cwd, Some(&root));
+        assert_eq!(resolve(None).unwrap().as_os_str(), normal(&root).as_os_str());
+        assert_eq!(resolve(Some("tasks")).unwrap().as_os_str(), normal(&root.join("tasks")).as_os_str());
+        assert!(!normal(&root).to_string_lossy().starts_with(r"\\?\"));
+        assert!(resolve(Some("..")).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -1,6 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::Duration;
@@ -110,6 +111,31 @@ fn plain_path(path: &Path) -> Option<PathBuf> {
     }
     plain.push('\\');
     Some(PathBuf::from(plain).join(parts.as_path()))
+}
+
+const LONGEST_WORKING_DIR: usize = 258;
+
+fn is_changed_in_short_form(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    if name.ends_with(['.', ' ']) {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let port = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || port.is_some_and(|number| matches!(number, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+}
+
+pub fn normal_path(path: PathBuf) -> PathBuf {
+    let is_long_drive_path =
+        matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_)));
+    if !is_long_drive_path || path.components().any(|part| matches!(part, Component::Normal(name) if is_changed_in_short_form(name))) {
+        return path;
+    }
+    match plain_path(&path) {
+        Some(short) if short.as_os_str().encode_wide().count() <= LONGEST_WORKING_DIR && is_same_file(&path, &short).unwrap_or(false) => short,
+        _ => path,
+    }
 }
 
 fn short_name(path: &Path) -> Option<PathBuf> {
@@ -672,8 +698,6 @@ pub fn create_dir_with_private_acl(dir: &Path) -> std::io::Result<()> {
 }
 
 fn keep_dir_private(dir: &Path, wanted: &LocalAllocGuard) -> std::io::Result<()> {
-    use std::os::windows::fs::OpenOptionsExt;
-
     let refused = |reason: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{} {reason}", dir.display()));
     let folder = std::fs::OpenOptions::new()
         .access_mode(READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)
@@ -711,8 +735,6 @@ pub fn git_credentials_dir() -> std::io::Result<PathBuf> {
 }
 
 pub fn is_own_folder(dir: &Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt;
-
     let checked = || {
         let folder = std::fs::OpenOptions::new()
             .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
@@ -732,7 +754,8 @@ pub(crate) fn is_our_owner(owner: &str, us: &str, elevated: bool) -> bool {
 }
 
 pub fn is_same_file(one: &Path, other: &Path) -> std::io::Result<bool> {
-    let (one, other) = (std::fs::File::open(one)?, std::fs::File::open(other)?);
+    let open = |path: &Path| std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path);
+    let (one, other) = (open(one)?, open(other)?);
     Ok(file_identity(&one)? == file_identity(&other)?)
 }
 
@@ -889,8 +912,6 @@ fn dacl_sddl_from_descriptor(descriptor: PSECURITY_DESCRIPTOR) -> std::io::Resul
 
 #[cfg(test)]
 pub(crate) fn file_dacl_sddl(path: &Path) -> std::io::Result<String> {
-    use std::os::windows::fs::OpenOptionsExt;
-
     let canonical = std::fs::canonicalize(path)?;
     let file = std::fs::OpenOptions::new().access_mode(READ_CONTROL).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&canonical)?;
     handle_dacl_sddl(&file)

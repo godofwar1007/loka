@@ -460,7 +460,7 @@ mod tests {
         let owned = crate::cli::private_temp_root().join(crate::cli::quest_temp_name(quest));
         std::fs::create_dir_all(&owned).unwrap();
         let temp = run_temp(Path::new(&format!("/r/workspaces/tasks/{quest}/world"))).unwrap();
-        assert_eq!(temp.0, std::fs::canonicalize(&owned).unwrap());
+        assert_eq!(temp.0, loka_shared::platform::normal_path(std::fs::canonicalize(&owned).unwrap()));
         drop(temp);
         assert!(owned.is_dir());
         let _ = std::fs::remove_dir_all(&owned);
@@ -469,7 +469,7 @@ mod tests {
         let owned = crate::cli::private_temp_root().join(crate::cli::session_temp_name(session));
         std::fs::create_dir_all(&owned).unwrap();
         let temp = crate::cli::SESSION_TEMP.sync_scope(session, || run_temp(Path::new("/Users/a/Projects/app"))).unwrap();
-        assert_eq!(temp.0, std::fs::canonicalize(&owned).unwrap());
+        assert_eq!(temp.0, loka_shared::platform::normal_path(std::fs::canonicalize(&owned).unwrap()));
         drop(temp);
         assert!(owned.is_dir());
         let _ = std::fs::remove_dir_all(&owned);

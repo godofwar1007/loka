@@ -26,6 +26,7 @@ pub use unix::{
     is_own_folder,
     is_private_owner_file,
     login_shell,
+    normal_path,
     npm_script_in,
     open_files,
     own_env,
@@ -62,6 +63,7 @@ pub use windows::{
     is_own_folder,
     is_private_owner_file,
     login_shell,
+    normal_path,
     npm_script_in,
     open_files,
     own_env,
@@ -103,6 +105,68 @@ mod tests {
             assert_eq!(npm_script_in(Path::new(unsafe_dir), "claude"), None, "{unsafe_dir}");
         }
         assert_eq!(program_in(bin, "C:claude"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_normal_path_is_the_path_itself() {
+        for path in ["/usr/bin", "bin", "", "/a/b. ", r"\\?\C:\Users"] {
+            assert_eq!(normal_path(path.into()), Path::new(path));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_normal_path_is_short_only_when_it_leads_to_the_same_folder() {
+        let base = std::env::temp_dir().join(format!("loka-normal-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir(&base).unwrap();
+        let long = std::fs::canonicalize(&base).unwrap();
+        assert!(long.to_string_lossy().starts_with(r"\\?\"), "{}", long.display());
+        let plain = |path: &Path| std::path::PathBuf::from(path.to_string_lossy().trim_start_matches(r"\\?\"));
+        let make = |name: &str| {
+            let dir = long.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            dir
+        };
+
+        for name in ["my folder", "Größe 日本", "console", "dot"] {
+            let dir = make(name);
+            assert_eq!(normal_path(dir.clone()).as_os_str(), plain(&dir).as_os_str(), "{name}");
+        }
+        assert_eq!(normal_path(plain(&long)).as_os_str(), plain(&long).as_os_str());
+        let file = long.join("a file.txt");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(normal_path(file.clone()).as_os_str(), plain(&file).as_os_str());
+
+        for name in ["dot.", "dot ", "alone.", "nul", "AUX", "com1.txt"] {
+            let dir = make(name);
+            assert_eq!(normal_path(dir.clone()).as_os_str(), dir.as_os_str(), "{name}");
+            let inside = dir.join("inside");
+            std::fs::create_dir(&inside).unwrap();
+            assert_eq!(normal_path(inside.clone()).as_os_str(), inside.as_os_str(), "{name}");
+        }
+        let units = |path: &Path| std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).count();
+        let mut deep = long.clone();
+        while units(&deep) < 200 {
+            deep.push("d".repeat(20));
+        }
+        let fill = |length: usize| deep.join("e".repeat(length - units(&plain(&deep)) - 1));
+        let (fits, too_long) = (fill(258), fill(259));
+        std::fs::create_dir_all(&fits).unwrap();
+        std::fs::create_dir_all(&too_long).unwrap();
+        assert_eq!(units(&normal_path(fits.clone())), 258);
+        assert_eq!(normal_path(too_long.clone()).as_os_str(), too_long.as_os_str());
+
+        for elsewhere in [long.join("missing"), r"\\?\UNC\server\share\folder".into(), r"\\.\pipe\loka".into(), "folder".into()] {
+            assert_eq!(normal_path(elsewhere.clone()).as_os_str(), elsewhere.as_os_str());
+        }
+        let share = std::path::PathBuf::from(long.to_string_lossy().replacen(r"\\?\", r"\\?\UNC\localhost\", 1).replacen(':', "$", 1));
+        if share.is_dir() {
+            assert_eq!(normal_path(share.clone()).as_os_str(), share.as_os_str());
+        } else {
+            eprintln!("skipped: {} cannot be opened", share.display());
+        }
+        std::fs::remove_dir_all(&long).unwrap();
     }
 
     #[test]

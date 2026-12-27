@@ -15,7 +15,7 @@ pub(crate) fn data_dir() -> Option<PathBuf> {
 }
 
 fn workspace_key(working_dir: &Path) -> String {
-    let dir = std::fs::canonicalize(working_dir).unwrap_or_else(|_| working_dir.to_path_buf());
+    let dir = crate::cli::real_dir(working_dir);
     hex(&Md5::digest(dir.to_string_lossy().as_bytes()))
 }
 
@@ -123,7 +123,7 @@ pub(crate) async fn from_acp(id: &str, working_dir: &Path) -> Result<()> {
     let chat = root.join("chats").join(workspace_key(working_dir)).join(id);
     copy_store(&acp, &chat).await?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or_default();
-    let cwd = std::fs::canonicalize(working_dir).unwrap_or_else(|_| working_dir.to_path_buf());
+    let cwd = crate::cli::real_dir(working_dir);
     let meta = serde_json::json!({ "schemaVersion": 1, "createdAtMs": now, "hasConversation": true, "updatedAtMs": now, "cwd": cwd.display().to_string() });
     tokio::fs::write(chat.join("meta.json"), meta.to_string()).await?;
     Ok(())
@@ -179,7 +179,7 @@ pub(crate) async fn branch(source: &str, working_dir: &Path, at: Option<&str>) -
         let meta_file = to.join("meta.json");
         if let Ok(text) = tokio::fs::read(&meta_file).await {
             if let Ok(mut file_meta) = serde_json::from_slice::<Value>(&text) {
-                let cwd = std::fs::canonicalize(working_dir).unwrap_or_else(|_| working_dir.to_path_buf());
+                let cwd = crate::cli::real_dir(working_dir);
                 file_meta["cwd"] = Value::String(cwd.display().to_string());
                 tokio::fs::write(&meta_file, file_meta.to_string()).await?;
             }
@@ -240,7 +240,7 @@ mod tests {
         let copied = find(&base, &id).unwrap();
         assert!(copied.starts_with(base.join("chats").join(workspace_key(&work))));
         let file: Value = serde_json::from_slice(&std::fs::read(copied.join("meta.json")).unwrap()).unwrap();
-        assert_eq!(file["cwd"], std::fs::canonicalize(&work).unwrap().display().to_string());
+        assert_eq!(file["cwd"], loka_shared::platform::normal_path(std::fs::canonicalize(&work).unwrap()).display().to_string());
         set_mode(&id, "default").await.unwrap();
         let mode_of = |dir: PathBuf| async move {
             let mut conn = open(&dir).await.unwrap();

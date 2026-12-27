@@ -4600,7 +4600,7 @@ async fn repository_path(root: &Path, repo: &str) -> Result<PathBuf> {
         .and_then(|value| serde_json::from_str::<BTreeMap<String, String>>(&value).ok())
         .unwrap_or_default();
     if let Some(path) = mappings.get(repo) {
-        let path = tokio::fs::canonicalize(path).await?;
+        let path = loka_shared::platform::normal_path(tokio::fs::canonicalize(path).await?);
         ensure_git_repo(&path).await?;
         return Ok(path);
     }
@@ -5060,7 +5060,7 @@ async fn secure_create_dir(root: &Path, relative: &Path, for_job: bool) -> Resul
             bail!("runner path escapes its root");
         }
     }
-    Ok(current)
+    Ok(loka_shared::platform::normal_path(current))
 }
 
 fn validated_relative_or_empty(path: &Path) -> Result<&Path> {
@@ -5083,7 +5083,7 @@ async fn canonical_contained(root: &Path, target: &Path) -> Result<PathBuf> {
     if !target.starts_with(root) {
         bail!("workspace path escapes runner root");
     }
-    Ok(target)
+    Ok(loka_shared::platform::normal_path(target))
 }
 
 fn with_shells(mut capabilities: Value, shells_on: bool) -> Value {
@@ -5200,7 +5200,7 @@ fn shared_folder(root: &Path, key: &str) -> Result<PathBuf> {
     if path.starts_with(&runner) || runner.starts_with(&path) {
         bail!("the runner's own folder cannot be shared");
     }
-    Ok(path)
+    Ok(loka_shared::platform::normal_path(path))
 }
 
 fn compose_project_name(workspace_key: &str) -> String {
@@ -5841,7 +5841,7 @@ mod tests {
         }];
         let (paths, note) = materialize_files(&root, &job).await.unwrap();
         let note = note.unwrap();
-        let path = std::fs::canonicalize(&root).unwrap().join("uploads").join(job.run_id.to_string()).join(&name);
+        let path = loka_shared::platform::normal_path(std::fs::canonicalize(&root).unwrap()).join("uploads").join(job.run_id.to_string()).join(&name);
         assert_eq!(paths, vec![path.clone()]);
         assert_eq!(std::fs::read(&path).unwrap(), audio);
         assert!(note.contains(&format!("- {} (audio/x-m4a)", path.display())), "{note}");
@@ -6464,6 +6464,59 @@ providers:
         for kind in [loka_shared::pr_actions::KIND, loka_shared::script_schedules::KIND, loka_shared::conditional_schedules::CHECK_RUN_KIND, "publish"] {
             assert!(!runs_an_agent(kind), "{kind}");
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn programs_see_the_quest_folder_they_were_started_in() {
+        let base = std::env::temp_dir().join(format!("loka quest dir {}", Uuid::new_v4().simple()));
+        let root = base.join("runner");
+        let (shared, repo) = (base.join("shared folder"), base.join("repo"));
+        for dir in [&root.join("workspaces"), &shared, &repo] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let mut job = quest_job("task");
+        job.workspace.key = format!("tasks/{}/world", Uuid::new_v4());
+        let quest = prepare_workspace(&root, &job.workspace).await.unwrap();
+        let workspaces = root.join("workspaces");
+        let again = canonical_contained(&workspaces, &workspaces.join(&job.workspace.key)).await.unwrap();
+        assert_eq!(quest.as_os_str(), again.as_os_str());
+        assert!(canonical_contained(&workspaces, &shared).await.is_err(), "a folder outside the root is still refused");
+        assert!(canonical_contained(&loka_shared::platform::normal_path(workspaces.canonicalize().unwrap()), &quest).await.is_ok());
+
+        let id = Uuid::new_v4();
+        std::fs::write(root.join(FOLDERS_FILE), json!([{ "id": id, "path": shared, "name": "shared" }]).to_string()).unwrap();
+        let direct = shared_folder(&root, &format!("{}{id}", loka_shared::world::DIRECT_PREFIX)).unwrap();
+
+        assert!(cli::job_std_command("git").args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
+        std::env::set_var("WORLD_RUNNER_REPOSITORIES", json!({ "o/mapped": repo }).to_string());
+        let mapped = repository_path(&root, "o/mapped").await;
+        std::env::remove_var("WORLD_RUNNER_REPOSITORIES");
+
+        let bash = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"Git\bin\bash.exe");
+        for dir in [quest, direct, mapped.unwrap()] {
+            std::fs::write(dir.join("package.json"), r#"{"name":"quest","version":"1.0.0","scripts":{"where":"cd"}}"#).unwrap();
+            let runs: [(&Path, &[&str]); 4] = [
+                (Path::new("cmd.exe"), &["/d", "/c", "cd"]),
+                (Path::new("npm.cmd"), &["run", "where"]),
+                (Path::new("cmd.exe"), &["/d", "/c", "npm run where"]),
+                (bash.as_path(), &["-c", "npm run where"]),
+            ];
+            for (program, args) in runs {
+                let ran = std::process::Command::new(program).args(args).current_dir(&dir).env("npm_config_update_notifier", "false").output();
+                let out = match ran {
+                    Ok(out) => out,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound && program != Path::new("cmd.exe") => {
+                        eprintln!("skipped: {} is not installed", program.display());
+                        continue;
+                    }
+                    Err(error) => panic!("{}: {error}", program.display()),
+                };
+                let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                assert!(said.lines().any(|line| line.trim() == dir.to_string_lossy()), "{} {args:?} in {}: {said}", program.display(), dir.display());
+            }
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[cfg(windows)]

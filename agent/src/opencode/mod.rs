@@ -312,7 +312,7 @@ fn fresh_id(old: &str, ids: &mut std::collections::HashMap<String, String>) -> S
 }
 
 async fn project_of(dir: &Path) -> (String, String) {
-    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let canonical = crate::cli::real_dir(dir);
     let git = |args: &'static [&'static str]| {
         let mut cmd = job_command("git");
         cmd.arg("-C").arg(&canonical).args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -382,7 +382,7 @@ async fn branch(opts: &CliOptions<'_>, config: Option<&Path>, sid: &str, keep_th
     let text = String::from_utf8_lossy(&out.stdout);
     let json = text.find('{').map(|at| &text[at..]).context("opencode export printed no session")?;
     let exported: serde_json::Value = serde_json::from_str(json).context("opencode export is not JSON")?;
-    let directory = std::fs::canonicalize(opts.working_dir).unwrap_or_else(|_| opts.working_dir.to_path_buf());
+    let directory = crate::cli::real_dir(opts.working_dir);
     let (project, path) = project_of(&directory).await;
     let (session, rewritten) = rewrite_export(exported, &directory, &project, &path, keep_through)?;
     let root = crate::cli::secret_temp_dir().context("Failed to open the folder for opencode runs")?.join(format!("loka-opencode-branch-{}", uuid::Uuid::new_v4().simple()));
@@ -631,6 +631,19 @@ async fn run_inner(opts: &CliOptions<'_>, config: Option<&Path>) -> Result<CliRe
 #[cfg(test)]
 mod tests {
     use super::{opencode_mcp, rewrite_export, Turn};
+
+    #[tokio::test]
+    async fn a_project_folder_is_named_from_the_top_of_its_repo() {
+        let repo = std::env::temp_dir().join(format!("opencode-project-{}", uuid::Uuid::new_v4().simple()));
+        let inside = repo.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        for args in [&["init", "-q"][..], &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "--no-gpg-sign", "--allow-empty", "-m", "first"][..]] {
+            assert!(crate::cli::job_std_command("git").args(args).current_dir(&repo).status().unwrap().success());
+        }
+        let (project, path) = super::project_of(&inside).await;
+        assert_eq!((project.len(), path.as_str()), (40, "inside"));
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
 
     #[tokio::test]
     #[ignore]

@@ -598,7 +598,7 @@ pub async fn prepare_detached_review_worktree(
             author_worktree.join(parsed)
         }
     };
-    let common_real = tokio::fs::canonicalize(&common_path).await.unwrap_or(common_path);
+    let common_real = tokio::fs::canonicalize(&common_path).await.map(loka_shared::platform::normal_path).unwrap_or(common_path);
     let repo_path = common_real
         .parent()
         .filter(|parent| parent.join(".git").exists())
@@ -632,6 +632,7 @@ pub async fn prepare_detached_review_worktree(
     }
     let canonical = tokio::fs::canonicalize(review_path)
         .await
+        .map(loka_shared::platform::normal_path)
         .unwrap_or_else(|_| review_path.to_path_buf());
     info!(
         review_worktree = %canonical.display(),
@@ -3997,6 +3998,9 @@ mod tests {
             .await?
             .expect("clean git quest gets detached review worktree at HEAD");
         assert_eq!(clean_detached.head_sha, base_head);
+        let normal = |path: &Path| loka_shared::platform::normal_path(path.canonicalize().unwrap());
+        assert_eq!(clean_detached.path.as_os_str(), normal(&review).as_os_str());
+        assert_eq!(clean_detached.repo_path.as_os_str(), normal(&repo.0).as_os_str());
         clean_detached.cleanup().await;
 
         tokio::fs::write(author.join("committed.txt"), "uncommitted-v2\n").await?;

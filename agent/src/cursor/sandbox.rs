@@ -45,7 +45,7 @@ pub(crate) fn run_temp(working_dir: &Path) -> std::io::Result<RunTemp> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(&dir)?;
-    let dir = RunTemp(std::fs::canonicalize(&dir)?, false);
+    let dir = RunTemp(loka_shared::platform::normal_path(std::fs::canonicalize(&dir)?), false);
     crate::cli::give_to_job_user(&dir.0)?;
     Ok(dir)
 }
@@ -210,13 +210,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_run_outside_a_quest_gets_its_own_folder_in_the_normal_form() {
+        let temp = run_temp(Path::new("/somewhere/else")).unwrap();
+        assert!(!temp.1 && temp.0.is_dir());
+        assert_eq!(temp.0.as_os_str(), loka_shared::platform::normal_path(std::fs::canonicalize(&temp.0).unwrap()).as_os_str());
+    }
+
+    #[test]
     fn cursor_runs_keep_the_quest_or_session_folder_and_never_delete_it() {
         let quest = uuid::Uuid::new_v4();
         let owned = crate::cli::private_temp_root().join(crate::cli::quest_temp_name(quest));
         std::fs::create_dir_all(&owned).unwrap();
         let cwd = PathBuf::from(format!("/r/workspaces/tasks/{quest}/world"));
         let temp = run_temp(&cwd).unwrap();
-        assert_eq!(temp.0, std::fs::canonicalize(&owned).unwrap());
+        assert_eq!(temp.0, loka_shared::platform::normal_path(std::fs::canonicalize(&owned).unwrap()));
         let listed = policy(
             Mode::Auto,
             &cwd,
@@ -233,7 +240,7 @@ mod tests {
         let owned = crate::cli::private_temp_root().join(crate::cli::session_temp_name(session));
         std::fs::create_dir_all(&owned).unwrap();
         let temp = crate::cli::SESSION_TEMP.sync_scope(session, || run_temp(Path::new("/Users/a/Projects/app"))).unwrap();
-        assert_eq!(temp.0, std::fs::canonicalize(&owned).unwrap());
+        assert_eq!(temp.0, loka_shared::platform::normal_path(std::fs::canonicalize(&owned).unwrap()));
         drop(temp);
         assert!(owned.is_dir());
         let _ = std::fs::remove_dir_all(&owned);

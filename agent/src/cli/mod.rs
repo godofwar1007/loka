@@ -440,6 +440,10 @@ fn resolve_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+pub(crate) fn real_dir(dir: &Path) -> PathBuf {
+    std::fs::canonicalize(dir).map(loka_shared::platform::normal_path).unwrap_or_else(|_| dir.to_path_buf())
+}
+
 pub(crate) fn both_spellings(path: &Path) -> Vec<PathBuf> {
     let mut spellings = vec![path.to_path_buf()];
     let resolved = resolve_path(path);
@@ -623,7 +627,7 @@ pub(crate) fn prepare_quest_temp_dir(working_dir: &Path) -> std::io::Result<Opti
 }
 
 pub(crate) fn owned_temp_dir(working_dir: &Path) -> Option<PathBuf> {
-    std::fs::canonicalize(private_temp_dir(working_dir)?).ok()
+    std::fs::canonicalize(private_temp_dir(working_dir)?).ok().map(loka_shared::platform::normal_path)
 }
 
 fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -1933,7 +1937,7 @@ pub(crate) fn extra_readonly(environment: &BTreeMap<String, String>) -> Vec<Path
         return Vec::new();
     }
     match std::fs::canonicalize(&path) {
-        Ok(real) if real.is_dir() => vec![real],
+        Ok(real) if real.is_dir() => vec![loka_shared::platform::normal_path(real)],
         _ => Vec::new(),
     }
 }
@@ -1979,7 +1983,7 @@ pub(crate) fn confine_prior_quest_dir(
     {
         anyhow::bail!("prior quest mount overlaps the active quest workspace");
     }
-    Ok(Some(real_candidate))
+    Ok(Some(loka_shared::platform::normal_path(real_candidate)))
 }
 
 fn expand_candidate(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
@@ -2473,6 +2477,17 @@ mod environment_tests {
     }
 
     #[test]
+    fn a_real_dir_is_the_folder_itself_in_its_normal_form() {
+        let dir = std::env::temp_dir().join(format!("loka-real-{}", uuid::Uuid::new_v4().simple()));
+        assert_eq!(super::real_dir(&dir), dir, "a missing folder stays as it is");
+        std::fs::create_dir(&dir).unwrap();
+        let real = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(super::real_dir(&dir), loka_shared::platform::normal_path(real.clone()));
+        assert_eq!(super::real_dir(&dir).as_os_str() == real.as_os_str(), cfg!(unix));
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
     fn confine_prior_quest_dir_enforces_symlink_safety_and_read_only_sandbox_rules() {
         let root = std::env::temp_dir().join(format!("loka-prior-{}", uuid::Uuid::new_v4().simple()));
         let workspaces = root.join("workspaces");
@@ -2488,7 +2503,7 @@ mod environment_tests {
         let mounted = super::confine_prior_quest_dir(&workspaces, prior_id, &prior_dir, &current_dir)
             .unwrap()
             .expect("valid prior dir mounts");
-        assert_eq!(mounted, std::fs::canonicalize(&prior_dir).unwrap());
+        assert_eq!(mounted, loka_shared::platform::normal_path(std::fs::canonicalize(&prior_dir).unwrap()));
 
         let traversal = workspaces
             .join("tasks")
