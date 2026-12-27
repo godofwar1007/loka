@@ -2565,6 +2565,9 @@ async fn execute_job_inner(
     if !job.lean && job.command_rules.as_ref().is_some_and(|policy| crate::cmd_hub::rules_unenforced(&job.cli, policy)) {
         bail!(crate::cmd_hub::RULES_NOT_STARTED);
     }
+    if !job.lean && crate::claude::sandbox::refuses_work(crate::claude::sandbox::mode()) {
+        bail!(crate::claude::sandbox::WORK_NOT_STARTED);
+    }
     let room_answer = job.room_answer || loka_shared::world::room_answer_workspace_key(&job.workspace.key);
     let own_device = cfg!(target_os = "macos") && storage.is_none();
     let local_auth = crate::omp::local_auth_models(job, own_device, room_answer)?;

@@ -116,6 +116,12 @@ pub fn mode() -> Mode {
     parse_mode(std::env::var("WORLD_TASK_SANDBOX").ok().as_deref())
 }
 
+pub const WORK_NOT_STARTED: &str = "Loka has no sandbox on Windows yet, so this run did not start. Set WORLD_TASK_SANDBOX=off and restart the runner to let agents work with full access to your account.";
+
+pub fn refuses_work(mode: Mode) -> bool {
+    cfg!(not(unix)) && mode != Mode::Off
+}
+
 fn parse_mode(value: Option<&str>) -> Mode {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("off" | "false" | "0" | "none") => Mode::Off,
@@ -784,6 +790,16 @@ mod tests {
         assert_eq!(parse_mode(Some("OFF")), Mode::Off);
         assert_eq!(parse_mode(Some("strict")), Mode::Strict);
         assert_eq!(parse_mode(Some("whatever")), Mode::Auto);
+        for value in [None, Some("auto"), Some("strict"), Some("whatever")] {
+            assert_eq!(refuses_work(parse_mode(value)), cfg!(not(unix)), "{value:?}");
+        }
+        assert!(!refuses_work(parse_mode(Some("off"))));
+        #[cfg(windows)]
+        {
+            let end = loka_shared::run_causes::RunEnd { kind: "task", error: Some(WORK_NOT_STARTED), output: "", turns: 0, timed_out: false };
+            let reason = loka_shared::run_causes::diagnose(&end).reason;
+            assert!(reason.contains(WORK_NOT_STARTED), "the owner reads why and what to set: {reason}");
+        }
     }
 
     #[test]

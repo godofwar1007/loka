@@ -314,6 +314,11 @@ fn a_repo(place: &Place) -> PathBuf {
     repo
 }
 
+fn with_the_fake_cli(place: &Place, command: &mut Command) {
+    let paths = std::env::join_paths(std::iter::once(place.0.join("bin")).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    command.env("PATH", paths).env("WORLD_ENABLE_OPENCODE", "1").env("LOKA_PRIVATE_TEMP_ROOT", place.0.join("temp"));
+}
+
 fn quest(runner: uuid::Uuid, repo: Option<&str>, prompt: &str) -> Value {
     let id = uuid::Uuid::new_v4();
     let new = uuid::Uuid::new_v4;
@@ -341,16 +346,13 @@ fn nothing_is_left_behind(root: impl Fn(&Place) -> PathBuf) {
     let quests = [quest(id, None, &prompt), quest(id, Some("test/world"), &prompt)];
     let temps: Vec<PathBuf> = quests.iter().map(|quest| place.quest_temp(quest["task_id"].as_str().unwrap())).collect();
     api.asked.jobs.lock().unwrap().extend(quests.clone());
-    let paths = std::env::join_paths(std::iter::once(place.0.join("bin")).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
     std::fs::create_dir_all(place.root()).unwrap();
     let runner = place.runner_with(&api.address, id, |command| {
+        with_the_fake_cli(&place, command);
         command
-            .env("PATH", &paths)
             .env("WORLD_RUNNER_ROOT", root(&place))
             .env("WORLD_RUNNER_REPOSITORIES", json!({ "test/world": repo }).to_string())
-            .env("WORLD_ENABLE_OPENCODE", "1")
-            .env("WORLD_TASK_SANDBOX", "off")
-            .env("LOKA_PRIVATE_TEMP_ROOT", place.0.join("temp"));
+            .env("WORLD_TASK_SANDBOX", "off");
     });
     let mut left = Vec::new();
     for (quest, temp) in quests.iter().zip(&temps) {
@@ -398,6 +400,42 @@ impl Drop for Leftover {
 #[cfg(windows)]
 mod windows {
     use super::*;
+
+    #[test]
+    fn no_cli_works_without_a_sandbox_unless_the_owner_switched_it_off() {
+        let (api, place) = (Api::new(), Place::new());
+        fake_opencode(&place.0.join("bin"));
+        for mode in [None, Some("auto"), Some("strict")] {
+            let id = uuid::Uuid::new_v4();
+            let mut jobs: Vec<Value> = ["claude", "codex", "cursor", "omp", "opencode"]
+                .iter()
+                .map(|cli| {
+                    let mut job = quest(id, None, "work");
+                    job["cli"] = json!(cli);
+                    job
+                })
+                .collect();
+            let mut chat = quest(id, None, "talk");
+            (chat["kind"], chat["lean"]) = (json!("turn"), json!(true));
+            jobs.push(chat);
+            api.asked.jobs.lock().unwrap().extend(jobs.clone());
+            let runner = place.runner_with(&api.address, id, |command| {
+                with_the_fake_cli(&place, command);
+                if let Some(mode) = mode {
+                    command.env("WORLD_TASK_SANDBOX", mode);
+                }
+            });
+            for job in &jobs {
+                let lease = job["lease_id"].as_str().unwrap();
+                assert!(wait_for(|| api.result_of(lease).is_some()), "{job}\n{}", runner.text());
+                let error = api.result_of(lease).unwrap()["error"].as_str().unwrap_or_default().to_string();
+                let refused = error.contains("no sandbox on Windows") && error.contains("WORLD_TASK_SANDBOX=off");
+                assert_eq!(refused, job["lean"] == false, "{mode:?} {}: {error}", job["cli"]);
+                let folder = place.root().join("workspaces").join(job["workspace"]["key"].as_str().unwrap());
+                assert_eq!(folder.exists(), !refused, "refused before anything was prepared");
+            }
+        }
+    }
 
     #[test]
     fn leftovers_are_cleaned_up_when_the_runner_folder_is_written_in_another_case() {
