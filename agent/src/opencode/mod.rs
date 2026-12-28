@@ -374,6 +374,22 @@ fn rewrite_export(mut export: serde_json::Value, directory: &Path, project: &str
     Ok((session, export))
 }
 
+async fn write_branch_session(rewritten: &serde_json::Value) -> Result<RunConfig> {
+    let root = crate::cli::secret_temp_dir()
+        .context("Failed to open the folder for opencode runs")?
+        .join(format!("loka-opencode-branch-{}", uuid::Uuid::new_v4().simple()));
+    let mut dir = tokio::fs::DirBuilder::new();
+    dir.recursive(false);
+    #[cfg(unix)]
+    dir.mode(0o700);
+    dir.create(&root).await?;
+    let guard = RunConfig { file: root.join("session.json"), root };
+    tokio::fs::write(&guard.file, serde_json::to_vec(rewritten)?).await?;
+    give_to_job_user(&guard.root)?;
+    give_to_job_user(&guard.file)?;
+    Ok(guard)
+}
+
 async fn branch(opts: &CliOptions<'_>, config: Option<&Path>, sid: &str, keep_through: Option<&str>) -> Result<String> {
     let mut export = base_command(opts, config, None)?;
     export.arg("export").arg(sid).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -385,16 +401,7 @@ async fn branch(opts: &CliOptions<'_>, config: Option<&Path>, sid: &str, keep_th
     let directory = crate::cli::real_dir(opts.working_dir);
     let (project, path) = project_of(&directory).await;
     let (session, rewritten) = rewrite_export(exported, &directory, &project, &path, keep_through)?;
-    let root = crate::cli::secret_temp_dir().context("Failed to open the folder for opencode runs")?.join(format!("loka-opencode-branch-{}", uuid::Uuid::new_v4().simple()));
-    let mut dir = tokio::fs::DirBuilder::new();
-    dir.recursive(false);
-    #[cfg(unix)]
-    dir.mode(0o700);
-    dir.create(&root).await?;
-    let guard = RunConfig { file: root.join("session.json"), root };
-    tokio::fs::write(&guard.file, serde_json::to_vec(&rewritten)?).await?;
-    give_to_job_user(&guard.root)?;
-    give_to_job_user(&guard.file)?;
+    let guard = write_branch_session(&rewritten).await?;
     let mut import = base_command(opts, config, None)?;
     import.arg("import").arg(&guard.file).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     let status = import.status().await.context("Failed to run opencode import")?;
@@ -636,6 +643,55 @@ mod tests {
     async fn a_run_keeps_its_keys_in_the_private_folder() {
         let config = super::write_run_config(r#"{"mcpServers":{}}"#).await.unwrap();
         assert_eq!(config.root.parent().unwrap(), crate::cli::secret_temp_dir().unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_opencode_agent_keeps_its_prompt_in_the_private_folder() {
+        let dir = std::env::temp_dir();
+        let opts = crate::cli::CliOptions {
+            working_dir: &dir,
+            prompt: "hello",
+            system_prompt: Some("secret agent instructions"),
+            allowed_tools: None,
+            max_turns: 1,
+            model: "fake/model",
+            mcp_config_json: None,
+            session_id: None,
+            resume: false,
+            event_tx: None,
+            image_paths: Vec::new(),
+            fork: false,
+            lean: true,
+            effort: None,
+            fast: false,
+            environment: std::collections::BTreeMap::new(),
+            mcp_has_secrets: false,
+            sensitive: false,
+            rewind_to: None,
+            approval: crate::cli::Approval::Full,
+            steer: crate::cli::SteerSlot::default(),
+            omp_models: None,
+            provider_keys: std::collections::BTreeMap::new(),
+            readable_files: Vec::new(),
+        };
+        let agent = super::run_agent(&opts).await.unwrap().unwrap();
+        let secret_dir = crate::cli::secret_temp_dir().unwrap();
+        assert_eq!(agent.root.parent().unwrap(), secret_dir);
+        assert!(agent.root.file_name().unwrap().to_str().unwrap().starts_with("loka-opencode-agent-"));
+        assert!(agent.root.join("system.md").is_file());
+        #[cfg(windows)]
+        assert_ne!(agent.root.parent().unwrap(), std::env::temp_dir());
+    }
+
+    #[tokio::test]
+    async fn an_opencode_branch_keeps_its_session_in_the_private_folder() {
+        let guard = super::write_branch_session(&serde_json::json!({ "info": { "id": "ses_branch" } })).await.unwrap();
+        let secret_dir = crate::cli::secret_temp_dir().unwrap();
+        assert_eq!(guard.root.parent().unwrap(), secret_dir);
+        assert!(guard.root.file_name().unwrap().to_str().unwrap().starts_with("loka-opencode-branch-"));
+        assert!(guard.file.is_file());
+        #[cfg(windows)]
+        assert_ne!(guard.root.parent().unwrap(), std::env::temp_dir());
     }
 
     #[tokio::test]
