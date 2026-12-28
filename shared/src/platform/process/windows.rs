@@ -535,10 +535,6 @@ impl ProcessJob {
         Ok(Self { job: Arc::new(create_kill_on_close_job()?) })
     }
 
-    pub fn spawn_tokio(&self, cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
-        spawn_into_jobs(cmd, &[&self.job])
-    }
-
     pub fn spawn_tokio_nested(
         &self,
         child_job: Option<&Self>,

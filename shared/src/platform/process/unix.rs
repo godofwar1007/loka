@@ -360,10 +360,6 @@ impl ProcessJob {
         Ok(Self)
     }
 
-    pub fn spawn_tokio(&self, cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
-        cmd.spawn()
-    }
-
     pub fn spawn_tokio_nested(
         &self,
         _child_job: Option<&Self>,
