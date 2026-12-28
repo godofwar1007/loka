@@ -8487,4 +8487,298 @@ providers:
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn every_quest_cli_starts_inside_its_quest_windows_job_helper() {
+        std::env::set_var("WORLD_TASK_SANDBOX", "off");
+        std::env::set_var("WORLD_ENABLE_OPENCODE", "1");
+        if let Some(temp) = std::env::var_os("K4_PRIVATE_TEMP_ROOT") {
+            std::env::set_var("LOKA_PRIVATE_TEMP_ROOT", temp);
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let root = std::env::temp_dir().join(format!("loka-k4-{}", Uuid::new_v4().simple()));
+            std::fs::create_dir_all(root.join("workspaces")).unwrap();
+            std::fs::create_dir_all(root.join("skills")).unwrap();
+            std::fs::create_dir_all(root.join("uploads")).unwrap();
+            let (api, answering) = api_answering(json!({ "steers": [] }).to_string()).await;
+            let outbox = Outbox::open(&root, Arc::new(api.clone())).unwrap();
+
+            let other_quest = Uuid::new_v4();
+            let _other_active = workspaces::activate(&root, Uuid::new_v4(), &format!("tasks/{other_quest}/world"));
+            let mut seed_cmd = tokio::process::Command::new("cmd.exe");
+            seed_cmd
+                .args(["/d", "/c", "exit 0"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let mut seed_child = crate::quest_storage::scope_job(Some(other_quest), async move {
+                crate::cli::spawn_in_job(&mut seed_cmd)
+            })
+            .await
+            .unwrap();
+            let _ = seed_child.wait().await;
+
+            let backends = [
+                ("claude", "claude-sonnet-4-5", ("ANTHROPIC_API_KEY", "sk-ant-test")),
+                ("codex", "gpt-5.4", ("OPENAI_API_KEY", "sk-test")),
+                ("cursor", "sonnet-4.5", ("CURSOR_API_KEY", "cur-test")),
+                ("opencode", "fake/model", ("OPENAI_API_KEY", "sk-test")),
+                ("omp", "anthropic/claude-sonnet-4-5", ("ANTHROPIC_API_KEY", "sk-ant-test")),
+            ];
+
+            for (backend, model, (env_key, env_val)) in backends {
+                let quest_id = Uuid::new_v4();
+                let workspace_key = format!("tasks/{quest_id}/world");
+                let workspace = root.join("workspaces").join("tasks").join(quest_id.to_string()).join("world");
+                std::fs::create_dir_all(&workspace).unwrap();
+                let pid_file = workspace.join("pid.txt");
+                let release_file = workspace.join("release.txt");
+
+                let mut job = quest_job("task");
+                job.task_id = Some(quest_id);
+                job.cli = backend.to_string();
+                job.model = model.to_string();
+                job.workspace.key = workspace_key.clone();
+                job.environment.insert(env_key.to_string(), env_val.to_string());
+
+                let pids: SpawnedPids = Arc::new(Mutex::new(Vec::new()));
+                let (keeper, _stop_tx, _timeout_tx) = manual_keeper(pids.clone());
+                let progress = Arc::new(Mutex::new(RunProgress::new(
+                    workspace_key,
+                    None,
+                    Redactor::new(std::iter::empty::<String>()),
+                    pids,
+                )));
+                let events = outbox.lane(job.lease_id).sink();
+                let run_api = api.clone();
+                let run_root = root.clone();
+                let run_task = tokio::spawn(async move {
+                    execute_job(&run_api, &run_root, job, None, &Pool::new(0), keeper, events, Arc::default(), progress).await
+                });
+
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+                let mut cli_pid = None;
+                while tokio::time::Instant::now() < deadline {
+                    if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                        if let Ok(pid) = text.trim().parse::<u32>() {
+                            if pid > 0 {
+                                cli_pid = Some(pid);
+                                break;
+                            }
+                        }
+                    }
+                    if run_task.is_finished() {
+                        let early = run_task.await;
+                        panic!("{backend}: execute_job exited before writing pid.txt: {early:?}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                let cli_pid = cli_pid.unwrap_or_else(|| panic!("{backend}: fake CLI did not write pid.txt"));
+                let in_quest_job = crate::quest_storage::quest_job_contains_pid(quest_id, cli_pid);
+                let in_runner_job = crate::quest_storage::runner_job_contains_pid(cli_pid);
+                let in_other_job = crate::quest_storage::quest_job_contains_pid(other_quest, cli_pid);
+
+                let _ = std::fs::write(&release_file, "go");
+                let finished = tokio::time::timeout(Duration::from_secs(20), run_task)
+                    .await
+                    .unwrap_or_else(|_| panic!("{backend}: execute_job did not finish after release"))
+                    .unwrap();
+
+                assert!(in_quest_job, "{backend} pid {cli_pid} was not in its quest Windows job (result={finished:?})");
+                assert!(in_runner_job, "{backend} pid {cli_pid} was not in the runner Windows job");
+                assert!(!in_other_job, "{backend} pid {cli_pid} must not belong to another quest's Windows job");
+                let completion = finished.unwrap_or_else(|e| panic!("{backend} execute_job error: {e:#}"));
+                assert_eq!(completion.exit_code, 0, "{backend} non-zero completion: {completion:?}");
+            }
+
+            drop(_other_active);
+            answering.abort();
+            drop(outbox);
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn every_quest_cli_starts_inside_its_quest_windows_job() {
+        use std::os::windows::process::CommandExt;
+
+        let dir = std::env::temp_dir().join(format!("loka-k4-bin-{}", Uuid::new_v4().simple()));
+        let bin_dir = dir.join("bin");
+        let temp_dir = dir.join("temp");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let source = dir.join("fake_cli.rs");
+        let template = bin_dir.join("claude.exe");
+        std::fs::write(
+            &source,
+            r#"use std::io::{BufRead, Write};
+
+fn wait_release() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !std::path::Path::new("release.txt").exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+fn json_u64_id(line: &str) -> Option<u64> {
+    let idx = line.find("\"id\":")?;
+    let rest = line[idx + 5..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn json_str_id(line: &str) -> Option<String> {
+    let idx = line.find("\"id\":\"")?;
+    let rest = &line[idx + 6..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn run_codex_app_server() {
+    std::fs::write("pid.txt", std::process::id().to_string()).unwrap();
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        if line.contains("\"initialize\"") {
+            if let Some(id) = json_u64_id(&line) {
+                let _ = writeln!(stdout, "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}");
+                let _ = stdout.flush();
+            }
+        } else if line.contains("\"account/login/start\"") {
+            if let Some(id) = json_u64_id(&line) {
+                let _ = writeln!(stdout, "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}");
+                let _ = stdout.flush();
+            }
+        } else if line.contains("\"thread/start\"") {
+            if let Some(id) = json_u64_id(&line) {
+                let _ = writeln!(stdout, "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"thread\":{{\"id\":\"t1\"}}}}}}");
+                let _ = stdout.flush();
+            }
+        } else if line.contains("\"turn/start\"") {
+            wait_release();
+            if let Some(id) = json_u64_id(&line) {
+                let _ = writeln!(stdout, "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"turn\":{{\"id\":\"turn1\"}}}}}}");
+            }
+            let _ = writeln!(stdout, "{{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{{\"threadId\":\"t1\",\"item\":{{\"type\":\"agentMessage\",\"id\":\"m1\",\"text\":\"ok\"}}}}}}");
+            let _ = writeln!(stdout, "{{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{{\"threadId\":\"t1\",\"turn\":{{\"id\":\"turn1\",\"status\":\"completed\"}}}}}}");
+            let _ = stdout.flush();
+        }
+    }
+}
+
+fn run_omp_rpc() {
+    std::fs::write("pid.txt", std::process::id().to_string()).unwrap();
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        if line.contains("\"get_state\"") {
+            let id = json_str_id(&line).unwrap_or_else(|| "state".to_string());
+            let _ = writeln!(stdout, "{{\"type\":\"response\",\"id\":\"{id}\",\"success\":true,\"data\":{{\"sessionId\":\"omp1\"}}}}");
+            let _ = stdout.flush();
+        } else if line.contains("\"prompt\"") {
+            wait_release();
+            let id = json_str_id(&line).unwrap_or_else(|| "prompt-0".to_string());
+            let _ = writeln!(stdout, "{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}");
+            let _ = writeln!(stdout, "{{\"type\":\"prompt_result\",\"id\":\"{id}\",\"status\":\"ok\",\"sessionSettled\":true}}");
+            let _ = writeln!(stdout, "{{\"type\":\"agent_end\"}}");
+            let _ = stdout.flush();
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version") {
+        println!("2.1.358 (Claude Code)");
+        return;
+    }
+    if args.iter().any(|a| a == "--help") {
+        println!("--print --tools --setting-sources --strict-mcp-config --fork-session --system-prompt --output-format --effort --permission-mode --include-partial-messages --verbose --model --max-turns --resume --mcp-config --settings --append-system-prompt");
+        return;
+    }
+    if args.iter().any(|a| a == "__loka_probe__") {
+        return;
+    }
+    if args.iter().any(|a| a == "auth") && args.iter().any(|a| a == "status") {
+        println!("{{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}}");
+        return;
+    }
+    let stem = std::path::Path::new(&args[0])
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if stem == "codex" && args.iter().any(|a| a == "app-server") {
+        run_codex_app_server();
+        return;
+    }
+    if stem == "omp" && args.iter().any(|a| a == "rpc") {
+        run_omp_rpc();
+        return;
+    }
+    std::fs::write("pid.txt", std::process::id().to_string()).unwrap();
+    wait_release();
+    match stem.as_str() {
+        "claude" => println!("{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\",\"session_id\":\"s1\",\"total_cost_usd\":0.0}}"),
+        "codex" => {
+            println!("{{\"type\":\"thread.started\",\"thread_id\":\"t1\"}}");
+            println!("{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"ok\"}}}}");
+            println!("{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}");
+        }
+        "cursor-agent" => println!("{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\",\"session_id\":\"c1\"}}"),
+        "opencode" => println!("{{\"type\":\"text\",\"sessionID\":\"o1\",\"part\":{{\"messageID\":\"m1\",\"text\":\"ok\"}}}}"),
+        "omp" => println!("{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}"),
+        _ => println!("ok"),
+    }
+    let _ = std::io::stdout().flush();
+}
+"#,
+        )
+        .unwrap();
+        let built = std::process::Command::new("rustc")
+            .args(["--edition", "2021", "-o"])
+            .arg(&template)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        for name in ["codex.exe", "cursor-agent.exe", "opencode.exe", "omp.exe"] {
+            std::fs::copy(&template, bin_dir.join(name)).unwrap();
+        }
+
+        let joined_path = std::env::join_paths(
+            std::iter::once(bin_dir.clone()).chain(
+                std::env::var_os("PATH")
+                    .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            ),
+        )
+        .unwrap();
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "remote_runner::tests::every_quest_cli_starts_inside_its_quest_windows_job_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("PATH", joined_path)
+            .env("K4_PRIVATE_TEMP_ROOT", &temp_dir)
+            .creation_flags(0x0800_0000)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

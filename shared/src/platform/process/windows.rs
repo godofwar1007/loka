@@ -17,9 +17,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
-    TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
@@ -553,6 +553,15 @@ impl ProcessJob {
         let guard_job = create_kill_on_close_job()?;
         let child = spawn_into_jobs(cmd, &[&self.job, &guard_job])?;
         Ok((child, ProcessTreeGuard { job: guard_job }))
+    }
+
+    pub fn contains_pid(&self, pid: u32) -> bool {
+        let ProcessLookup::Found(handle) = open_process_checked(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
+            return false;
+        };
+        let mut inside: i32 = 0;
+        let ok = unsafe { IsProcessInJob(handle.0, self.job.0, &mut inside) };
+        ok != 0 && inside != 0
     }
 
     pub fn terminate(&self) {

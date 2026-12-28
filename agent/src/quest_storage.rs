@@ -198,6 +198,24 @@ pub(crate) fn spawn_runner_tree_guard(
     runner.spawn_tree_guard_tokio(cmd)
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn quest_job_contains_pid(quest: Uuid, pid: u32) -> bool {
+    let guard = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .and_then(|jobs| jobs.quests.get(&quest))
+        .is_some_and(|job| job.contains_pid(pid))
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn runner_job_contains_pid(pid: u32) -> bool {
+    let guard = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .and_then(|jobs| jobs.runner.as_ref())
+        .is_some_and(|job| job.contains_pid(pid))
+}
+
 pub(crate) struct Active {
     lease: Uuid,
     quest: Option<(Layout, Uuid)>,

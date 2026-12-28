@@ -375,6 +375,10 @@ impl ProcessJob {
         ProcessTreeGuard::spawn_tokio(cmd)
     }
 
+    pub fn contains_pid(&self, _pid: u32) -> bool {
+        false
+    }
+
     pub fn terminate(&self) {}
 }
 
