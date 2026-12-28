@@ -35,6 +35,8 @@ impl Place {
         let dir = std::env::temp_dir().join(format!("loka-run-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
         std::fs::create_dir_all(dir.join("home")).unwrap();
         std::fs::create_dir_all(dir.join("temp")).unwrap();
+        #[cfg(unix)]
+        let dir = std::fs::canonicalize(&dir).unwrap();
         Self(dir)
     }
 
