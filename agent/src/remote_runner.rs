@@ -2182,11 +2182,13 @@ async fn execute_job(
     let timeout = tokio::time::sleep(Duration::from_secs(job.timeout_secs.max(1)));
     tokio::pin!(timeout);
     let mut keeper_stopped = false;
+    let mut run_stopped = false;
     let result = loop {
         tokio::select! {
             result = &mut execution => break result,
             stopped = &mut keeper.stop_rx => {
                 keeper_stopped = true;
+                run_stopped = true;
                 break Err(stopped.unwrap_or_else(|_| anyhow!("lease heartbeat task ended unexpectedly")));
             }
             Ok(()) = keeper.timeout_rx.changed() => {
@@ -2194,10 +2196,12 @@ async fn execute_job(
                 timeout.as_mut().reset(started_at + Duration::from_secs(secs.max(1)));
             }
             _ = &mut timeout => {
+                run_stopped = true;
                 terminate_processes(&pids).await;
                 break Err(anyhow!("runner job timed out"));
             }
             _ = update_requested(), if job.kind != "publish" => {
+                run_stopped = true;
                 terminate_processes(&pids).await;
                 break Err(anyhow!(loka_shared::run_causes::UPDATE_PAUSE));
             }
@@ -2205,10 +2209,12 @@ async fn execute_job(
     };
     let rules_stopped = keeper.rules_stopped.load(Ordering::SeqCst);
     wait_for_rules_stop(&mut keeper.stop_rx, rules_stopped, keeper_stopped).await;
+    let run_stopped = run_stopped || rules_stopped;
     let result = rules_stop_first(result, rules_stopped);
     drop(keeper);
     drop(execution);
     finish_event_drain(&mut event_drain).await;
+    stop_remaining_after_cancel(&pids, run_stopped).await;
     close_run_browser_tabs(root, &job).await;
     crate::apps::set_granted(root, job.lease_id, false);
     if storage.is_some()
@@ -2449,6 +2455,12 @@ async fn wait_for_rules_stop(
 ) {
     if cfg!(windows) && rules_stopped && !keeper_stopped {
         let _ = tokio::time::timeout(Duration::from_secs(5), stop_rx).await;
+    }
+}
+
+async fn stop_remaining_after_cancel(pids: &Mutex<Vec<cli::ProcessRoot>>, run_stopped: bool) {
+    if cfg!(windows) && run_stopped {
+        terminate_processes(pids).await;
     }
 }
 
@@ -7608,5 +7620,189 @@ providers:
         let _ = child.kill().await;
         let _ = child.wait().await;
         assert!(!alive, "child process {pid} still ran when execute_job dropped LeaseKeeper");
+    }
+
+    #[cfg(windows)]
+    fn manual_keeper(pids: SpawnedPids) -> (LeaseKeeper, tokio::sync::oneshot::Sender<anyhow::Error>, tokio::sync::watch::Sender<u64>) {
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let (timeout_tx, timeout_rx) = tokio::sync::watch::channel(60u64);
+        let keeper = LeaseKeeper {
+            pids,
+            keys_changed: Arc::new(Notify::new()),
+            steer_slot: Arc::new(Mutex::new(None)),
+            delivered: Arc::new(Mutex::new(Vec::new())),
+            nudge: Arc::new(Notify::new()),
+            timeout_rx,
+            stop_rx,
+            rules_stopped: Arc::new(AtomicBool::new(false)),
+            _task: AbortOnDrop(tokio::spawn(std::future::pending())),
+        };
+        (keeper, stop_tx, timeout_tx)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn stopped_run_kills_processes_spawned_while_stopping() {
+        let root = std::env::temp_dir().join(format!("loka-stop-race-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connected = Arc::new(Notify::new());
+        let accepted = connected.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepted.notify_one();
+                tokio::spawn(async move {
+                    let _hold = stream;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        let api: Arc<dyn RunnerTransport> = Arc::new(HttpRunnerTransport {
+            client: Client::new(),
+            stream_client: Client::new(),
+            base_url: format!("http://127.0.0.1:{port}"),
+            runner_id: Uuid::new_v4(),
+            token: "tok".into(),
+        });
+        let outbox = Outbox::open(&root, Arc::new(api.clone())).unwrap();
+        let mut job = quest_job(loka_shared::conditional_schedules::CHECK_RUN_KIND);
+        job.conditional_schedule = Some(loka_shared::conditional_schedules::CheckJob {
+            schedule_id: Uuid::new_v4(),
+            kind: loka_shared::conditional_schedules::KIND_TOOL.into(),
+            config: loka_shared::conditional_schedules::CheckConfig::Tool(loka_shared::conditional_schedules::ToolSpec {
+                tool_name: "hold".into(),
+                tool_args: json!({}),
+                mcp_server: None,
+                timeout_secs: 60,
+                label: None,
+            }),
+            is_cloud: false,
+            resolved_headers: BTreeMap::new(),
+            mcp_definition: None,
+            redact_secrets: Vec::new(),
+        });
+        let pids: SpawnedPids = Arc::new(Mutex::new(Vec::new()));
+        let (keeper, stop_tx, _timeout_tx) = manual_keeper(pids.clone());
+        let progress = Arc::new(Mutex::new(RunProgress::new(
+            job.workspace.key.clone(),
+            None,
+            Redactor::new(std::iter::empty::<String>()),
+            pids.clone(),
+        )));
+        let events = outbox.lane(job.lease_id).sink();
+        let run_api = api.clone();
+        let run_root = root.clone();
+        let run_task = tokio::spawn(async move {
+            execute_job(&run_api, &run_root, job, None, &Pool::new(0), keeper, events, Arc::default(), progress).await
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), connected.notified()).await.expect("check started");
+
+        let mut cli_child = tokio::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$p = Start-Process ping.exe -ArgumentList '-n','60','127.0.0.1' -PassThru -WindowStyle Hidden; [Console]::Out.WriteLine($p.Id); [Console]::Out.Flush(); Start-Sleep -Seconds 60",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let cli_pid = cli_child.id().unwrap();
+        let mut lines = tokio::io::BufReader::new(cli_child.stdout.take().unwrap()).lines();
+        let grandchild_pid: u32 = tokio::time::timeout(Duration::from_secs(15), lines.next_line())
+            .await
+            .expect("grandchild pid line")
+            .unwrap()
+            .expect("grandchild pid")
+            .trim()
+            .parse()
+            .unwrap();
+        let cli_root = cli::ProcessRoot::of(&cli_child).unwrap();
+        let grandchild_id = cli::identify_processes([grandchild_pid]);
+        pids.lock().unwrap().push(cli_root);
+
+        let _ = stop_tx.send(anyhow!("lease lost"));
+        let done = tokio::time::timeout(Duration::from_secs(15), run_task)
+            .await
+            .expect("execute_job finishes after stop")
+            .unwrap()
+            .unwrap();
+
+        let cli_alive = loka_shared::platform::process::is_process_alive(cli_pid);
+        let grandchild_alive = loka_shared::platform::process::is_process_alive(grandchild_pid);
+
+        let _ = cli_child.kill().await;
+        let _ = cli_child.wait().await;
+        let _ = loka_shared::platform::process::terminate_checked(&grandchild_id, Duration::ZERO).await;
+        server.abort();
+        drop(outbox);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(done.error.as_deref().is_some_and(|e| e.contains("lease lost")), "{:?}", done.error);
+        assert!(!cli_alive, "CLI process {cli_pid} survived stop");
+        assert!(!grandchild_alive, "grandchild process {grandchild_pid} spawned while stopping survived");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn normal_run_end_keeps_servers_in_pids_alive() {
+        let root = std::env::temp_dir().join(format!("loka-normal-end-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (api, answering) = api_answering(json!({ "steers": [] }).to_string()).await;
+        let outbox = Outbox::open(&root, Arc::new(api.clone())).unwrap();
+        let mut server_child = tokio::process::Command::new("ping.exe")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let server_pid = server_child.id().unwrap();
+        let server_root = cli::ProcessRoot::of(&server_child).unwrap();
+
+        let ok_pids: SpawnedPids = Arc::new(Mutex::new(vec![server_root.clone()]));
+        let (ok_keeper, _ok_stop_tx, _ok_timeout_tx) = manual_keeper(ok_pids.clone());
+        let ok_job = quest_job(loka_shared::conditional_schedules::CHECK_RUN_KIND);
+        let ok_progress = Arc::new(Mutex::new(RunProgress::new(
+            ok_job.workspace.key.clone(),
+            None,
+            Redactor::new(std::iter::empty::<String>()),
+            ok_pids,
+        )));
+        let ok_done = execute_job(&api, &root, ok_job, None, &Pool::new(0), ok_keeper, outbox.lane(Uuid::new_v4()).sink(), Arc::default(), ok_progress)
+            .await
+            .unwrap();
+        let alive_after_ok = loka_shared::platform::process::is_process_alive(server_pid);
+
+        let err_pids: SpawnedPids = Arc::new(Mutex::new(vec![server_root]));
+        let (err_keeper, _err_stop_tx, _err_timeout_tx) = manual_keeper(err_pids.clone());
+        let mut err_job = quest_job("task");
+        err_job.lean = true;
+        err_job.workspace.key = "../outside".into();
+        let err_progress = Arc::new(Mutex::new(RunProgress::new(
+            err_job.workspace.key.clone(),
+            None,
+            Redactor::new(std::iter::empty::<String>()),
+            err_pids,
+        )));
+        let err_done = execute_job(&api, &root, err_job, None, &Pool::new(0), err_keeper, outbox.lane(Uuid::new_v4()).sink(), Arc::default(), err_progress)
+            .await
+            .unwrap();
+        let alive_after_err = loka_shared::platform::process::is_process_alive(server_pid);
+
+        let _ = server_child.kill().await;
+        let _ = server_child.wait().await;
+        answering.abort();
+        drop(outbox);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(ok_done.error.is_none(), "{:?}", ok_done.error);
+        assert!(alive_after_ok, "a server left by a normal run must stay alive after execute_job returns");
+        assert!(err_done.error.is_some());
+        assert!(alive_after_err, "a run that ended on its own must not kill servers in pids");
     }
 }
