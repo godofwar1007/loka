@@ -531,4 +531,78 @@ mod windows {
         }
         assert!(!place.root().exists());
     }
+
+    fn fake_ctrl_c_host(folder: &Path) -> PathBuf {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("programs").join("ctrl_c_host.rs");
+        std::fs::create_dir_all(folder).unwrap();
+        let program = folder.join("ctrl_c_host.exe");
+        let built = Command::new("rustc").args(["--edition", "2021", "-o"]).arg(&program).arg(source).output().unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        program
+    }
+
+    #[test]
+    fn repeated_ctrl_c_and_ctrl_break_still_stop_cleanly_in_hidden_console() {
+        let bin_dir = std::env::temp_dir().join(format!("loka-ctrl-twice-bin-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+        let host = fake_ctrl_c_host(&bin_dir);
+        for events in ["0,0", "1,1", "0,0,0,0,0", "1,1,1,1,1", "0,1,0,1,0"] {
+            let (api, place) = (Api::new(), Place::new());
+            fake_opencode(&place.0.join("bin"));
+            let id = uuid::Uuid::new_v4();
+            let marker = place.0.join("pids");
+            let job = quest(id, None, &format!("hold_child: {}\n", marker.display()));
+            let lease = job["lease_id"].as_str().unwrap().to_string();
+            api.asked.jobs.lock().unwrap().push(job);
+            let log_file = place.0.join("log");
+            let err_file = place.0.join("errors");
+            let mut cmd = Command::new(&host);
+            for (name, _) in std::env::vars_os() {
+                let name = name.to_string_lossy();
+                if name.starts_with("WORLD_") || name.starts_with("LOKA_") || name == "PORT" {
+                    cmd.env_remove(name.as_ref());
+                }
+            }
+            with_the_fake_cli(&place, &mut cmd);
+            cmd.args([
+                Path::new(env!("CARGO_BIN_EXE_loka-agent")).as_os_str(),
+                marker.as_os_str(),
+                std::ffi::OsStr::new(events),
+                log_file.as_os_str(),
+                err_file.as_os_str(),
+                std::ffi::OsStr::new("50"),
+                std::ffi::OsStr::new("40"),
+            ])
+            .env(HOME_VAR, place.0.join("home"))
+            .env("GIT_CONFIG_GLOBAL", place.0.join("home").join("gitconfig"))
+            .env("TMPDIR", place.0.join("temp"))
+            .env("TEMP", place.0.join("temp"))
+            .env("TMP", place.0.join("temp"))
+            .env("WORLD_RUNNER_URL", &api.address)
+            .env("WORLD_RUNNER_ID", id.to_string())
+            .env("WORLD_RUNNER_TOKEN", "test-token")
+            .env("WORLD_RUNNER_ROOT", place.root())
+            .env("WORLD_TASK_SANDBOX", "off")
+            .env("WORLD_RUNNER_DRAIN_SECS", "1")
+            .stdin(Stdio::null());
+            std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+            let output = cmd.output().unwrap();
+            let pids_text = std::fs::read_to_string(&marker).unwrap_or_default();
+            let spawned: Vec<Leftover> = pids_text.split_whitespace().filter_map(|p| p.parse::<u32>().ok()).map(Leftover).collect();
+            let logs = format!(
+                "{}\n{}\n{}",
+                std::fs::read_to_string(&log_file).unwrap_or_default(),
+                std::fs::read_to_string(&err_file).unwrap_or_default(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.status.success(), "events={events} status={:?}\n{logs}", output.status);
+            assert!(logs.contains("ignoring repeated stop signal"), "events={events} missing repeated signal log\n{logs}");
+            let result = api.result_of(&lease).unwrap_or_else(|| panic!("events={events} no completion reported\n{logs}"));
+            assert!(result["error"].as_str().is_some_and(|e| !e.is_empty()), "events={events} result={result}\n{logs}");
+            assert_eq!(spawned.len(), 2, "events={events} pids={pids_text:?}\n{logs}");
+            for child in &spawned {
+                assert!(!child.runs(), "events={events} leaked pid {}\n{logs}", child.0);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&bin_dir);
+    }
 }

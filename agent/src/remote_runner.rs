@@ -635,14 +635,18 @@ pub async fn run() -> Result<()> {
         drain
     };
     #[cfg(not(unix))]
-    {
+    let _stop_signals_task = {
         let mut signals = loka_shared::platform::StopSignals::listen()?;
-        tokio::spawn(async move {
+        AbortOnDrop(tokio::spawn(async move {
             let signal = signals.recv().await;
             info!(signal, "Runner was asked to stop");
             let _ = stop_tx.send(()).await;
-        });
-    }
+            loop {
+                let repeat = signals.recv().await;
+                info!(signal = repeat, "Runner is already stopping; ignoring repeated stop signal");
+            }
+        }))
+    };
     let base_url = required_env("WORLD_RUNNER_URL")?
         .trim_end_matches('/')
         .to_string();
