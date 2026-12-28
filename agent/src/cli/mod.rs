@@ -1287,6 +1287,19 @@ async fn descendants_of(root: u32) -> Vec<ProcessId> {
     out
 }
 
+fn shutdown_targets(root: Option<&ProcessRoot>, before: Vec<ProcessId>, exited: bool) -> Vec<ProcessRoot> {
+    let mut targets = Vec::new();
+    if let Some(root) = root.filter(|_| !exited) {
+        targets.push(root.clone());
+    }
+    for id in before {
+        if id.still_matches() && !targets.iter().any(|target| target.id.pid == id.pid) {
+            targets.push(ProcessRoot::from(id));
+        }
+    }
+    targets
+}
+
 pub(crate) async fn shutdown_child_tree<T>(
     child: &mut tokio::process::Child,
     root: Option<&ProcessRoot>,
@@ -1300,8 +1313,10 @@ pub(crate) async fn shutdown_child_tree<T>(
     };
     drop(stdin);
     let exited = tokio::time::timeout(grace, child.wait()).await.is_ok();
-    let targets: Vec<ProcessRoot> = root.cloned().into_iter().chain(before.into_iter().map(ProcessRoot::from)).collect();
-    kill_process_trees(&targets).await;
+    let targets = shutdown_targets(root, before, exited);
+    if !targets.is_empty() {
+        kill_process_trees(&targets).await;
+    }
     if !exited && tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
         if let Err(error) = child.kill().await {
             tracing::warn!(%error, label, "Could not kill warm CLI session");
@@ -3539,6 +3554,95 @@ mod tests {
 
         assert!(result.is_empty());
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    async fn spawn_shutdown_child(with_grandchild: bool, wait_forever: bool) -> (tokio::process::Child, Option<u32>) {
+        use tokio::io::AsyncBufReadExt;
+        #[cfg(unix)]
+        let mut cmd = {
+            let script = match (with_grandchild, wait_forever) {
+                (false, false) => "cat >/dev/null",
+                (true, false) => "sleep 60 & echo $!; cat >/dev/null",
+                (_, true) => "sleep 60 & echo $!; wait",
+            };
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", script]);
+            cmd
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let script = match (with_grandchild, wait_forever) {
+                (false, false) => "$null = [Console]::In.ReadToEnd()",
+                (true, false) => "$p = Start-Process ping.exe -ArgumentList '-n','60','127.0.0.1' -PassThru -WindowStyle Hidden; [Console]::Out.WriteLine($p.Id); [Console]::Out.Flush(); $null = [Console]::In.ReadToEnd()",
+                (_, true) => "$p = Start-Process ping.exe -ArgumentList '-n','60','127.0.0.1' -PassThru -WindowStyle Hidden; [Console]::Out.WriteLine($p.Id); [Console]::Out.Flush(); Start-Sleep -Seconds 60",
+            };
+            let mut cmd = tokio::process::Command::new("powershell.exe");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+            cmd
+        };
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(if with_grandchild { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        let grandchild = if with_grandchild {
+            let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+            let line = tokio::time::timeout(Duration::from_secs(15), lines.next_line())
+                .await
+                .expect("grandchild pid line")
+                .unwrap()
+                .expect("grandchild pid");
+            Some(line.trim().parse::<u32>().unwrap())
+        } else {
+            None
+        };
+        (child, grandchild)
+    }
+
+    #[tokio::test]
+    async fn shutdown_child_tree_handles_clean_end_survivor_and_timeout() {
+        let (mut clean_child, _) = spawn_shutdown_child(false, false).await;
+        let clean_stdin = clean_child.stdin.take();
+        let clean_root = super::ProcessRoot::of(&clean_child).expect("clean root");
+        assert!(super::shutdown_targets(Some(&clean_root), Vec::new(), true).is_empty());
+        assert_eq!(super::shutdown_targets(Some(&clean_root), Vec::new(), false).len(), 1);
+        super::shutdown_child_tree(&mut clean_child, Some(&clean_root), clean_stdin, Duration::from_secs(15), "clean test").await;
+        assert!(clean_child.try_wait().unwrap().is_some());
+
+        let (mut survivor_child, survivor_pid) = spawn_shutdown_child(true, false).await;
+        let survivor_pid = survivor_pid.expect("survivor pid");
+        let survivor_start = super::process_start(survivor_pid).expect("survivor running");
+        let survivor_stdin = survivor_child.stdin.take();
+        let survivor_root = super::ProcessRoot::of(&survivor_child).expect("survivor root");
+        super::shutdown_child_tree(&mut survivor_child, Some(&survivor_root), survivor_stdin, Duration::from_secs(15), "survivor test").await;
+        let survivor_still_there = loka_shared::platform::process::is_process_alive(survivor_pid)
+            && super::process_start(survivor_pid) == Some(survivor_start);
+        if survivor_still_there {
+            let _ = loka_shared::platform::process::terminate_checked(
+                &[super::ProcessId { pid: survivor_pid, started_at: Some(survivor_start) }],
+                Duration::ZERO,
+            )
+            .await;
+        }
+        assert!(survivor_child.try_wait().unwrap().is_some());
+        assert!(!survivor_still_there, "survivor {survivor_pid} must be stopped after clean child exit");
+
+        let (mut timeout_child, timeout_pid) = spawn_shutdown_child(true, true).await;
+        let timeout_pid = timeout_pid.expect("timeout grandchild pid");
+        let timeout_start = super::process_start(timeout_pid).expect("timeout grandchild running");
+        let timeout_stdin = timeout_child.stdin.take();
+        let timeout_root = super::ProcessRoot::of(&timeout_child).expect("timeout root");
+        super::shutdown_child_tree(&mut timeout_child, Some(&timeout_root), timeout_stdin, Duration::from_millis(100), "timeout test").await;
+        let timeout_still_there = loka_shared::platform::process::is_process_alive(timeout_pid)
+            && super::process_start(timeout_pid) == Some(timeout_start);
+        if timeout_still_there {
+            let _ = loka_shared::platform::process::terminate_checked(
+                &[super::ProcessId { pid: timeout_pid, started_at: Some(timeout_start) }],
+                Duration::ZERO,
+            )
+            .await;
+        }
+        assert!(timeout_child.try_wait().unwrap().is_some());
+        assert!(!timeout_still_there, "grandchild {timeout_pid} must be stopped after timeout");
     }
 }
 

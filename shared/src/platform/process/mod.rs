@@ -157,14 +157,24 @@ fn descendants_of(roots: &[u32], parents: BTreeMap<u32, u32>) -> Vec<u32> {
     found
 }
 
-pub async fn process_trees(roots: &[ProcessRoot]) -> Vec<ProcessId> {
-    let parents = process_parents().await;
+async fn process_trees_with<F, Fut>(roots: &[ProcessRoot], read_parents: F) -> Vec<ProcessId>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<BTreeMap<u32, u32>>>,
+{
     let mut found: Vec<ProcessId> = roots.iter().map(|root| root.id).filter(ProcessId::can_be_stopped).collect();
-    if let Some(parents) = parents {
+    if found.is_empty() {
+        return found;
+    }
+    if let Some(parents) = read_parents().await {
         let pids: Vec<u32> = found.iter().map(|root| root.pid).collect();
         found.extend(identify_processes(descendants_of(&pids, parents)));
     }
     found
+}
+
+pub async fn process_trees(roots: &[ProcessRoot]) -> Vec<ProcessId> {
+    process_trees_with(roots, process_parents).await
 }
 
 #[cfg(unix)]
@@ -489,5 +499,22 @@ mod tests {
             child.wait().unwrap();
         }
         assert_eq!(results, [all, vec![other.pid], vec![other.pid], vec![], vec![], vec![]]);
+    }
+
+    #[tokio::test]
+    async fn process_trees_skips_parent_scan_when_no_root_can_be_stopped() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let missing = ProcessRoot::from(ProcessId { pid: u32::MAX - 7, started_at: Some(1) });
+        let counter = calls.clone();
+        let found = process_trees_with(&[missing], || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(BTreeMap::new())
+            }
+        })
+        .await;
+        assert!(found.is_empty());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }
