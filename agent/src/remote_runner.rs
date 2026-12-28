@@ -7983,6 +7983,13 @@ providers:
             .unwrap()
             .unwrap();
 
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while (loka_shared::platform::process::is_process_alive(cli_pid)
+            || loka_shared::platform::process::is_process_alive(grandchild_pid))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let cli_alive = loka_shared::platform::process::is_process_alive(cli_pid);
         let grandchild_alive = loka_shared::platform::process::is_process_alive(grandchild_pid);
 
