@@ -1957,7 +1957,7 @@ async fn link_agents_md(repo_path: &Path) -> Result<()> {
     let ours = hidden.lines().any(|line| line == AGENTS_MD_HIDDEN);
     match tokio::fs::symlink_metadata(&agents_md).await {
         Ok(found) => {
-            if !ours || !found.is_file() || loka_shared::platform::is_same_file(&claude_md, &agents_md)? || !git_holds(repo_path, "AGENTS.md").await? {
+            if !ours || !found.is_file() || loka_shared::platform::is_same_file(&claude_md, &agents_md)? || !git_holds_claude_md(repo_path, "AGENTS.md").await? {
                 return Ok(());
             }
             tokio::fs::remove_file(&agents_md).await?;
@@ -1973,9 +1973,24 @@ async fn link_agents_md(repo_path: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-async fn git_holds(repo_path: &Path, file: &str) -> Result<bool> {
+async fn git_holds_claude_md(repo_path: &Path, file: &str) -> Result<bool> {
     let hash = run_git_checked_output(repo_path, &["hash-object", "--", file]).await?;
-    Ok(run_git_checked_output(repo_path, &["cat-file", "-t", hash.trim()]).await.is_ok_and(|kind| kind.trim() == "blob"))
+    let hash = hash.trim();
+    let history = run_git_checked_output(
+        repo_path,
+        &["log", "--all", "--raw", "--no-abbrev", "-m", "--format=", "--", ":(icase)CLAUDE.md"],
+    )
+    .await?;
+    Ok(history.lines().any(|line| {
+        line.strip_prefix(':')
+            .and_then(|rest| rest.split('\t').next())
+            .is_some_and(|meta| {
+                let mut fields = meta.split_whitespace();
+                let old_oid = fields.nth(2);
+                let new_oid = fields.next();
+                old_oid == Some(hash) || new_oid == Some(hash)
+            })
+    }))
 }
 
 #[cfg(not(windows))]
@@ -4140,6 +4155,42 @@ mod tests {
         tokio::fs::create_dir_all(&non_repo).await?;
         assert!(prepare_detached_review_worktree(&non_repo, &review).await?.is_none());
         let _ = tokio::fs::remove_dir_all(&runner_root).await;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn untracked_agents_md_matching_non_claude_blob_is_left_alone_while_old_claude_md_is_relinked() -> Result<()> {
+        let repo = test_repo().await?;
+        tokio::fs::write(repo.0.join(".gitkeep"), "").await?;
+        tokio::fs::write(repo.0.join("README.md"), "readme text\n").await?;
+        tokio::fs::write(repo.0.join("CLAUDE.md"), "claude v1\n").await?;
+        run_git(&repo.0, &["add", ".gitkeep", "README.md", "CLAUDE.md"]).await?;
+        run_git(&repo.0, &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--no-gpg-sign", "-m", "feat: v1"]).await?;
+
+        ensure_agents_md_symlink(&repo.0).await;
+        assert!(loka_shared::platform::is_same_file(&repo.0.join("CLAUDE.md"), &repo.0.join("AGENTS.md"))?);
+
+        tokio::fs::remove_file(repo.0.join("CLAUDE.md")).await?;
+        tokio::fs::write(repo.0.join("CLAUDE.md"), "claude v2\n").await?;
+        run_git(&repo.0, &["add", "CLAUDE.md"]).await?;
+        run_git(&repo.0, &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--no-gpg-sign", "-m", "feat: v2"]).await?;
+
+        tokio::fs::remove_file(repo.0.join("AGENTS.md")).await?;
+        tokio::fs::write(repo.0.join("AGENTS.md"), "").await?;
+        ensure_agents_md_symlink(&repo.0).await;
+        assert_eq!(tokio::fs::read_to_string(repo.0.join("AGENTS.md")).await?, "");
+        assert!(!loka_shared::platform::is_same_file(&repo.0.join("CLAUDE.md"), &repo.0.join("AGENTS.md"))?);
+
+        tokio::fs::write(repo.0.join("AGENTS.md"), "readme text\n").await?;
+        ensure_agents_md_symlink(&repo.0).await;
+        assert_eq!(tokio::fs::read_to_string(repo.0.join("AGENTS.md")).await?, "readme text\n");
+        assert!(!loka_shared::platform::is_same_file(&repo.0.join("CLAUDE.md"), &repo.0.join("AGENTS.md"))?);
+
+        tokio::fs::write(repo.0.join("AGENTS.md"), "claude v1\n").await?;
+        ensure_agents_md_symlink(&repo.0).await;
+        assert_eq!(tokio::fs::read_to_string(repo.0.join("AGENTS.md")).await?, "claude v2\n");
+        assert!(loka_shared::platform::is_same_file(&repo.0.join("CLAUDE.md"), &repo.0.join("AGENTS.md"))?);
         Ok(())
     }
 }
