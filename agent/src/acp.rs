@@ -169,7 +169,7 @@ impl AcpProc {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        let mut child = command.spawn().context("Failed to start the ACP server")?;
+        let mut child = crate::cli::spawn_in_job(&mut command).context("Failed to start the ACP server")?;
         let root = crate::cli::announce_spawn(opts.event_tx.as_ref(), &child);
         let stdin = child.stdin.take().context("ACP stdin missing")?;
         let stdout = BufReader::new(child.stdout.take().context("ACP stdout missing")?).lines();

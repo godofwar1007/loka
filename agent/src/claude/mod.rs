@@ -55,7 +55,7 @@ pub async fn run_timed(opts: CliOptions<'_>) -> Result<(CliResult, Timing)> {
 }
 
 pub(crate) fn spawn(cmd: &mut Command) -> Result<tokio::process::Child> {
-    cmd.spawn().map_err(|error| {
+    crate::cli::spawn_in_job(cmd).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             anyhow::anyhow!(detect::not_found())
         } else {

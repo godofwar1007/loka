@@ -75,6 +75,15 @@ fn main() {
         return;
     }
     let script = field("script: ").unwrap().replace("{temp}", &temp);
+    if let Some(marker) = field("marker: ") {
+        std::fs::write(&marker, std::process::id().to_string()).unwrap();
+    }
     let shell = Command::new(field("bash: ").unwrap()).args(["-c", &script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
+    if let Some(wait_file) = field("wait_file: ") {
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        while !std::path::Path::new(&wait_file).exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
     println!(r#"{{"type":"text","sessionID":"ses_fake","part":{{"messageID":"msg_fake","text":"the shell ended with {}"}}}}"#, shell.code().unwrap_or(-1));
 }

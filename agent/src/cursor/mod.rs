@@ -850,7 +850,7 @@ async fn run_inner(opts: &CliOptions<'_>, plugin_dir: Option<&Path>) -> Result<C
         "Invoking Cursor Agent"
     );
 
-    let mut child = cmd.spawn().context(
+    let mut child = crate::cli::spawn_in_job(&mut cmd).context(
         "Failed to spawn cursor-agent CLI — is it installed and logged in? Run: cursor-agent login",
     )?;
     let root = crate::cli::announce_spawn(opts.event_tx.as_ref(), &child);

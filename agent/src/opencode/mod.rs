@@ -578,8 +578,7 @@ async fn run_inner(opts: &CliOptions<'_>, config: Option<&Path>) -> Result<CliRe
 
     info!(dir = %opts.working_dir.display(), model = opts.model, lean = opts.lean, "Invoking opencode CLI");
 
-    let mut child = cmd
-        .spawn()
+    let mut child = crate::cli::spawn_in_job(&mut cmd)
         .context("Failed to spawn opencode CLI. Is it installed? Run: curl -fsSL https://opencode.ai/install | bash")?;
     crate::cli::announce_spawn(opts.event_tx.as_ref(), &child);
 

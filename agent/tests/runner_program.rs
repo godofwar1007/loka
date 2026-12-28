@@ -1029,4 +1029,412 @@ mod windows {
         assert!(error.contains("usage limit reached"), "real failure was overwritten: {result}");
         assert_ne!(error, loka_shared::runners::RUNNER_INTERRUPTED_ERROR, "{result}");
     }
+
+    fn quest_with(
+        runner: uuid::Uuid,
+        task_id: uuid::Uuid,
+        kind: &str,
+        repo: Option<&str>,
+        timeout_secs: u64,
+        prompt: &str,
+    ) -> Value {
+        let new = uuid::Uuid::new_v4;
+        json!({
+            "lease_id": new(), "run_id": new(), "session_id": new(), "agent_id": new(), "runner_id": runner, "task_id": task_id,
+            "kind": kind, "cli": "opencode", "model": "fake/model", "prompt": prompt, "system_prompt": null,
+            "workspace": { "key": format!("tasks/{task_id}/world"), "repo": repo, "branch": repo.map(|_| "loka/test"), "base_branch": repo.map(|_| "main"), "create": false },
+            "cli_session_id": null, "resume": false, "fork": false, "lean": false, "max_turns": 0, "timeout_secs": timeout_secs,
+            "effort": null, "fast": false, "mcp_token": "t", "publish": null, "omp_models": null,
+        })
+    }
+
+    fn chat_turn(runner: uuid::Uuid, prompt: &str) -> Value {
+        let new = uuid::Uuid::new_v4;
+        let agent = new();
+        json!({
+            "lease_id": new(), "run_id": new(), "session_id": new(), "agent_id": agent, "runner_id": runner, "task_id": null,
+            "kind": "turn", "cli": "opencode", "model": "fake/model", "prompt": prompt, "system_prompt": null,
+            "workspace": { "key": format!("agents/{agent}"), "repo": null, "branch": null, "base_branch": null, "create": false },
+            "cli_session_id": null, "resume": false, "fork": false, "lean": true, "max_turns": 0, "timeout_secs": 60,
+            "effort": null, "fast": false, "mcp_token": "t", "publish": null, "omp_models": null,
+        })
+    }
+
+    fn read_pid_file(path: &Path) -> Option<u32> {
+        std::fs::read_to_string(path).ok()?.trim().parse::<u32>().ok().filter(|&pid| pid > 0)
+    }
+
+    fn wait_pid(path: &Path, context: &str) -> Leftover {
+        assert!(wait_for(|| read_pid_file(path).is_some()), "pid file {} never populated:\n{context}", path.display());
+        Leftover(read_pid_file(path).unwrap())
+    }
+
+    fn process_handle_count(pid: u32) -> Option<u32> {
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+            fn GetProcessHandleCount(process: *mut std::ffi::c_void, count: *mut u32) -> i32;
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        let handle = unsafe { OpenProcess(0x1000, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut count: u32 = 0;
+        let ok = unsafe { GetProcessHandleCount(handle, &mut count) };
+        unsafe { CloseHandle(handle) };
+        (ok != 0).then_some(count)
+    }
+
+    #[test]
+    fn quest_job_kills_node_server_in_quest_folder_with_and_without_repo() {
+        let Some(bash) = bash().filter(|_| Command::new("node").arg("--version").output().is_ok()) else {
+            eprintln!("skipped: node or Git Bash is not installed");
+            return;
+        };
+        let (api, place) = (Api::new(), Place::new());
+        fake_opencode(&place.0.join("bin"));
+        let repo = a_repo(&place);
+        let id = uuid::Uuid::new_v4();
+        let runner = place.runner_with(&api.address, id, |command| {
+            with_the_fake_cli(&place, command);
+            command
+                .env("WORLD_RUNNER_REPOSITORIES", json!({ "test/world": repo }).to_string())
+                .env("WORLD_TASK_SANDBOX", "off");
+        });
+        for (label, repo_name) in [("without-repo", None), ("with-repo", Some("test/world"))] {
+            let task_id = uuid::Uuid::new_v4();
+            let pid_file = place.0.join(format!("{label}.pid"));
+            let release = place.0.join(format!("{label}.go"));
+            let pid_posix = pid_file.display().to_string().replace('\\', "/");
+            let server_code = format!(
+                "require('fs').writeFileSync('{pid_posix}', String(process.pid)); setInterval(() => {{}}, 1000);"
+            );
+            let script = format!(
+                r#"printf '%s\n' "{server_code}" > server.js; node server.js </dev/null >/dev/null 2>&1 & while [ ! -s '{pid_posix}' ]; do sleep 0.05; done"#
+            );
+            let prompt = format!(
+                "bash: {}\nwait_file: {}\nscript: {script}\n",
+                bash.display(),
+                release.display()
+            );
+            let job = quest_with(id, task_id, "task", repo_name, 60, &prompt);
+            let lease = job["lease_id"].as_str().unwrap().to_string();
+            api.asked.jobs.lock().unwrap().push(job);
+            let server = wait_pid(&pid_file, &runner.text());
+            assert!(server.runs(), "{label}: server must be alive during quest");
+            std::fs::write(&release, "go").unwrap();
+            assert!(wait_for(|| api.result_of(&lease).is_some()), "{label}:\n{}", runner.text());
+            assert!(
+                wait_for(|| !server.runs()),
+                "{label}: node server.js {} survived quest end:\n{}",
+                server.0,
+                runner.text()
+            );
+        }
+    }
+
+    #[test]
+    fn quest_job_kills_cmd_start_powershell_nohup_and_exited_middle_chain() {
+        let Some(bash) = bash().filter(|_| Command::new("node").arg("--version").output().is_ok()) else {
+            eprintln!("skipped: node or Git Bash is not installed");
+            return;
+        };
+        let (api, place) = (Api::new(), Place::new());
+        fake_opencode(&place.0.join("bin"));
+        let id = uuid::Uuid::new_v4();
+        let task_id = uuid::Uuid::new_v4();
+        let release = place.0.join("patterns.go");
+        let pid_files: Vec<PathBuf> = (1..=4).map(|i| place.0.join(format!("p{i}.pid"))).collect();
+        let pid_posix: Vec<String> = pid_files.iter().map(|p| p.display().to_string().replace('\\', "/")).collect();
+        let script = format!(
+            concat!(
+                r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{p1}" > s1.js; "#,
+                r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{p2}" > s2.js; "#,
+                r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{p3}" > s3.js; "#,
+                r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{p4}" > s4.js; "#,
+                r#"MSYS_NO_PATHCONV=1 cmd.exe /d /c "start /B node s1.js" </dev/null >/dev/null 2>&1; "#,
+                r#"powershell.exe -NoProfile -Command "Start-Process -WindowStyle Hidden node -ArgumentList 's2.js'" </dev/null >/dev/null 2>&1; "#,
+                r#"nohup node s3.js </dev/null >/dev/null 2>&1 & "#,
+                r#"node -e "require('child_process').spawn(process.execPath, ['s4.js'], {{detached: true, stdio: 'ignore'}}).unref()" </dev/null >/dev/null 2>&1; "#,
+                r#"for f in "{p1}" "{p2}" "{p3}" "{p4}"; do while [ ! -s "$f" ]; do sleep 0.05; done; done"#
+            ),
+            p1 = pid_posix[0],
+            p2 = pid_posix[1],
+            p3 = pid_posix[2],
+            p4 = pid_posix[3],
+        );
+        let prompt = format!(
+            "bash: {}\nwait_file: {}\nscript: {script}\n",
+            bash.display(),
+            release.display()
+        );
+        let job = quest_with(id, task_id, "task", None, 60, &prompt);
+        let lease = job["lease_id"].as_str().unwrap().to_string();
+        api.asked.jobs.lock().unwrap().push(job);
+        let runner = place.runner_with(&api.address, id, |command| {
+            with_the_fake_cli(&place, command);
+            command.env("WORLD_TASK_SANDBOX", "off");
+        });
+        let servers: Vec<Leftover> = pid_files.iter().map(|p| wait_pid(p, &runner.text())).collect();
+        for (i, server) in servers.iter().enumerate() {
+            assert!(server.runs(), "pattern {} pid {} not alive during quest", i + 1, server.0);
+        }
+        std::fs::write(&release, "go").unwrap();
+        assert!(wait_for(|| api.result_of(&lease).is_some()), "{}", runner.text());
+        for (i, server) in servers.iter().enumerate() {
+            assert!(
+                wait_for(|| !server.runs()),
+                "pattern {} pid {} survived quest end:\n{}",
+                i + 1,
+                server.0,
+                runner.text()
+            );
+        }
+    }
+
+    #[test]
+    fn two_runs_of_one_quest_keep_server_alive_until_last_run_ends() {
+        let Some(bash) = bash().filter(|_| Command::new("node").arg("--version").output().is_ok()) else {
+            eprintln!("skipped: node or Git Bash is not installed");
+            return;
+        };
+        let (api, place) = (Api::new(), Place::new());
+        fake_opencode(&place.0.join("bin"));
+        let id = uuid::Uuid::new_v4();
+        let task_id = uuid::Uuid::new_v4();
+        let server_pid_file = place.0.join("shared_server.pid");
+        let cli1_pid_file = place.0.join("cli1.pid");
+        let cli2_pid_file = place.0.join("cli2.pid");
+        let never_release = place.0.join("never.go");
+        let release2 = place.0.join("run2.go");
+        let server_posix = server_pid_file.display().to_string().replace('\\', "/");
+        let script1 = format!(
+            r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{server_posix}" > server.js; node server.js </dev/null >/dev/null 2>&1 & while [ ! -s "{server_posix}" ]; do sleep 0.05; done"#
+        );
+        let prompt1 = format!(
+            "bash: {}\nmarker: {}\nwait_file: {}\nscript: {script1}\n",
+            bash.display(),
+            cli1_pid_file.display(),
+            never_release.display()
+        );
+        let prompt2 = format!(
+            "bash: {}\nmarker: {}\nwait_file: {}\nscript: true\n",
+            bash.display(),
+            cli2_pid_file.display(),
+            release2.display()
+        );
+        let run1 = quest_with(id, task_id, "task", None, 2, &prompt1);
+        let run2 = quest_with(id, task_id, "review", None, 60, &prompt2);
+        let lease1 = run1["lease_id"].as_str().unwrap().to_string();
+        let lease2 = run2["lease_id"].as_str().unwrap().to_string();
+        api.asked.jobs.lock().unwrap().extend([run1, run2]);
+        let runner = place.runner_with(&api.address, id, |command| {
+            with_the_fake_cli(&place, command);
+            command
+                .env("WORLD_RUN_CONCURRENCY", "4")
+                .env("WORLD_TASK_SANDBOX", "off");
+        });
+        let server = wait_pid(&server_pid_file, &runner.text());
+        let cli1 = wait_pid(&cli1_pid_file, &runner.text());
+        let cli2 = wait_pid(&cli2_pid_file, &runner.text());
+        assert!(wait_for(|| api.result_of(&lease1).is_some()), "run 1 did not time out:\n{}", runner.text());
+        assert!(wait_for(|| !cli1.runs()), "stopped run 1 cli {} still alive", cli1.0);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(cli2.runs(), "run 2 cli {} died when run 1 stopped", cli2.0);
+        assert!(server.runs(), "quest server {} died while run 2 was still active", server.0);
+        std::fs::write(&release2, "go").unwrap();
+        assert!(wait_for(|| api.result_of(&lease2).is_some()), "run 2 did not finish:\n{}", runner.text());
+        assert!(wait_for(|| !server.runs()), "quest server {} survived after last run ended:\n{}", server.0, runner.text());
+    }
+
+    #[test]
+    fn two_concurrent_quests_do_not_affect_each_other() {
+        let Some(bash) = bash().filter(|_| Command::new("node").arg("--version").output().is_ok()) else {
+            eprintln!("skipped: node or Git Bash is not installed");
+            return;
+        };
+        let (api, place) = (Api::new(), Place::new());
+        fake_opencode(&place.0.join("bin"));
+        let id = uuid::Uuid::new_v4();
+        let (q1, q2) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let (p1, p2) = (place.0.join("q1.pid"), place.0.join("q2.pid"));
+        let (go1, go2) = (place.0.join("q1.go"), place.0.join("q2.go"));
+        let make_prompt = |pid_file: &Path, release: &Path| {
+            let posix = pid_file.display().to_string().replace('\\', "/");
+            let script = format!(
+                r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{posix}" > server.js; node server.js </dev/null >/dev/null 2>&1 & while [ ! -s "{posix}" ]; do sleep 0.05; done"#
+            );
+            format!("bash: {}\nwait_file: {}\nscript: {script}\n", bash.display(), release.display())
+        };
+        let job1 = quest_with(id, q1, "task", None, 60, &make_prompt(&p1, &go1));
+        let job2 = quest_with(id, q2, "task", None, 60, &make_prompt(&p2, &go2));
+        let lease1 = job1["lease_id"].as_str().unwrap().to_string();
+        let lease2 = job2["lease_id"].as_str().unwrap().to_string();
+        api.asked.jobs.lock().unwrap().extend([job1, job2]);
+        let runner = place.runner_with(&api.address, id, |command| {
+            with_the_fake_cli(&place, command);
+            command
+                .env("WORLD_RUN_CONCURRENCY", "4")
+                .env("WORLD_TASK_SANDBOX", "off");
+        });
+        let s1 = wait_pid(&p1, &runner.text());
+        let s2 = wait_pid(&p2, &runner.text());
+        assert!(s1.runs() && s2.runs());
+        std::fs::write(&go1, "go").unwrap();
+        assert!(wait_for(|| api.result_of(&lease1).is_some()), "{}", runner.text());
+        assert!(wait_for(|| !s1.runs()), "quest 1 server {} survived", s1.0);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(s2.runs(), "quest 2 server {} was killed by quest 1 ending", s2.0);
+        std::fs::write(&go2, "go").unwrap();
+        assert!(wait_for(|| api.result_of(&lease2).is_some()), "{}", runner.text());
+        assert!(wait_for(|| !s2.runs()), "quest 2 server {} survived", s2.0);
+    }
+
+    #[test]
+    fn hard_killed_runner_leaves_no_quest_or_chat_processes_after_five_seconds() {
+        let Some(bash) = bash().filter(|_| Command::new("node").arg("--version").output().is_ok()) else {
+            eprintln!("skipped: node or Git Bash is not installed");
+            return;
+        };
+        let (api, place) = (Api::new(), Place::new());
+        fake_opencode(&place.0.join("bin"));
+        let id = uuid::Uuid::new_v4();
+        let q_cli = place.0.join("q_cli.pid");
+        let q_srv = place.0.join("q_srv.pid");
+        let c_cli = place.0.join("c_cli.pid");
+        let c_srv = place.0.join("c_srv.pid");
+        let never = place.0.join("never.go");
+        let make_prompt = |cli_marker: &Path, srv_marker: &Path| {
+            let posix = srv_marker.display().to_string().replace('\\', "/");
+            let script = format!(
+                r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{posix}" > server.js; node server.js </dev/null >/dev/null 2>&1 & while [ ! -s "{posix}" ]; do sleep 0.05; done"#
+            );
+            format!(
+                "bash: {}\nmarker: {}\nwait_file: {}\nscript: {script}\n",
+                bash.display(),
+                cli_marker.display(),
+                never.display()
+            )
+        };
+        let quest_job = quest_with(id, uuid::Uuid::new_v4(), "task", None, 60, &make_prompt(&q_cli, &q_srv));
+        let chat_job = chat_turn(id, &make_prompt(&c_cli, &c_srv));
+        api.asked.jobs.lock().unwrap().extend([quest_job, chat_job]);
+        let mut runner = place.runner_with(&api.address, id, |command| {
+            with_the_fake_cli(&place, command);
+            command
+                .env("WORLD_RUN_CONCURRENCY", "4")
+                .env("WORLD_INBOX_CONCURRENCY", "4")
+                .env("WORLD_WARM_SESSIONS", "0")
+                .env("WORLD_TASK_SANDBOX", "off");
+        });
+        let tracked = [
+            wait_pid(&q_cli, &runner.text()),
+            wait_pid(&q_srv, &runner.text()),
+            wait_pid(&c_cli, &runner.text()),
+            wait_pid(&c_srv, &runner.text()),
+        ];
+        assert!(tracked.iter().all(Leftover::runs));
+        runner.child.kill().unwrap();
+        runner.child.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tracked.iter().any(Leftover::runs) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let survivors: Vec<u32> = tracked.iter().filter(|p| p.runs()).map(|p| p.0).collect();
+        assert!(survivors.is_empty(), "processes survived hard runner kill after 5s: {survivors:?}");
+    }
+
+    #[test]
+    fn fifty_sequential_quests_do_not_grow_runner_handle_count() {
+        let (api, place) = (Api::new(), Place::new());
+        fake_opencode(&place.0.join("bin"));
+        let id = uuid::Uuid::new_v4();
+        let runner = place.runner_with(&api.address, id, |command| {
+            with_the_fake_cli(&place, command);
+            command
+                .env("WORLD_RUN_CONCURRENCY", "1")
+                .env("WORLD_TASK_SANDBOX", "off");
+        });
+        let run_one = |index: usize| {
+            let job = quest_with(id, uuid::Uuid::new_v4(), "task", None, 60, "sleep_ms: 1\noutput: ok\n");
+            let lease = job["lease_id"].as_str().unwrap().to_string();
+            api.asked.jobs.lock().unwrap().push(job);
+            assert!(wait_for(|| api.result_of(&lease).is_some()), "quest {index} did not complete:\n{}", runner.text());
+        };
+        for i in 0..5 {
+            run_one(i);
+        }
+        let before = process_handle_count(runner.child.id()).expect("runner handle count before");
+        for i in 0..50 {
+            run_one(i + 5);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let after = process_handle_count(runner.child.id()).expect("runner handle count after");
+        assert!(
+            after <= before + 25,
+            "runner handle count grew across 50 quests: before={before}, after={after}"
+        );
+    }
+
+    #[test]
+    fn unrelated_user_process_in_same_quest_folder_is_never_touched() {
+        let Some(bash) = bash().filter(|_| Command::new("node").arg("--version").output().is_ok()) else {
+            eprintln!("skipped: node or Git Bash is not installed");
+            return;
+        };
+        let (api, place) = (Api::new(), Place::new());
+        fake_opencode(&place.0.join("bin"));
+        let id = uuid::Uuid::new_v4();
+        let task_id = uuid::Uuid::new_v4();
+        let workspace = place.root().join("workspaces").join("tasks").join(task_id.to_string()).join("world");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let user_pid_file = place.0.join("user.pid");
+        let quest_pid_file = place.0.join("quest.pid");
+        let release = place.0.join("user_test.go");
+        std::fs::write(
+            workspace.join("server.js"),
+            "require('fs').writeFileSync(process.env.PID_OUT, String(process.pid)); setInterval(() => {}, 1000);\n",
+        )
+        .unwrap();
+        let mut user_cmd = Command::new("node");
+        user_cmd
+            .arg("server.js")
+            .current_dir(&workspace)
+            .env("PID_OUT", &user_pid_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut user_child = user_cmd.spawn().unwrap();
+        let user_server = wait_pid(&user_pid_file, "user server failed to start");
+        assert!(user_server.runs());
+
+        let quest_pid_posix = quest_pid_file.display().to_string().replace('\\', "/");
+        let script = format!(
+            r#"PID_OUT="{quest_pid_posix}" node server.js </dev/null >/dev/null 2>&1 & while [ ! -s "{quest_pid_posix}" ]; do sleep 0.05; done"#
+        );
+        let prompt = format!(
+            "bash: {}\nwait_file: {}\nscript: {script}\n",
+            bash.display(),
+            release.display()
+        );
+        let job = quest_with(id, task_id, "task", None, 60, &prompt);
+        let lease = job["lease_id"].as_str().unwrap().to_string();
+        api.asked.jobs.lock().unwrap().push(job);
+        let mut runner = place.runner_with(&api.address, id, |command| {
+            with_the_fake_cli(&place, command);
+            command.env("WORLD_TASK_SANDBOX", "off");
+        });
+        let quest_server = wait_pid(&quest_pid_file, &runner.text());
+        assert!(quest_server.runs());
+        std::fs::write(&release, "go").unwrap();
+        assert!(wait_for(|| api.result_of(&lease).is_some()), "{}", runner.text());
+        assert!(wait_for(|| !quest_server.runs()), "quest server {} survived", quest_server.0);
+        assert!(user_server.runs(), "user process {} was touched by quest end", user_server.0);
+        runner.child.kill().unwrap();
+        runner.child.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(user_server.runs(), "user process {} was touched by runner kill", user_server.0);
+        let _ = user_child.kill();
+        let _ = user_child.wait();
+    }
 }

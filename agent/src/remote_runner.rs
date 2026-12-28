@@ -2364,8 +2364,12 @@ async fn execute_job(
         if DISK_GATED_KINDS.contains(&job_ref.kind.as_str()) {
             workspaces::guard(api.as_ref(), root).await?;
         }
-        let _active = workspaces::activate(root, job_ref.lease_id, &job_ref.workspace.key);
-        let outcome = execute_job_inner(api.as_ref(), root, job_ref, storage, warm, job_state, event_drain_ref).await;
+        let active = workspaces::activate(root, job_ref.lease_id, &job_ref.workspace.key);
+        let outcome = crate::quest_storage::scope_job(
+            active.quest_id(),
+            execute_job_inner(api.as_ref(), root, job_ref, storage, warm, job_state, event_drain_ref),
+        )
+        .await;
         if let ("task" | "followup", Some(repo)) = (job_ref.kind.as_str(), job_ref.workspace.repo.clone()) {
             let (root, tree) = (root.to_path_buf(), root.join("workspaces").join(&job_ref.workspace.key));
             tokio::spawn(async move { build_cache::keep_seed(&root, &repo, &tree).await });

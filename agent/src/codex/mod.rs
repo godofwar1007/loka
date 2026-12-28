@@ -368,7 +368,7 @@ async fn run_exec(opts: CliOptions<'_>) -> Result<CliResult> {
     );
 
     let state = own_cli_state().await;
-    let mut child = cmd.spawn().context(
+    let mut child = crate::cli::spawn_in_job(&mut cmd).context(
         "Failed to spawn codex CLI — is it installed? Run: npm install -g @openai/codex",
     )?;
     crate::cli::announce_spawn(opts.event_tx.as_ref(), &child);

@@ -1059,7 +1059,7 @@ impl RpcProbe {
         cmd.stdin(std::process::Stdio::piped());
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
-        let mut child = cmd.spawn().context("Failed to spawn omp in rpc mode")?;
+        let mut child = crate::cli::spawn_in_job(&mut cmd).context("Failed to spawn omp in rpc mode")?;
         announce_omp_spawn(opts.event_tx.as_ref(), &child)?;
         let stderr = stderr_tail(child.stderr.take(), opts.redactor());
         let stdin = child.stdin.take().context("omp stdin missing")?;
@@ -2126,8 +2126,7 @@ fn turn_result(turn: Turn, session_id: Option<String>, stderr: &str) -> Result<C
 async fn spawn_rpc_once(program: &str, opts: &CliOptions<'_>, sessions: PathBuf, label: &str) -> Result<std::result::Result<WarmOmp, String>> {
     let (mut cmd, run_dir, model) = build_command_with_program(program, opts, true, sessions).await?;
     info!(dir = %opts.working_dir.display(), model = %model, fork = opts.fork, "{label}");
-    let mut child = cmd
-        .spawn()
+    let mut child = crate::cli::spawn_in_job(&mut cmd)
         .context("Failed to spawn omp CLI. Install it with: bun install -g @oh-my-pi/pi-coding-agent")?;
     let root = announce_omp_spawn(opts.event_tx.as_ref(), &child)?;
     let stderr = stderr_tail(child.stderr.take(), opts.redactor());
@@ -2303,8 +2302,7 @@ async fn run_print(opts: CliOptions<'_>) -> Result<CliResult> {
         "Invoking omp CLI"
     );
 
-    let mut child = cmd
-        .spawn()
+    let mut child = crate::cli::spawn_in_job(&mut cmd)
         .context("Failed to spawn omp CLI. Install it with: bun install -g @oh-my-pi/pi-coding-agent")?;
     announce_omp_spawn(opts.event_tx.as_ref(), &child)?;
     let stderr = stderr_tail(child.stderr.take(), opts.redactor());

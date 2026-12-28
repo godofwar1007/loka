@@ -274,7 +274,7 @@ impl AppServer {
         cmd.stderr(std::process::Stdio::piped());
         info!(dir = %opts.working_dir.display(), model = opts.model, outer_sandbox, "Starting warm Codex app-server");
         let _state = own_cli_state().await;
-        let mut child = cmd.spawn().context("Failed to spawn codex app-server")?;
+        let mut child = crate::cli::spawn_in_job(&mut cmd).context("Failed to spawn codex app-server")?;
         let root = crate::cli::announce_spawn(opts.event_tx.as_ref(), &child);
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("codex stdin missing"))?;
         let stdout = BufReader::new(child.stdout.take().ok_or_else(|| anyhow!("codex stdout missing"))?).lines();

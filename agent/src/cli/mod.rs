@@ -809,6 +809,10 @@ pub(crate) fn job_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::proces
     command.into()
 }
 
+pub(crate) fn spawn_in_job(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+    crate::quest_storage::spawn_in_job(cmd)
+}
+
 const JOB_GIT_CONFIG: [(&str, &str); 2] =
     [("safe.directory", "*"), ("credential.https://github.com.helper", "!gh auth git-credential")];
 

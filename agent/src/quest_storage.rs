@@ -5,7 +5,9 @@ use std::time::{Duration, SystemTime};
 
 use loka_shared::platform::{disk_bytes, is_same_folder};
 pub(crate) use loka_shared::platform::process::mentions;
-use loka_shared::platform::process::{ProcessId, identify_processes, leftover_trees, list_commands, list_commands_with_parent};
+use loka_shared::platform::process::{
+    ProcessId, ProcessJob, ProcessTreeGuard, identify_processes, leftover_trees, list_commands, list_commands_with_parent,
+};
 use loka_shared::run_recording::LOW_DISK_BYTES;
 use tracing::warn;
 use uuid::Uuid;
@@ -141,16 +143,93 @@ pub(crate) fn find_quest_folders(layout: &Layout) -> QuestFolders {
     QuestFolders { quests, unowned }
 }
 
-pub(crate) static ACTIVE: Mutex<Vec<(Uuid, String)>> = Mutex::new(Vec::new());
+#[derive(Default)]
+struct QuestJobs {
+    active: Vec<(Uuid, String)>,
+    runner: Option<ProcessJob>,
+    quests: HashMap<Uuid, ProcessJob>,
+}
+
+static JOBS: Mutex<Option<QuestJobs>> = Mutex::new(None);
+
+tokio::task_local! {
+    static CURRENT_QUEST: Option<Uuid>;
+}
+
+pub(crate) async fn scope_job<F: std::future::Future>(quest: Option<Uuid>, future: F) -> F::Output {
+    CURRENT_QUEST.scope(quest, future).await
+}
+
+fn runner_and_quest_jobs(quest: Option<Uuid>) -> std::io::Result<(ProcessJob, Option<ProcessJob>)> {
+    let mut guard = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    let jobs = guard.get_or_insert_with(QuestJobs::default);
+    let runner = match jobs.runner.as_ref() {
+        Some(job) => job.clone(),
+        None => {
+            let job = ProcessJob::new()?;
+            jobs.runner = Some(job.clone());
+            job
+        }
+    };
+    let quest_job = match quest {
+        Some(id) => match jobs.quests.get(&id) {
+            Some(job) => Some(job.clone()),
+            None => {
+                let job = ProcessJob::new()?;
+                jobs.quests.insert(id, job.clone());
+                Some(job)
+            }
+        },
+        None => None,
+    };
+    Ok((runner, quest_job))
+}
+
+pub(crate) fn spawn_in_job(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+    let quest = CURRENT_QUEST.try_with(|quest| *quest).ok().flatten();
+    let (runner, quest_job) = runner_and_quest_jobs(quest)?;
+    runner.spawn_tokio_nested(quest_job.as_ref(), cmd)
+}
+
+pub(crate) fn spawn_runner_tree_guard(
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<(tokio::process::Child, ProcessTreeGuard)> {
+    let (runner, _) = runner_and_quest_jobs(None)?;
+    runner.spawn_tree_guard_tokio(cmd)
+}
 
 pub(crate) struct Active {
     lease: Uuid,
     quest: Option<(Layout, Uuid)>,
 }
 
+impl Active {
+    pub(crate) fn quest_id(&self) -> Option<Uuid> {
+        self.quest.as_ref().map(|(_, quest)| *quest)
+    }
+}
+
 impl Drop for Active {
     fn drop(&mut self) {
-        ACTIVE.lock().unwrap().retain(|(lease, _)| *lease != self.lease);
+        let ended_job = {
+            let mut guard = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            let jobs = guard.get_or_insert_with(QuestJobs::default);
+            jobs.active.retain(|(lease, _)| *lease != self.lease);
+            match self.quest.as_ref() {
+                Some((_, quest))
+                    if !jobs
+                        .active
+                        .iter()
+                        .any(|(_, running)| *running == crate::cli::quest_temp_name(*quest)) =>
+                {
+                    jobs.quests.remove(quest)
+                }
+                _ => None,
+            }
+        };
+        if let Some(job) = ended_job {
+            job.terminate();
+        }
         if let (Some((layout, quest)), Ok(runtime)) = (self.quest.take(), tokio::runtime::Handle::try_current()) {
             runtime.spawn(async move { quest_run_ended(&layout, quest).await });
         }
@@ -159,13 +238,22 @@ impl Drop for Active {
 
 pub(crate) fn activate(layout: &Layout, lease: Uuid, quest: Option<Uuid>) -> Active {
     if let Some(quest) = quest {
-        ACTIVE.lock().unwrap().push((lease, crate::cli::quest_temp_name(quest)));
+        let mut guard = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get_or_insert_with(QuestJobs::default)
+            .active
+            .push((lease, crate::cli::quest_temp_name(quest)));
     }
     Active { lease, quest: quest.map(|quest| (layout.clone(), quest)) }
 }
 
 pub(crate) fn quest_running(name: &str) -> bool {
-    ACTIVE.lock().unwrap().iter().any(|(_, running)| running == name)
+    let mut guard = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(QuestJobs::default)
+        .active
+        .iter()
+        .any(|(_, running)| running == name)
 }
 
 pub(crate) const CACHE_TAG: &str = "CACHEDIR.TAG";

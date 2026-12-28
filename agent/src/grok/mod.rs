@@ -108,8 +108,7 @@ async fn run_inner(opts: &CliOptions<'_>, prompt_path: &std::path::Path) -> Resu
         "Invoking Grok CLI"
     );
 
-    let mut child = cmd
-        .spawn()
+    let mut child = crate::cli::spawn_in_job(&mut cmd)
         .context("Failed to spawn grok CLI — is it installed and logged in? Run: grok login")?;
 
     let stderr_handle = {

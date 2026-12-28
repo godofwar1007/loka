@@ -861,7 +861,7 @@ async fn spawn(key: String, spec: Arc<Spec>, dir: &Path, uid: Option<JobUid>) ->
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
         cmd.kill_on_drop(true);
-        loka_shared::platform::process::ProcessTreeGuard::spawn_tokio(&mut cmd)
+        crate::quest_storage::spawn_runner_tree_guard(&mut cmd)
             .with_context(|| format!("could not start {command}"))
     })
     .await?;
