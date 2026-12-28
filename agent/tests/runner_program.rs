@@ -711,14 +711,53 @@ mod windows {
         what()
     }
 
+    fn assert_git_bash_tmp_is_unpinned(bash: &Path) {
+        let probe_dir = std::env::temp_dir().join(format!("loka-tmp-probe-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&probe_dir).unwrap();
+        let expected = loka_shared::platform::normal_path(std::fs::canonicalize(&probe_dir).unwrap());
+        let mut cmd = Command::new(bash);
+        cmd.env_clear()
+            .args(["-c", "cygpath -w /tmp"])
+            .env("TEMP", &probe_dir)
+            .env("TMP", &probe_dir)
+            .env("USERPROFILE", &probe_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", system_root);
+        }
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+        let output = cmd.output().expect("probe Git Bash /tmp");
+        assert!(
+            output.status.success(),
+            "Git Bash /tmp probe failed ({:?}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let actual = std::fs::canonicalize(&raw)
+            .map(loka_shared::platform::normal_path)
+            .unwrap_or_else(|_| PathBuf::from(&raw));
+        let _ = std::fs::remove_dir_all(&probe_dir);
+        wait_for_no_git_msys_processes(bash);
+        assert_eq!(
+            actual,
+            expected,
+            "Another Git Bash process on this machine already pinned /tmp to {} (probe set TEMP={}); close other Git Bash processes and re-run",
+            actual.display(),
+            expected.display()
+        );
+    }
+
     #[test]
     fn git_bash_hold_pins_tmp_survives_cleanup_and_ends_with_runner() {
         let Some(bash) = bash() else {
-            eprintln!("skipped: Git Bash is not installed");
-            return;
+            panic!("Git Bash is not installed; cannot run git_bash_hold_pins_tmp_survives_cleanup_and_ends_with_runner");
         };
         let _exclusive = RUNNER_ACCESS.write().unwrap_or_else(|e| e.into_inner());
         wait_for_no_git_msys_processes(&bash);
+        assert_git_bash_tmp_is_unpinned(&bash);
         let (api, place) = (Api::new(), Place::exclusive());
         fake_opencode(&place.0.join("bin"));
         let normal_temp = loka_shared::platform::normal_path(std::fs::canonicalize(place.0.join("temp")).unwrap());
