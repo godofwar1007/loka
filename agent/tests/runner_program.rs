@@ -427,11 +427,24 @@ mod windows {
         let shell = || std::fs::read_to_string(&started).ok()?.trim().parse::<u32>().ok();
         assert!(wait_for(|| shell().is_some()), "{}", runner.text());
         let shell = Leftover(shell().unwrap());
+        let shell_id = identify_processes([shell.0]);
         api.asked.new_rules.store(true, Ordering::SeqCst);
         assert!(wait_for(|| api.result_of(lease).is_some()), "{}", runner.text());
         let result = api.result_of(lease).unwrap();
         assert!(result["error"].as_str().is_some_and(|error| error.contains("stopped when rules were added")), "{result}");
-        assert!(!shell.runs(), "the shell of the stopped run still runs");
+        if shell.runs() {
+            let started_at = Instant::now();
+            while shell.runs() && started_at.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let same_process = shell_id.first().is_some_and(|id| id.still_matches());
+            panic!(
+                "the shell of the stopped run still ran right after the report (lived_ms={}, still_running={}, same_process={same_process})\n{}",
+                started_at.elapsed().as_millis(),
+                shell.runs(),
+                runner.text()
+            );
+        }
     }
 
     #[test]

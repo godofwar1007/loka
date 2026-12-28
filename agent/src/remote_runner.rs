@@ -2181,10 +2181,12 @@ async fn execute_job(
     let started_at = tokio::time::Instant::now();
     let timeout = tokio::time::sleep(Duration::from_secs(job.timeout_secs.max(1)));
     tokio::pin!(timeout);
+    let mut keeper_stopped = false;
     let result = loop {
         tokio::select! {
             result = &mut execution => break result,
             stopped = &mut keeper.stop_rx => {
+                keeper_stopped = true;
                 break Err(stopped.unwrap_or_else(|_| anyhow!("lease heartbeat task ended unexpectedly")));
             }
             Ok(()) = keeper.timeout_rx.changed() => {
@@ -2201,7 +2203,9 @@ async fn execute_job(
             }
         }
     };
-    let result = rules_stop_first(result, keeper.rules_stopped.load(Ordering::SeqCst));
+    let rules_stopped = keeper.rules_stopped.load(Ordering::SeqCst);
+    wait_for_rules_stop(&mut keeper.stop_rx, rules_stopped, keeper_stopped).await;
+    let result = rules_stop_first(result, rules_stopped);
     drop(keeper);
     drop(execution);
     finish_event_drain(&mut event_drain).await;
@@ -2436,6 +2440,16 @@ fn started_fresh(mut job: RunnerJob) -> RunnerJob {
         .collect::<Vec<_>>()
         .join("\n\n");
     job
+}
+
+async fn wait_for_rules_stop(
+    stop_rx: &mut tokio::sync::oneshot::Receiver<anyhow::Error>,
+    rules_stopped: bool,
+    keeper_stopped: bool,
+) {
+    if cfg!(windows) && rules_stopped && !keeper_stopped {
+        let _ = tokio::time::timeout(Duration::from_secs(5), stop_rx).await;
+    }
 }
 
 async fn terminate_processes(pids: &Mutex<Vec<cli::ProcessRoot>>) {
@@ -7557,5 +7571,42 @@ providers:
 
         let _ = std::fs::remove_dir_all(crate::cli::private_temp_root().join(crate::cli::quest_temp_name(non_repo_quest)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn rules_stop_waits_for_lease_keeper_to_finish_stopping_the_tree() {
+        let mut cmd = tokio::process::Command::new("ping");
+        cmd.args(["-n", "60", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let (mut child, _guard) = loka_shared::platform::process::ProcessTreeGuard::spawn_tokio(&mut cmd).unwrap();
+        let pid = child.id().unwrap();
+        let root = cli::ProcessRoot::of(&child).unwrap();
+        let pids: SpawnedPids = Arc::new(Mutex::new(vec![root]));
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+        let rules_stopped = Arc::new(AtomicBool::new(false));
+        let flagged = rules_stopped.clone();
+        let started = Arc::new(Notify::new());
+        let started_flag = started.clone();
+        let keeper_pids = pids.clone();
+
+        let keeper = AbortOnDrop(tokio::spawn(async move {
+            flagged.store(true, Ordering::SeqCst);
+            started_flag.notify_one();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            terminate_processes(&keeper_pids).await;
+            let _ = stop_tx.send(anyhow!(crate::cmd_hub::RULES_STOPPED));
+        }));
+
+        started.notified().await;
+        wait_for_rules_stop(&mut stop_rx, rules_stopped.load(Ordering::SeqCst), false).await;
+        drop(keeper);
+
+        let alive = loka_shared::platform::process::is_process_alive(pid);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        assert!(!alive, "child process {pid} still ran when execute_job dropped LeaseKeeper");
     }
 }
