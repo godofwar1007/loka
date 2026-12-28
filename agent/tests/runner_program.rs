@@ -1476,4 +1476,120 @@ mod windows {
         let _ = user_child.kill();
         let _ = user_child.wait();
     }
+
+    #[test]
+    fn shared_mcp_server_survives_quest_end_and_stops_when_runner_is_killed() {
+        let Some(bash) = bash() else {
+            panic!("Git Bash is not installed");
+        };
+        assert!(Command::new("node").arg("--version").output().is_ok(), "node is not installed");
+        let (api, place) = (Api::new(), Place::new());
+        fake_opencode(&place.0.join("bin"));
+        let id = uuid::Uuid::new_v4();
+        let task_id = uuid::Uuid::new_v4();
+
+        let mcp_pid_file = place.0.join("shared_mcp.pid");
+        let quest_srv_pid_file = place.0.join("quest_srv.pid");
+        let reply_file = place.0.join("mcp_reply.txt");
+        let mcp_server_js = place.0.join("shared_mcp.js");
+        let call_shim_js = place.0.join("call_shim.js");
+
+        std::fs::write(
+            &mcp_server_js,
+            concat!(
+                "const fs = require('fs');\n",
+                "const readline = require('readline');\n",
+                "fs.writeFileSync(process.env.MCP_PID_FILE, String(process.pid));\n",
+                "setInterval(() => {}, 1000);\n",
+                "const rl = readline.createInterface({ input: process.stdin });\n",
+                "rl.on('line', (line) => {\n",
+                "  if (!line.trim()) return;\n",
+                "  const msg = JSON.parse(line);\n",
+                "  if (msg.method === 'initialize') {\n",
+                "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'fake-shared', version: '1.0' } } }) + '\\n');\n",
+                "  } else if (msg.method === 'tools/list') {\n",
+                "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'ping', description: 'ping', inputSchema: { type: 'object' } }] } }) + '\\n');\n",
+                "  }\n",
+                "});\n",
+            ),
+        )
+        .unwrap();
+
+        std::fs::write(
+            &call_shim_js,
+            concat!(
+                "const fs = require('fs');\n",
+                "const { spawn } = require('child_process');\n",
+                "const readline = require('readline');\n",
+                "const cfg = JSON.parse(fs.readFileSync(process.env.OPENCODE_CONFIG, 'utf8'));\n",
+                "const cmd = cfg.mcp.shared_tool.command;\n",
+                "const child = spawn(cmd[0], cmd.slice(1), { stdio: ['pipe', 'pipe', 'pipe'] });\n",
+                "const rl = readline.createInterface({ input: child.stdout });\n",
+                "let stderr = '';\n",
+                "child.stderr.on('data', (d) => { stderr += d.toString(); });\n",
+                "const timer = setTimeout(() => { console.error('shim timeout: ' + stderr); process.exit(2); }, 25000);\n",
+                "rl.on('line', (line) => {\n",
+                "  if (!line.trim()) return;\n",
+                "  const msg = JSON.parse(line);\n",
+                "  if (msg.id === 1) {\n",
+                "    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\\n');\n",
+                "    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\\n');\n",
+                "  } else if (msg.id === 2) {\n",
+                "    clearTimeout(timer);\n",
+                "    fs.writeFileSync(process.argv[2], line);\n",
+                "    child.stdin.end();\n",
+                "    process.exit(0);\n",
+                "  }\n",
+                "});\n",
+                "child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } } }) + '\\n');\n",
+            ),
+        )
+        .unwrap();
+
+        let quest_srv_posix = quest_srv_pid_file.display().to_string().replace('\\', "/");
+        let call_shim_posix = call_shim_js.display().to_string().replace('\\', "/");
+        let reply_posix = reply_file.display().to_string().replace('\\', "/");
+        let script = format!(
+            r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{quest_srv_posix}" > server.js; node server.js </dev/null >/dev/null 2>&1 & while [ ! -s "{quest_srv_posix}" ]; do sleep 0.05; done; node "{call_shim_posix}" "{reply_posix}""#
+        );
+        let prompt = format!("bash: {}\nscript: {script}\n", bash.display());
+        let mut job = quest_with(id, task_id, "task", None, 60, &prompt);
+        job["mcp_servers"] = json!({
+            "shared_tool": {
+                "command": "node",
+                "args": [mcp_server_js.display().to_string()],
+                "shared": true,
+                "env": {
+                    "MCP_PID_FILE": mcp_pid_file.display().to_string()
+                }
+            }
+        });
+        let lease = job["lease_id"].as_str().unwrap().to_string();
+        api.asked.jobs.lock().unwrap().push(job);
+
+        let mut runner = place.runner_with(&api.address, id, |command| {
+            with_the_fake_cli(&place, command);
+            command.env("WORLD_TASK_SANDBOX", "off");
+        });
+
+        let quest_srv = wait_pid(&quest_srv_pid_file, &runner.text());
+        let mcp_srv = wait_pid(&mcp_pid_file, &runner.text());
+        assert!(wait_for(|| api.result_of(&lease).is_some()), "quest did not complete:\n{}", runner.text());
+        let result = api.result_of(&lease).unwrap();
+        assert_eq!(result["exit_code"].as_i64(), Some(0), "quest failed: {result}\n{}", runner.text());
+        let reply = std::fs::read_to_string(&reply_file).expect("shim reply written");
+        assert!(reply.contains("ping"), "shared MCP server did not answer tools/list: {reply}");
+
+        assert!(wait_for(|| !quest_srv.runs()), "quest server {} survived quest end", quest_srv.0);
+        std::thread::sleep(Duration::from_millis(800));
+        assert!(mcp_srv.runs(), "shared MCP server {} died when quest ended:\n{}", mcp_srv.0, runner.text());
+
+        runner.child.kill().unwrap();
+        runner.child.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while mcp_srv.runs() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!mcp_srv.runs(), "shared MCP server {} survived hard runner kill after 5s", mcp_srv.0);
+    }
 }
