@@ -235,7 +235,7 @@ pub(super) fn identify_child(child: &tokio::process::Child, pid: u32) -> Option<
 fn verify_parent_birth_order(child_start: Option<u64>, parent_start: Option<u64>) -> bool {
     match (child_start, parent_start) {
         (Some(child), Some(parent)) => parent <= child,
-        _ => true,
+        _ => false,
     }
 }
 
@@ -1032,7 +1032,9 @@ mod tests {
         while process_start(root.pid).is_some() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert_eq!(process_parents().await.unwrap().get(&running.0), Some(&root.pid));
+        assert_eq!(snapshot_parents().unwrap().get(&running.0), Some(&root.pid));
+        assert_eq!(parent_pid_checked(running.0), ProcessLookup::Missing);
+        assert_eq!(process_parents().await.unwrap().get(&running.0), Some(&0));
         let trees = crate::platform::process::process_trees(&[root.into()]).await;
         assert_eq!(trees, vec![]);
         assert!(is_process_alive(running.0));
@@ -1071,8 +1073,9 @@ mod tests {
         assert!(verify_parent_birth_order(Some(100), Some(100)));
         assert!(verify_parent_birth_order(Some(200), Some(100)));
         assert!(!verify_parent_birth_order(Some(100), Some(200)));
-        assert!(verify_parent_birth_order(Some(100), None));
-        assert!(verify_parent_birth_order(None, Some(100)));
+        assert!(!verify_parent_birth_order(Some(100), None));
+        assert!(!verify_parent_birth_order(None, Some(100)));
+        assert!(!verify_parent_birth_order(None, None));
 
         let me = std::process::id();
         let my_start = process_start(me).expect("self start");
@@ -1191,6 +1194,60 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
         assert!(wait_until_dead(sleeper), "a Git Bash child must not escape the job");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_and_chained_unknown_links_never_reach_a_foreign_app() {
+        let raw = BTreeMap::from([
+            (100, 0),
+            (101, 100),
+            (200, 100),
+            (300, 200),
+            (301, 200),
+            (400, 100),
+            (401, 400),
+            (402, 401),
+        ]);
+        let starts = BTreeMap::from([
+            (100, 500u64),
+            (101, 550u64),
+            (300, 400u64),
+            (301, 600u64),
+            (402, 700u64),
+        ]);
+        let filtered = filter_stale_parent_edges(raw, |pid| starts.get(&pid).copied());
+        assert_eq!(filtered.get(&101), Some(&100));
+        assert_eq!(filtered.get(&200), Some(&0));
+        assert_eq!(filtered.get(&300), Some(&0));
+        assert_eq!(filtered.get(&301), Some(&0));
+        assert_eq!(filtered.get(&400), Some(&0));
+        assert_eq!(filtered.get(&401), Some(&0));
+        assert_eq!(filtered.get(&402), Some(&0));
+        assert_eq!(crate::platform::process::descendants_of(&[100], filtered), vec![101]);
+    }
+
+    #[tokio::test]
+    async fn a_process_that_ends_mid_check_does_not_link_its_child_to_the_root() {
+        let me = std::process::id();
+        let (mid, child) = exited_parent_with_running_child();
+        let mid_pid = mid.id();
+        let mut raw = snapshot_parents().expect("snapshot_parents");
+        add_exited_parents(&mut raw, exited_parent);
+        assert_eq!(raw.get(&child.0), Some(&mid_pid));
+        assert_eq!(raw.get(&mid_pid), Some(&me));
+        drop(mid);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_start(mid_pid).is_some() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(process_start(mid_pid).is_none());
+        let filtered = filter_stale_parent_edges(raw, process_start);
+        assert_eq!(filtered.get(&mid_pid), Some(&0));
+        assert_eq!(filtered.get(&child.0), Some(&0));
+        let found = crate::platform::process::descendants_of(&[me], filtered);
+        assert!(!found.contains(&mid_pid));
+        assert!(!found.contains(&child.0));
+        assert!(is_process_alive(child.0));
     }
 
     #[test]
