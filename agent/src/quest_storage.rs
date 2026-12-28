@@ -518,17 +518,31 @@ mod tests {
 
     #[test]
     fn a_deleted_folder_keeps_the_other_forms_of_its_name() {
-        let dir = std::env::temp_dir().join(format!("loka-q-{}", &Uuid::new_v4().simple().to_string()[..12]));
-        std::fs::create_dir(&dir).unwrap();
-        let before = spellings(&dir);
-        std::fs::remove_dir(&dir).unwrap();
-        let after = spellings(&dir);
-        assert_eq!(after[0], dir.to_string_lossy());
-        for form in loka_shared::platform::path_aliases(&dir) {
-            let form = form.to_string_lossy().into_owned();
-            assert!(before.contains(&form) && after.contains(&form), "{form}: {before:?} {after:?}");
+        let check = |parent: &Path| {
+            let dir = parent.join(format!("loka-q-{}", &Uuid::new_v4().simple().to_string()[..12]));
+            std::fs::create_dir(&dir).unwrap();
+            let before = spellings(&dir);
+            std::fs::remove_dir(&dir).unwrap();
+            let after = spellings(&dir);
+            assert_eq!(after[0], dir.to_string_lossy());
+            for form in loka_shared::platform::path_aliases(&dir) {
+                let form = form.to_string_lossy().into_owned();
+                assert!(before.contains(&form) && after.contains(&form), "{form}: {before:?} {after:?}");
+            }
+            assert_eq!(after.len(), 1 + loka_shared::platform::path_aliases(&dir).len(), "{after:?}");
+        };
+        check(&std::env::temp_dir());
+        #[cfg(windows)]
+        {
+            let base = std::fs::canonicalize(std::env::temp_dir())
+                .unwrap()
+                .join(format!("loka deleted parent {}", Uuid::new_v4().simple()));
+            let parent = base.join("Long Temp Parent With Spaces");
+            std::fs::create_dir_all(&parent).unwrap();
+            let long_parent = PathBuf::from(parent.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+            check(&long_parent);
+            let _ = std::fs::remove_dir_all(&base);
         }
-        assert_eq!(after.len(), 1 + loka_shared::platform::path_aliases(&dir).len(), "{after:?}");
     }
 
     #[tokio::test]

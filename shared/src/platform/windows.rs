@@ -197,14 +197,23 @@ fn git_bash_path(plain: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(format!("/{}{rest}", drive.to_ascii_lowercase())))
 }
 
+fn short_parent_long_leaf(path: &Path) -> Option<PathBuf> {
+    let plain = plain_path(path)?;
+    let parent = plain.parent()?;
+    let leaf = long_path(&plain)?.file_name()?.to_os_string();
+    let short_parent = short_path(parent)?;
+    Some(short_parent.join(leaf))
+}
+
 pub fn path_aliases(path: &Path) -> Vec<PathBuf> {
     let plain = plain_path(path);
     let short = short_path(path);
     let long = long_path(path);
-    let bash = [&plain, &short, &long].map(|form| git_bash_path(form.as_deref()?));
+    let mixed = short_parent_long_leaf(path);
+    let bash = [&plain, &short, &long, &mixed].map(|form| git_bash_path(form.as_deref()?));
     let bash_temp = long.as_deref().and_then(|long| user_temp_dirs().iter().find_map(|temp| git_bash_temp_path(long, temp)));
     let mut aliases: Vec<PathBuf> = Vec::new();
-    for form in [plain, short, long].into_iter().chain(bash).chain([bash_temp]).flatten() {
+    for form in [plain, short, long, mixed].into_iter().chain(bash).chain([bash_temp]).flatten() {
         if form.as_os_str() != path.as_os_str() && !aliases.iter().any(|known| known.as_os_str() == form.as_os_str()) {
             aliases.push(form);
         }
