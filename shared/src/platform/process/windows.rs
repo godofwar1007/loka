@@ -478,20 +478,92 @@ fn create_kill_on_close_job() -> std::io::Result<JobHandle> {
     Ok(job)
 }
 
-fn attach_and_resume(proc_handle: HANDLE) -> std::io::Result<ProcessTreeGuard> {
-    let job = create_kill_on_close_job()?;
-    let assigned = unsafe { AssignProcessToJobObject(job.0, proc_handle) };
-    if assigned == 0 {
-        return Err(std::io::Error::last_os_error());
+fn assign_jobs_and_resume(proc_handle: HANDLE, jobs: &[&JobHandle]) -> std::io::Result<()> {
+    for job in jobs {
+        let assigned = unsafe { AssignProcessToJobObject(job.0, proc_handle) };
+        if assigned == 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(std::io::Error::new(
+                err.kind(),
+                format!("could not assign process to its Windows job: {err}"),
+            ));
+        }
     }
     let status = unsafe { NtResumeProcess(proc_handle) };
     if status < 0 {
         return Err(std::io::Error::other(format!(
-            "NtResumeProcess failed with status 0x{:08x}",
+            "could not resume process in its Windows job: NtResumeProcess status 0x{:08x}",
             status as u32
         )));
     }
+    Ok(())
+}
+
+fn spawn_into_jobs(
+    cmd: &mut tokio::process::Command,
+    jobs: &[&JobHandle],
+) -> std::io::Result<tokio::process::Child> {
+    let mut child = spawn_suspended(cmd)?;
+    let proc_handle = child
+        .raw_handle()
+        .ok_or_else(|| std::io::Error::other("spawned child has no raw handle"))? as HANDLE;
+    match assign_jobs_and_resume(proc_handle, jobs) {
+        Ok(()) => Ok(child),
+        Err(err) => {
+            unsafe {
+                TerminateProcess(proc_handle, 1);
+            }
+            let _ = child.start_kill();
+            Err(err)
+        }
+    }
+}
+
+fn attach_and_resume(proc_handle: HANDLE) -> std::io::Result<ProcessTreeGuard> {
+    let job = create_kill_on_close_job()?;
+    assign_jobs_and_resume(proc_handle, &[&job])?;
     Ok(ProcessTreeGuard { job })
+}
+
+#[derive(Clone)]
+pub struct ProcessJob {
+    job: Arc<JobHandle>,
+}
+
+impl ProcessJob {
+    pub fn new() -> std::io::Result<Self> {
+        Ok(Self { job: Arc::new(create_kill_on_close_job()?) })
+    }
+
+    pub fn spawn_tokio(&self, cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+        spawn_into_jobs(cmd, &[&self.job])
+    }
+
+    pub fn spawn_tokio_nested(
+        &self,
+        child_job: Option<&Self>,
+        cmd: &mut tokio::process::Command,
+    ) -> std::io::Result<tokio::process::Child> {
+        match child_job {
+            Some(child) => spawn_into_jobs(cmd, &[&self.job, &child.job]),
+            None => spawn_into_jobs(cmd, &[&self.job]),
+        }
+    }
+
+    pub fn spawn_tree_guard_tokio(
+        &self,
+        cmd: &mut tokio::process::Command,
+    ) -> std::io::Result<(tokio::process::Child, ProcessTreeGuard)> {
+        let guard_job = create_kill_on_close_job()?;
+        let child = spawn_into_jobs(cmd, &[&self.job, &guard_job])?;
+        Ok((child, ProcessTreeGuard { job: guard_job }))
+    }
+
+    pub fn terminate(&self) {
+        unsafe {
+            TerminateJobObject(self.job.0, 1);
+        }
+    }
 }
 
 fn spawn_suspended(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
@@ -1325,5 +1397,194 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn process_job_handle_is_not_inheritable() {
+        use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+
+        let job = ProcessJob::new().unwrap();
+        let mut flags: u32 = u32::MAX;
+        let ok = unsafe { GetHandleInformation(job.job.0, &mut flags) };
+        assert_ne!(ok, 0, "GetHandleInformation failed");
+        assert_eq!(flags & HANDLE_FLAG_INHERIT, 0, "job handle must not be inheritable");
+    }
+
+    #[tokio::test]
+    async fn spawn_into_jobs_kills_suspended_child_when_assignment_fails() {
+        let dir = std::env::temp_dir().join(format!("loka-job-fail-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("ran.txt");
+        let mut cmd = tokio::process::Command::new("cmd.exe");
+        cmd.args(["/d", "/c", &format!("echo ran > \"{}\"", marker.display())])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let bad = JobHandle(INVALID_HANDLE_VALUE);
+        let err = spawn_into_jobs(&mut cmd, &[&bad]).expect_err("invalid job must refuse start");
+        assert!(err.to_string().contains("Windows job"), "unexpected error: {err}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!marker.exists(), "suspended process ran despite failed job assignment");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn process_job_breakaway_helper() {
+        use std::os::windows::process::CommandExt;
+
+        let err = std::process::Command::new("ping.exe")
+            .args(["-n", "5", "127.0.0.1"])
+            .creation_flags(0x0100_0000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect_err("breakaway from ProcessJob must fail");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED as i32),
+            "expected ERROR_ACCESS_DENIED, got {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn process_job_blocks_breakaway() {
+        let runner_job = ProcessJob::new().unwrap();
+        let quest_job = ProcessJob::new().unwrap();
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "platform::process::windows::tests::process_job_breakaway_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let child = runner_job.spawn_tokio_nested(Some(&quest_job), &mut cmd).unwrap();
+        let output = child.wait_with_output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn process_job_nested_kills_spawn_patterns_and_isolates_peers() {
+        let dir = std::env::temp_dir().join(format!("loka-job-nest-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runner_job = ProcessJob::new().unwrap();
+        let quest_one = ProcessJob::new().unwrap();
+        let quest_two = ProcessJob::new().unwrap();
+
+        let ps_pid_file = dir.join("ps.pid");
+        let mut ps_cmd = tokio::process::Command::new("powershell.exe");
+        ps_cmd
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "$p = Start-Process -WindowStyle Hidden -PassThru ping.exe -ArgumentList '-n','60','127.0.0.1'; Set-Content -Path '{}' -Value $p.Id",
+                    ps_pid_file.display()
+                ),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut ps_parent = runner_job.spawn_tokio_nested(Some(&quest_one), &mut ps_cmd).unwrap();
+        assert!(ps_parent.wait().await.unwrap().success());
+        let ps_grandchild = wait_for_pid_file(&ps_pid_file);
+
+        let mut second_in_same_quest = tokio::process::Command::new("ping.exe");
+        second_in_same_quest
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut second_child = runner_job.spawn_tokio_nested(Some(&quest_one), &mut second_in_same_quest).unwrap();
+        let second_pid = second_child.id().unwrap();
+
+        let mut peer_cmd = tokio::process::Command::new("ping.exe");
+        peer_cmd
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut peer_child = runner_job.spawn_tokio_nested(Some(&quest_two), &mut peer_cmd).unwrap();
+        let peer_pid = peer_child.id().unwrap();
+
+        let mut chat_cmd = tokio::process::Command::new("ping.exe");
+        chat_cmd
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut chat_child = runner_job.spawn_tokio_nested(None, &mut chat_cmd).unwrap();
+        let chat_pid = chat_child.id().unwrap();
+
+        let mut mcp_cmd = tokio::process::Command::new("ping.exe");
+        mcp_cmd
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (mut mcp_child, _mcp_guard) = runner_job.spawn_tree_guard_tokio(&mut mcp_cmd).unwrap();
+        let mcp_pid = mcp_child.id().unwrap();
+
+        assert!(is_process_alive(ps_grandchild));
+        assert!(is_process_alive(second_pid));
+        assert!(is_process_alive(peer_pid));
+        assert!(is_process_alive(chat_pid));
+        assert!(is_process_alive(mcp_pid));
+
+        quest_one.terminate();
+        drop(quest_one);
+        let _ = second_child.wait().await;
+
+        assert!(wait_until_dead(ps_grandchild), "Start-Process grandchild survived quest job termination");
+        assert!(wait_until_dead(second_pid), "second process in same quest job survived termination");
+        assert!(is_process_alive(peer_pid), "peer quest job was affected");
+        assert!(is_process_alive(chat_pid), "runner-job chat process was affected");
+        assert!(is_process_alive(mcp_pid), "runner-job MCP server was affected");
+
+        runner_job.terminate();
+        drop(runner_job);
+        let _ = peer_child.wait().await;
+        let _ = chat_child.wait().await;
+        let _ = mcp_child.wait().await;
+
+        assert!(wait_until_dead(peer_pid), "peer quest survived runner job termination");
+        assert!(wait_until_dead(chat_pid), "chat process survived runner job termination");
+        assert!(wait_until_dead(mcp_pid), "MCP server survived runner job termination");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn process_job_sequential_lifecycle_does_not_leak_handles() {
+        let runner_job = ProcessJob::new().unwrap();
+        for _ in 0..5 {
+            let quest_job = ProcessJob::new().unwrap();
+            let mut cmd = tokio::process::Command::new("cmd.exe");
+            cmd.args(["/d", "/c", "exit 0"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            let mut child = runner_job.spawn_tokio_nested(Some(&quest_job), &mut cmd).unwrap();
+            let _ = child.wait().await;
+            quest_job.terminate();
+            drop(quest_job);
+        }
+        let before = crate::platform::open_files().expect("open_files");
+        for _ in 0..50 {
+            let quest_job = ProcessJob::new().unwrap();
+            let mut cmd = tokio::process::Command::new("cmd.exe");
+            cmd.args(["/d", "/c", "exit 0"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            let mut child = runner_job.spawn_tokio_nested(Some(&quest_job), &mut cmd).unwrap();
+            let _ = child.wait().await;
+            quest_job.terminate();
+            drop(quest_job);
+        }
+        let after = crate::platform::open_files().expect("open_files");
+        assert!(after <= before + 15, "handle count grew from {before} to {after}");
     }
 }

@@ -83,6 +83,7 @@ use windows::{identify_child, process_start_to_stop};
 #[cfg(unix)]
 pub use unix::{
     CLEANS_UP_WITHOUT_PROCESS_LIST,
+    ProcessJob,
     ProcessTreeGuard,
     is_console_interrupt_exit,
     is_process_alive,
@@ -104,6 +105,7 @@ pub use unix::{
 #[cfg(windows)]
 pub use windows::{
     CLEANS_UP_WITHOUT_PROCESS_LIST,
+    ProcessJob,
     ProcessTreeGuard,
     is_console_interrupt_exit,
     is_process_alive,

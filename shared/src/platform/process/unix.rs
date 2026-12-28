@@ -352,6 +352,36 @@ impl ProcessTreeGuard {
     pub fn release(self) {}
 }
 
+#[derive(Clone)]
+pub struct ProcessJob;
+
+impl ProcessJob {
+    pub fn new() -> std::io::Result<Self> {
+        Ok(Self)
+    }
+
+    pub fn spawn_tokio(&self, cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+        cmd.spawn()
+    }
+
+    pub fn spawn_tokio_nested(
+        &self,
+        _child_job: Option<&Self>,
+        cmd: &mut tokio::process::Command,
+    ) -> std::io::Result<tokio::process::Child> {
+        cmd.spawn()
+    }
+
+    pub fn spawn_tree_guard_tokio(
+        &self,
+        cmd: &mut tokio::process::Command,
+    ) -> std::io::Result<(tokio::process::Child, ProcessTreeGuard)> {
+        ProcessTreeGuard::spawn_tokio(cmd)
+    }
+
+    pub fn terminate(&self) {}
+}
+
 pub fn isolate_console_group(_cmd: &mut std::process::Command) {}
 
 pub fn is_console_interrupt_exit(_exit_code: i32) -> bool {
