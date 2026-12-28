@@ -1930,9 +1930,22 @@ pub async fn ensure_agents_md_symlink(repo_path: &Path) {
 }
 
 #[cfg(windows)]
+async fn append_agents_md_exclude(exclude: &Path, existing: &str) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    if let Some(parent) = exclude.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let separator = if existing.is_empty() || existing.ends_with('\n') { "" } else { "\n" };
+    let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(exclude).await?;
+    file.write_all(format!("{separator}{AGENTS_MD_HIDDEN}\n").as_bytes()).await?;
+    file.flush().await?;
+    Ok(())
+}
+
+#[cfg(windows)]
 async fn link_agents_md(repo_path: &Path) -> Result<()> {
     let (claude_md, agents_md) = (repo_path.join("CLAUDE.md"), repo_path.join("AGENTS.md"));
-    if !claude_md.is_file() || !run_git_checked_output(repo_path, &["ls-files", "--", "AGENTS.md"]).await?.is_empty() {
+    if !claude_md.is_file() || !run_git_checked_output(repo_path, &["ls-files", "--", ":(icase)AGENTS.md"]).await?.is_empty() {
         return Ok(());
     }
     let exclude = repo_path.join(run_git_checked_output(repo_path, &["rev-parse", "--git-path", "info/exclude"]).await?.trim());
@@ -1953,11 +1966,7 @@ async fn link_agents_md(repo_path: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
     if !ours {
-        if let Some(parent) = exclude.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let separator = if hidden.is_empty() || hidden.ends_with('\n') { "" } else { "\n" };
-        tokio::fs::write(&exclude, format!("{hidden}{separator}{AGENTS_MD_HIDDEN}\n")).await?;
+        append_agents_md_exclude(&exclude, &hidden).await?;
     }
     tokio::fs::hard_link(&claude_md, &agents_md).await?;
     Ok(())
@@ -3751,6 +3760,62 @@ mod tests {
         run_git(&repo.0, &["add", "-f", "AGENTS.md"]).await?;
         ensure_agents_md_symlink(&repo.0).await;
         assert_eq!(std::fs::read_to_string(&agents)?, "first\n", "a file the project keeps itself");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn tracked_agents_md_in_any_case_is_left_alone_across_worktrees() -> Result<()> {
+        let repo = repo_with_claude_md().await?;
+        let wt_link = TestRepo(temp_path("loka-wt-link"));
+        run_git(&repo.0, &["worktree", "add", "-b", "wt-link", &wt_link.0.to_string_lossy(), "main"]).await?;
+        ensure_agents_md_symlink(&wt_link.0).await;
+        assert!(loka_shared::platform::is_same_file(&wt_link.0.join("CLAUDE.md"), &wt_link.0.join("AGENTS.md"))?);
+
+        for (branch, name, body) in [
+            ("wt-lower", "agents.md", "lowercase agents\n"),
+            ("wt-mixed", "Agents.md", "mixed agents\n"),
+        ] {
+            let wt = TestRepo(temp_path(branch));
+            run_git(&repo.0, &["worktree", "add", "-b", branch, &wt.0.to_string_lossy(), "main"]).await?;
+            std::fs::write(wt.0.join("CLAUDE.md"), "claude instructions\n")?;
+            std::fs::write(wt.0.join(name), body)?;
+            run_git(&wt.0, &["add", "-f", "CLAUDE.md", name]).await?;
+            run_git(
+                &wt.0,
+                &["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "docs: track agents"],
+            )
+            .await?;
+
+            ensure_agents_md_symlink(&wt.0).await;
+
+            assert_eq!(std::fs::read_to_string(wt.0.join(name))?, body, "{name} must not be overwritten");
+            assert!(!loka_shared::platform::is_same_file(&wt.0.join("CLAUDE.md"), &wt.0.join(name))?, "{name} must not become a link to CLAUDE.md");
+            assert_eq!(run_git_checked_output(&wt.0, &["status", "--porcelain"]).await?.trim(), "", "{name} left dirty worktree");
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn hiding_agents_md_appends_without_dropping_concurrent_exclude_lines() -> Result<()> {
+        let dir = TestRepo(temp_path("loka-exclude-append"));
+        tokio::fs::create_dir_all(&dir.0).await?;
+        let exclude = dir.0.join("exclude");
+        std::fs::write(&exclude, "# initial\n")?;
+        let seen_before = std::fs::read_to_string(&exclude)?;
+        std::fs::write(&exclude, "# initial\n/other-quest\n")?;
+        append_agents_md_exclude(&exclude, &seen_before).await?;
+        let after = std::fs::read_to_string(&exclude)?;
+        let lines: Vec<&str> = after.lines().collect();
+        assert!(lines.contains(&"/other-quest"), "concurrent exclude entry was overwritten: {after:?}");
+        assert!(lines.contains(&AGENTS_MD_HIDDEN), "missing AGENTS.md exclude entry: {after:?}");
+
+        let no_newline = dir.0.join("exclude-no-nl");
+        std::fs::write(&no_newline, "# initial")?;
+        let seen = std::fs::read_to_string(&no_newline)?;
+        append_agents_md_exclude(&no_newline, &seen).await?;
+        assert_eq!(std::fs::read_to_string(&no_newline)?.lines().collect::<Vec<_>>(), vec!["# initial", AGENTS_MD_HIDDEN]);
         Ok(())
     }
 
