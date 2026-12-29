@@ -512,7 +512,16 @@ impl WorldStore {
         if posted {
             return Ok(None);
         }
-        let meta = if failed { json!({ "failed": true }) } else { json!({}) };
+        let meta = if failed {
+            let known = crate::cli_errors::classify(text);
+            json!({
+                "failed": true,
+                "failure": known.as_ref().map(|failure| failure.kind.as_str()),
+                "resets_at": known.and_then(|failure| failure.resets_at),
+            })
+        } else {
+            json!({})
+        };
         let new = Self::quick_message(agent, session, None, text, Some(run_id), meta);
         let msg = self.insert_reply_with(&mut *tx, new, thread_root(session)).await?;
         tx.commit().await?;
@@ -940,6 +949,10 @@ mod tests {
         assert_eq!(store.quick_runs_without_reply(Some(failed.id), 20).await?.len(), 1, "a failed run with no note is found");
         store.record_quick_reply(&agent, &failed, run.id, "I could not answer that: It broke", true).await?;
         assert!(store.quick_runs_without_reply(Some(failed.id), 20).await?.is_empty());
+        let limited = store.queue_quick(&failed, "and now?").await?;
+        end(limited.id, "failed", 60).await?;
+        let note = store.record_quick_reply(&agent, &failed, limited.id, "I could not answer that: You've hit your usage limit", true).await?.expect("a note");
+        assert_eq!(note.meta["failure"], "usage_limit", "the chat can say why it failed");
 
         let stopped = open().await?;
         store.post_quick_message(&agent, &stopped, Some(owner), "stop that", None, json!({})).await?;

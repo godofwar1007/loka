@@ -455,16 +455,13 @@ impl WorldStore {
             .bind(agent_id)
             .fetch_optional(&mut *tx)
             .await?;
-            self.insert_reply_with(
-                &mut *tx,
-                NewMessage {
+            self.upsert_quest_card_in(
+                &mut tx,
+                QuestCardPatch {
                     agent_id,
-                    author_kind: "system",
-                    author_user_id: None,
-                    author_agent_id: Some(agent_id),
+                    task_id,
+                    main_session_id,
                     body: if merged { "The pull request was merged." } else { "The pull request was closed without merging." },
-                    session_id: main_session_id,
-                    run_id: None,
                     meta: json!({
                         "kind": "quest",
                         "title": title,
@@ -475,8 +472,8 @@ impl WorldStore {
                         "session_id": session_id,
                         "merged": merged,
                     }),
+                    record_history: true,
                 },
-                None,
             )
             .await?;
             let event = NewEvent::new(event_type)

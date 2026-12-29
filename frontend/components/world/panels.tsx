@@ -1,5 +1,6 @@
 "use client";
 
+import { formatDurationMs } from "@/lib/duration";
 import { SOLO } from "@/lib/edition";
 import { OPEN_WORKSPACE } from "@/lib/workspace-layout";
 import { CARD_LAYOUT, SEGMENT_SPRING } from "./motion";
@@ -10,7 +11,7 @@ import { ownsQuest, ScopeToggle, setEveryone, useEveryone } from "./scope";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { computeActivityLanes, type ActivityLaneMeta } from "@/lib/activity-log";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, BellSimple, ChatCircleText, ClockCounterClockwise, CaretRight, Check, Copy, Flag, GitPullRequest, Hourglass, MagnifyingGlass, Plus, Robot, Scroll, SquaresFour, Terminal, UserCircle, Users, UsersThree, WarningCircle, type Icon } from "@phosphor-icons/react";
+import { ArrowLeft, BellSimple, ChatCircleText, Clock, ClockCounterClockwise, CaretRight, Check, Copy, Flag, GitPullRequest, Hourglass, MagnifyingGlass, Plus, Robot, Scroll, SquaresFour, Terminal, UserCircle, Users, UsersThree, WarningCircle, type Icon } from "@phosphor-icons/react";
 import { useCopy } from "@/lib/copy";
 import { beginOptimisticInputClear, dismissalTombstones, getWorldScopeTag, needsInputQueryOptions, useWorldPrefetchers, useWorldScopeTag } from "@/lib/world-queries";
 import { ActivityLaneRail, ActivityPhasePill, ActivityPhaseRow, ActivityStepPreview, classifyToolKind, RaySpinner, RunActivitySummary, toolActionLabel, toolKindBarClass, ToolKindIcon, ToolKindTile, type ActivityToolKind } from "./agentic-ui";
@@ -50,7 +51,8 @@ import { VoiceField } from "./voice-ui";
 import { useDraft } from "./drafts";
 import { CopyButton, DayDivider, MessageStamp, RichText, useAgentHandles } from "./chat-kit";
 import { openMessage } from "./message-links";
-import { Shimmer } from "./work-ui";
+import { parseReportChecks } from "@/lib/report-checks";
+import { Shimmer, StatusMark } from "./work-ui";
 import { OpenT3DiffButton } from "./ui-patch";
 import { ChatSkeleton, ListSkeleton, LoadingState, StateReveal } from "./skeleton";
 import { LocalPathContext } from "./local-path";
@@ -195,7 +197,7 @@ export function ReportCard({ card, handles, onOpenAgent }: { card: BlockCard; ha
   const findingsText = str(d.findings);
   const findings = Array.isArray(d.findings) ? d.findings.filter(record) : [];
   const outputs = Array.isArray(d.outputs) ? d.outputs.map(str).filter((output) => output && output !== summary) : [];
-  const checks = Array.isArray(d.checks) ? d.checks.filter(record).filter((check) => str(check.check)) : [];
+  const { runner: runnerChecks, author: checks } = parseReportChecks(d.checks, card.kind === "report" ? str(d.verify_command) : null);
   const followups = Array.isArray(d.followups) ? d.followups.map(str).filter(Boolean) : [];
   const badge = card.kind === "verdict" ? str(d.verdict) : str(d.status);
   return (
@@ -215,6 +217,56 @@ export function ReportCard({ card, handles, onOpenAgent }: { card: BlockCard; ha
           <ul className="mt-1 ml-4 list-disc space-y-0.5">
             {outputs.map((output, index) => <li key={index}><RichText text={output} handles={handles} onOpenAgent={onOpenAgent} /></li>)}
           </ul>
+        </div>
+      )}
+      {runnerChecks.length > 0 && (
+        <div className="mt-2 divide-y divide-w-line rounded-lg border border-w-line bg-w-paper/60 px-2.5">
+          {runnerChecks.map((check, index) => {
+            const label = check.runnerVerified
+              ? check.status === "pass"
+                ? "Runner verified · Passed"
+                : check.status === "fail"
+                  ? "Runner verified · Failed"
+                  : "Runner verified"
+              : "Runner check · Not run";
+            const labelTone =
+              check.status === "pass"
+                ? "text-w-ok"
+                : check.status === "fail"
+                  ? "text-w-danger"
+                  : "text-w-muted";
+            const rowHead = (
+              <span className="flex min-w-0 flex-1 items-center gap-2">
+                {check.status === "pending" ? (
+                  <Clock size={13} weight="bold" aria-label="Not run" className="shrink-0 text-w-muted" />
+                ) : (
+                  <StatusMark status={check.status} size={13} />
+                )}
+                <code className="min-w-0 flex-1 truncate font-mono text-w-xs text-w-strong">{check.command}</code>
+                <span className={cn("shrink-0 text-w-2xs font-semibold", labelTone)}>{label}</span>
+              </span>
+            );
+            if (!check.output) {
+              return (
+                <div key={index} className="flex items-center py-1.5 text-w-xs">
+                  {rowHead}
+                </div>
+              );
+            }
+            return (
+              <CollapsibleDisclosure
+                key={index}
+                className="py-1.5 text-w-xs"
+                summaryClassName="w-full items-center gap-1.5 font-medium text-w-text2 hover:text-w-strong"
+                caretSize={10}
+                summary={rowHead}
+              >
+                <pre className="mt-1.5 max-h-60 overflow-auto rounded-md border border-w-line bg-w-field/70 px-2.5 py-2 font-mono text-w-2xs leading-relaxed text-w-text whitespace-pre-wrap break-words">
+                  {check.output}
+                </pre>
+              </CollapsibleDisclosure>
+            );
+          })}
         </div>
       )}
       {checks.length > 0 && (
@@ -411,7 +463,7 @@ function StepRow({
           aria-expanded={output ? open : undefined}
           className={cn("group flex min-h-6 w-full min-w-0 items-center gap-2 text-left text-w-xs text-w-text2", output && "hover:text-w-strong")}
         >
-          <ToolKindIcon kind={kind} size={13} />
+          <ToolKindIcon kind={kind} size={12} />
           <span className="shrink-0 font-medium text-w-strong">{verb}</span>
           {detail && <ActivityStepPreview kind={kind} preview={detail} running={running} />}
           {running ? (
@@ -421,7 +473,7 @@ function StepRow({
             </span>
           ) : output ? (
             <span className="ml-auto flex shrink-0 items-center gap-1.5 pl-2">
-              <Check size={11} weight="bold" aria-hidden className="text-w-ok/85" />
+              <Check size={12} weight="bold" aria-hidden className="text-w-ok/85" />
               <span className={cn("text-w-faint transition-transform duration-200 ease-w-out group-hover:text-w-strong motion-reduce:transition-none", open && "rotate-90 text-w-text2")}>
                 <CaretRight size={10} weight="bold" />
               </span>
@@ -493,12 +545,12 @@ function ToolGroup({ events, live = false }: { events: RunEvent[]; live?: boolea
           {hasRunningStep ? <Shimmer className="truncate">{toolSummary(calls)}</Shimmer> : toolSummary(calls)}
         </span>
         {calls.length > 0 && (
-          <span className="shrink-0 rounded-[0.3125rem] border border-w-line bg-w-paper px-1.5 py-0.5 font-mono text-w-3xs font-semibold tabular-nums text-w-muted">
+          <span className="shrink-0 rounded-[0.3125rem] border border-w-line bg-w-paper px-1.5 py-0.5 text-w-3xs font-semibold tabular-nums text-w-muted">
             {calls.length} {calls.length === 1 ? "step" : "steps"}
           </span>
         )}
         <span className={cn("shrink-0 text-w-faint transition-transform duration-200 ease-w-out group-hover:text-w-strong motion-reduce:transition-none", open && "rotate-90 text-w-text2")}>
-          <CaretRight size={11} weight="bold" />
+          <CaretRight size={12} weight="bold" />
         </span>
       </button>
       <CollapsibleContent open={open}>
@@ -550,19 +602,6 @@ export interface Progress {
   at: number;
 }
 
-function runDuration(milliseconds: number): string {
-  const seconds = Math.max(0, Math.round(milliseconds / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
-}
-
-function toolDuration(milliseconds: number): string {
-  if (milliseconds < 1000) return `${milliseconds}ms`;
-  if (milliseconds < 10000) return `${(milliseconds / 1000).toFixed(milliseconds % 1000 ? 1 : 0)}s`;
-  return runDuration(milliseconds);
-}
-
 export function RunTiming({
   run,
   events,
@@ -606,7 +645,7 @@ export function RunTiming({
               <span aria-hidden className="relative h-1.5 overflow-hidden rounded-xs bg-w-sand/85">
                 <span className="absolute inset-y-0 left-0 rounded-xs bg-w-gold" style={{ width: total ? `${start}%` : "0%" }} />
               </span>
-              <span className="text-right font-mono tabular-nums text-w-text2">{runDuration(before)}</span>
+              <span className="text-right tabular-nums text-w-text2">{formatDurationMs(before)}</span>
             </dd>
           </div>
           <div className="grid grid-cols-[4.75rem_minmax(0,1fr)_3.25rem] items-center gap-x-2 @sm/timing:grid-cols-[5.5rem_minmax(0,1fr)_3.5rem]">
@@ -615,7 +654,7 @@ export function RunTiming({
               <span aria-hidden className="relative h-1.5 overflow-hidden rounded-xs bg-w-sand/85">
                 <span className="absolute inset-y-0 rounded-xs bg-w-teal" style={{ left: `${start}%`, width: total ? `${100 - start}%` : "0%" }} />
               </span>
-              <span className="text-right font-mono tabular-nums text-w-text2">{runDuration(running)}</span>
+              <span className="text-right tabular-nums text-w-text2">{formatDurationMs(running)}</span>
             </dd>
           </div>
         </dl>
@@ -629,10 +668,10 @@ export function RunTiming({
           summary={
             <span className="flex min-w-0 items-center justify-between gap-2">
               <span className="truncate">Trace waterfall ({tools.length})</span>
-              <span className="shrink-0 font-mono text-w-3xs font-normal tabular-nums text-w-muted">
+              <span className="shrink-0 text-w-3xs font-normal tabular-nums text-w-muted">
                 {hoveredTool
-                  ? `${hoveredTool.name} · +${toolDuration(hoveredTool.startedAtMs - axis.startMs)} · ${toolDuration(hoveredTool.durationMs)}`
-                  : toolDuration(axisDuration)}
+                  ? `${hoveredTool.name} · +${formatDurationMs(hoveredTool.startedAtMs - axis.startMs)} · ${formatDurationMs(hoveredTool.durationMs)}`
+                  : formatDurationMs(axisDuration)}
               </span>
             </span>
           }
@@ -670,9 +709,9 @@ export function RunTiming({
                         style={{ left: `${left}%`, width: `${width}%` }}
                       />
                     </span>
-                    <span className="sr-only">Starts {toolDuration(tool.startedAtMs - axis.startMs)} after the axis start.</span>
-                    <span className={cn("text-right font-mono tabular-nums", hot ? "font-semibold text-w-strong" : "text-w-text2")}>
-                      {toolDuration(tool.durationMs)}
+                    <span className="sr-only">Starts {formatDurationMs(tool.startedAtMs - axis.startMs)} after the axis start.</span>
+                    <span className={cn("text-right tabular-nums", hot ? "font-semibold text-w-strong" : "text-w-text2")}>
+                      {formatDurationMs(tool.durationMs)}
                     </span>
                   </dd>
                 </div>
@@ -956,7 +995,7 @@ export function RunTurn({
                 ))}
                 {isLastFinal && (
                   <div className="mt-1 flex items-center justify-end gap-2">
-                    {usage && <span className="mr-auto font-mono text-w-2xs text-w-muted">{usage}</span>}
+                    {usage && <span className="mr-auto text-w-2xs tabular-nums text-w-muted">{usage}</span>}
                     <MessageStamp createdAt={run.finished_at ?? run.created_at} />
                   </div>
                 )}
@@ -970,7 +1009,7 @@ export function RunTurn({
               ))}
               {lastHydratedFinalIdx === -1 && (
                 <div className="mt-1 flex items-center justify-end gap-2">
-                  {usage && <span className="mr-auto font-mono text-w-2xs text-w-muted">{usage}</span>}
+                  {usage && <span className="mr-auto text-w-2xs tabular-nums text-w-muted">{usage}</span>}
                   <MessageStamp createdAt={run.finished_at ?? run.created_at} />
                 </div>
               )}
@@ -1020,7 +1059,7 @@ export function RunTurn({
           if (sessionMatch) {
             return (
               <div key={item.id} className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-w-line bg-w-paper/70 px-2 py-1 font-mono text-w-2xs text-w-muted">
-                <Terminal size={11} weight="bold" aria-hidden className="shrink-0 text-w-faint" />
+                <Terminal size={12} weight="bold" aria-hidden className="shrink-0 text-w-faint" />
                 <span className="truncate">Session {sessionMatch[1]}</span>
               </div>
             );
@@ -1043,7 +1082,7 @@ export function RunTurn({
               ))}
               {lastText && !live && (
                 <div className="mt-1 flex items-center justify-end gap-2">
-                  {usage && <span className="mr-auto font-mono text-w-2xs text-w-muted">{usage}</span>}
+                  {usage && <span className="mr-auto text-w-2xs tabular-nums text-w-muted">{usage}</span>}
                   <MessageStamp createdAt={run.finished_at ?? run.created_at} />
                 </div>
               )}
@@ -2286,7 +2325,7 @@ export function QuestBoard({
                             onClick={(e) => q.open("status", t.id, e.currentTarget)}
                             title={`${statusLabel(t.status)}. Change status (S)`}
                             aria-label={`Status: ${statusLabel(t.status)}. Change status`}
-                            className="-m-0.5 mt-px grid shrink-0 place-items-center rounded-md p-0.5 hover:bg-w-sand"
+                            className="-m-0.5 -mt-px grid shrink-0 place-items-center rounded-md p-0.5 hover:bg-w-sand"
                           >
                             <StatusIcon status={t.status} />
                           </button>
@@ -2309,11 +2348,11 @@ export function QuestBoard({
                             </span>
                           )}
                           {questNeedsYou(t) && (
-                            <StatusBadge status="review" label="Needs you" size={11} className="mt-1" title="This task is waiting for you" />
+                            <StatusBadge status="review" label="Needs you" size={12} className="mt-1" title="This task is waiting for you" />
                           )}
                           {!done && t.active_wait && (
                             <span className="mt-1 flex items-center gap-1.5 text-w-xs text-w-text2 tabular-nums" title={`Waiting on condition (${t.active_wait.condition_summary})`}>
-                              <Hourglass size={11} weight="duotone" className="shrink-0 text-w-link" aria-hidden />
+                              <Hourglass size={12} weight="duotone" className="shrink-0 text-w-link" aria-hidden />
                               <span className="truncate">
                                 Waiting: {t.active_wait.reason} · 0 AI turns ({t.active_wait.checks_run} {t.active_wait.checks_run === 1 ? "check" : "checks"})
                               </span>
@@ -2321,7 +2360,7 @@ export function QuestBoard({
                           )}
                           {progress && (
                             <span className="mt-1 flex items-center gap-1.5 text-w-xs text-w-muted">
-                              <Flag size={11} weight="bold" className="shrink-0" />
+                              <Flag size={12} weight="bold" className="shrink-0" />
                               <span className="truncate">
                                 {progress}
                                 {merge ? ` · ${merge.detail ?? "waiting for review"}` : ""}
@@ -2380,7 +2419,7 @@ export function QuestBoard({
                             title="Open the pull request"
                             className={cn(PILL_OK, "ml-auto shrink-0 hover:border-w-ok")}
                           >
-                            <GitPullRequest size={11} weight="bold" />
+                            <GitPullRequest size={12} weight="bold" />
                             PR
                           </a>
                         )}
@@ -2487,6 +2526,7 @@ export function describeNotification(e: WorldEvent, names: Map<string, string>):
     case "runner.disk_low":
       return str("message") || `${str("runner_name") || "A device"} is almost out of disk space.`;
     case "channel.message":
+    case "channel.edited":
       return `${str("author")} mentioned you in ${str("channel")}: ${str("body").slice(0, 140)}`;
     case "slack.notification": {
       const author = str("author") || "Someone";
@@ -2529,7 +2569,7 @@ export function openNotification(e: WorldEvent, onOpenAgent: (id: string) => voi
   if (e.type === "report.created" && typeof e.payload.report_id === "string") openReport(e.payload.report_id);
   else if (e.type === "report.shared" && typeof e.payload.report_id === "string")
     window.dispatchEvent(new CustomEvent(e.payload.report_kind === "doc" ? "world:open-report" : OPEN_WORKSPACE, { detail: { id: e.payload.report_id } }));
-  else if (e.type === "channel.message" && typeof e.payload.channel_id === "string")
+  else if ((e.type === "channel.message" || e.type === "channel.edited") && typeof e.payload.channel_id === "string")
     window.dispatchEvent(new CustomEvent("world:open-channel", { detail: { id: e.payload.channel_id } }));
   else if (e.type === "todo.nudge" || e.type === "timer.done") {
     if (typeof e.payload.todo_id === "string") focusTodo(e.payload.todo_id);

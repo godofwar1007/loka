@@ -136,6 +136,645 @@ pub struct DismissAllInputResult {
     pub message_ids: Vec<Uuid>,
     pub tag: Option<String>,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CardStatus {
+    Waiting,
+    Running,
+    Failed,
+    Settled,
+    Dismissed,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CardStepStatus {
+    Pending,
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CardRisk {
+    Low,
+    High,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CardStep {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub status: CardStepStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CardState {
+    pub status: CardStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<CardStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_choice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_note: Option<String>,
+    pub risk: CardRisk,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decline_choice: Option<String>,
+}
+
+fn is_canonical_decline_label(text: &str) -> bool {
+    matches!(
+        text.trim().to_ascii_lowercase().as_str(),
+        "no" | "deny" | "decline" | "cancel" | "skip" | "skip all" | "dismiss" | "not now"
+    )
+}
+
+fn is_drafts_all_skipped(text: &str) -> bool {
+    let trimmed = text.trim();
+    if !trimmed.to_ascii_lowercase().starts_with("my decisions on your drafts:") {
+        return false;
+    }
+    let bullets: Vec<&str> = trimmed
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .filter(|line| line.starts_with("- "))
+        .collect();
+    !bullets.is_empty()
+        && bullets
+            .iter()
+            .all(|line| line.to_ascii_lowercase().contains("skip it, do not send"))
+}
+
+fn implicit_decline_slot(meta: &Value) -> Option<&'static str> {
+    if meta.get("host_access").is_some() {
+        return Some("Deny");
+    }
+    if meta.get("apps").is_some() {
+        return Some("Not now");
+    }
+    if meta.get("browser_help").is_some() {
+        return Some("I can't right now");
+    }
+    if let Some(t3) = meta.get("t3_runtime_request").and_then(Value::as_object) {
+        return (t3.get("kind").and_then(Value::as_str) != Some("user_input")).then_some("Deny");
+    }
+    if meta.get("plan").is_some() {
+        return Some("Redirect");
+    }
+    if meta.get("quest_cap").is_some() {
+        return Some("Wrap up as is");
+    }
+    if meta.get("drafts").and_then(Value::as_array).is_some_and(|d| !d.is_empty()) {
+        return Some("Skip all");
+    }
+    if meta.get("rule_offer").is_some() || meta.get("outcome_offer").is_some() {
+        return Some("Not now");
+    }
+    None
+}
+
+pub fn is_decline_choice_for(text: &str, state: Option<&CardState>, meta: Option<&Value>) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if meta
+        .and_then(|m| m.get("drafts"))
+        .and_then(Value::as_array)
+        .is_some_and(|d| !d.is_empty())
+        && (is_drafts_all_skipped(trimmed)
+            || trimmed.eq_ignore_ascii_case("skip all")
+            || trimmed.eq_ignore_ascii_case("not now"))
+    {
+        return true;
+    }
+    let explicit = state
+        .and_then(|s| s.decline_choice.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            meta.and_then(|m| m.pointer("/card_state/decline_choice"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(slot) = explicit {
+        return trimmed.eq_ignore_ascii_case(slot);
+    }
+    if meta
+        .and_then(implicit_decline_slot)
+        .is_some_and(|slot| trimmed.eq_ignore_ascii_case(slot))
+    {
+        return true;
+    }
+    is_canonical_decline_label(trimmed)
+}
+
+pub fn is_decline_choice(text: &str) -> bool {
+    is_decline_choice_for(text, None, None)
+}
+
+fn clip_card_text(text: &str, max: usize) -> String {
+    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = clean.chars();
+    let head: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        format!("{}...", head.chars().take(max.saturating_sub(3)).collect::<String>().trim_end())
+    } else {
+        head
+    }
+}
+
+fn infer_draft_service(to: Option<&str>, path: Option<&str>, pr: Option<&str>) -> String {
+    if path.is_some() || pr.is_some() {
+        return "github".into();
+    }
+    let lower = to.unwrap_or("").to_ascii_lowercase();
+    if lower.contains('@') || lower.contains("email") || lower.contains("mail") {
+        return "email".into();
+    }
+    if lower.starts_with('#') || lower.contains("slack") || lower.contains("channel") || lower.contains("dm") {
+        return "slack".into();
+    }
+    if lower.contains("x ") || lower.contains("twitter") || lower.contains("linkedin") || lower.contains("post") {
+        return "social".into();
+    }
+    "message".into()
+}
+
+pub type DraftStepSpec<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>, Option<&'a str>);
+
+impl CardState {
+    pub fn waiting(risk: CardRisk, steps: Vec<CardStep>, policy_note: Option<String>) -> Self {
+        Self {
+            status: CardStatus::Waiting,
+            steps,
+            approved_at: None,
+            approved_choice: None,
+            policy_note: policy_note.filter(|s| !s.trim().is_empty()),
+            risk,
+            decline_choice: None,
+        }
+    }
+
+    pub fn with_decline_choice(mut self, choice: impl Into<String>) -> Self {
+        let value = choice.into();
+        let trimmed = value.trim();
+        self.decline_choice = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self
+    }
+
+    pub fn for_drafts(items: &[DraftStepSpec<'_>]) -> Self {
+        let is_review = items.iter().any(|(_, _, path, _)| path.is_some());
+        let steps = items
+            .iter()
+            .enumerate()
+            .map(|(idx, (to, subject, path, pr))| {
+                let label = if let Some(path) = path {
+                    format!("Comment on {}", clip_card_text(path, 48))
+                } else if let Some(to) = to {
+                    format!("Send to {}", clip_card_text(to, 48))
+                } else {
+                    format!("Send draft {}", idx + 1)
+                };
+                let detail = subject
+                    .or(*pr)
+                    .map(|s| clip_card_text(s, 72))
+                    .filter(|s| !s.is_empty());
+                CardStep {
+                    id: format!("draft-{}", idx + 1),
+                    label,
+                    service: Some(infer_draft_service(*to, *path, *pr)),
+                    detail,
+                    status: CardStepStatus::Pending,
+                    error: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        let policy_note = if is_review {
+            Some(if items.len() == 1 {
+                "Posts 1 GitHub review comment".into()
+            } else {
+                format!("Posts {} GitHub review comments", items.len())
+            })
+        } else if items.len() == 1 {
+            Some("External send in your name".into())
+        } else if items.len() > 1 {
+            Some(format!("External send to {} recipients", items.len()))
+        } else {
+            None
+        };
+        Self::waiting(CardRisk::High, steps, policy_note).with_decline_choice("Skip all")
+    }
+
+    pub fn for_ask(choices: &[String], clarify_request: bool) -> Self {
+        let risk = if choices.iter().any(|c| {
+            let l = c.to_ascii_lowercase();
+            l.contains("delete") || l.contains("force") || l.contains("always allow") || l.contains("publish")
+        }) {
+            CardRisk::High
+        } else {
+            CardRisk::Low
+        };
+        let policy_note = if clarify_request {
+            Some("Task waits for your answer before starting".into())
+        } else {
+            None
+        };
+        let mut state = Self::waiting(risk, Vec::new(), policy_note);
+        if let Some(decline) = choices.iter().find(|choice| is_canonical_decline_label(choice)) {
+            state = state.with_decline_choice(decline.clone());
+        }
+        state
+    }
+
+    pub fn for_host_access(command: &str, similar: Option<&str>) -> Self {
+        let mut steps = vec![CardStep {
+            id: "host-command".into(),
+            label: "Run command outside sandbox".into(),
+            service: Some("terminal".into()),
+            detail: Some(clip_card_text(command, 88)),
+            status: CardStepStatus::Pending,
+            error: None,
+        }];
+        if let Some(pattern) = similar.filter(|s| !s.trim().is_empty()) {
+            steps.push(CardStep {
+                id: "host-similar".into(),
+                label: "Optional pattern grant".into(),
+                service: Some("terminal".into()),
+                detail: Some(clip_card_text(pattern, 88)),
+                status: CardStepStatus::Pending,
+                error: None,
+            });
+        }
+        Self::waiting(
+            CardRisk::High,
+            steps,
+            Some("Always allow runs outside the sandbox on your Mac".into()),
+        )
+        .with_decline_choice("Deny")
+    }
+
+    pub fn for_app_control(title: &str, reason: &str) -> Self {
+        let detail = if reason.trim().is_empty() {
+            Some(clip_card_text(title, 72))
+        } else {
+            Some(clip_card_text(reason, 88))
+        };
+        Self::waiting(
+            CardRisk::High,
+            vec![CardStep {
+                id: "app-control".into(),
+                label: "Allow Mac app control".into(),
+                service: Some("mac".into()),
+                detail,
+                status: CardStepStatus::Pending,
+                error: None,
+            }],
+            Some("Applies only to this task on your Mac".into()),
+        )
+        .with_decline_choice("Not now")
+    }
+
+    pub fn for_browser_help(site: &str, reason: &str) -> Self {
+        Self::waiting(
+            CardRisk::Low,
+            vec![CardStep {
+                id: "browser-help".into(),
+                label: format!("Finish step on {}", clip_card_text(site, 48)),
+                service: Some("browser".into()),
+                detail: (!reason.trim().is_empty()).then(|| clip_card_text(reason, 88)),
+                status: CardStepStatus::Pending,
+                error: None,
+            }],
+            None,
+        )
+        .with_decline_choice("I can't right now")
+    }
+
+    pub fn for_t3_runtime(kind: &str, detail: Option<&str>) -> Self {
+        let is_question = kind == "user_input";
+        let label = if is_question {
+            "Answer remote device prompt"
+        } else {
+            "Approve remote device action"
+        };
+        let state = Self::waiting(
+            if is_question { CardRisk::Low } else { CardRisk::High },
+            vec![CardStep {
+                id: "t3-runtime".into(),
+                label: label.into(),
+                service: Some("device".into()),
+                detail: detail.map(|s| clip_card_text(s, 88)).filter(|s| !s.is_empty()),
+                status: CardStepStatus::Pending,
+                error: None,
+            }],
+            (!is_question).then(|| "Runs on your paired remote device".into()),
+        );
+        if is_question {
+            state
+        } else {
+            state.with_decline_choice("Deny")
+        }
+    }
+
+    pub fn for_plan(title: &str) -> Self {
+        Self::waiting(
+            CardRisk::Low,
+            vec![CardStep {
+                id: "plan-approval".into(),
+                label: "Approve plan and start task".into(),
+                service: Some("task".into()),
+                detail: Some(clip_card_text(title, 72)),
+                status: CardStepStatus::Pending,
+                error: None,
+            }],
+            None,
+        )
+        .with_decline_choice("Redirect")
+    }
+
+    pub fn for_quest_cap(title: &str, reason: &str) -> Self {
+        Self::waiting(
+            CardRisk::High,
+            vec![CardStep {
+                id: "quest-cap".into(),
+                label: format!("Raise cap for {}", clip_card_text(title, 48)),
+                service: Some("task".into()),
+                detail: Some(clip_card_text(reason, 88)),
+                status: CardStepStatus::Pending,
+                error: None,
+            }],
+            Some(clip_card_text(reason, 88)),
+        )
+        .with_decline_choice("Wrap up as is")
+    }
+
+    pub fn for_rule_offer(body: &str, target: &str) -> Self {
+        let broad = target == "org" || target == "all";
+        Self::waiting(
+            if broad { CardRisk::High } else { CardRisk::Low },
+            vec![CardStep {
+                id: "rule-offer".into(),
+                label: "Save standing rule".into(),
+                service: Some("rules".into()),
+                detail: Some(clip_card_text(body, 88)),
+                status: CardStepStatus::Pending,
+                error: None,
+            }],
+            broad.then(|| if target == "org" { "Applies across your organization".into() } else { "Applies to all your agents".into() }),
+        )
+        .with_decline_choice("Not now")
+    }
+
+    pub fn for_outcome_offer(title: &str) -> Self {
+        Self::waiting(
+            CardRisk::Low,
+            vec![CardStep {
+                id: "outcome-offer".into(),
+                label: clip_card_text(title, 72),
+                service: Some("task".into()),
+                detail: None,
+                status: CardStepStatus::Pending,
+                error: None,
+            }],
+            None,
+        )
+        .with_decline_choice("Not now")
+    }
+
+    pub fn apply_settlement(&mut self, choice: &str, dismissed: bool, failed_error: Option<&str>, now: DateTime<Utc>) {
+        let clean_choice = clip_card_text(choice, 120);
+        if !clean_choice.is_empty() {
+            self.approved_choice = Some(clean_choice);
+        }
+        if let Some(err) = failed_error.map(str::trim).filter(|s| !s.is_empty()) {
+            self.status = CardStatus::Failed;
+            let err_text = clip_card_text(err, 220);
+            if let Some(step) = self
+                .steps
+                .iter_mut()
+                .find(|s| matches!(s.status, CardStepStatus::Running | CardStepStatus::Pending | CardStepStatus::Failed))
+            {
+                step.status = CardStepStatus::Failed;
+                step.error = Some(err_text);
+            } else {
+                self.steps.push(CardStep {
+                    id: "action".into(),
+                    label: "Run action".into(),
+                    service: None,
+                    detail: None,
+                    status: CardStepStatus::Failed,
+                    error: Some(err_text),
+                });
+            }
+            return;
+        }
+        self.approved_at = Some(now);
+        self.status = if dismissed { CardStatus::Dismissed } else { CardStatus::Settled };
+        for step in &mut self.steps {
+            step.error = None;
+            if !dismissed {
+                step.status = CardStepStatus::Done;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageRefTarget {
+    Exact(Uuid),
+    Prefix(String),
+}
+
+pub fn parse_message_ref(raw: &str) -> Option<MessageRefTarget> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("msg:")
+        .or_else(|| trimmed.strip_prefix("MSG:"))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.is_empty() {
+        return None;
+    }
+    if let Ok(uuid) = Uuid::parse_str(stripped) {
+        return Some(MessageRefTarget::Exact(uuid));
+    }
+    let lower = stripped.to_ascii_lowercase();
+    let hex_count = lower.chars().filter(|c| c.is_ascii_hexdigit()).count();
+    if hex_count >= 8 && lower.len() <= 36 && lower.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        return Some(MessageRefTarget::Prefix(lower));
+    }
+    None
+}
+
+pub const QUEST_CARD_HISTORY_CAP: usize = 12;
+
+#[derive(Debug, Clone)]
+pub struct QuestCardPatch<'a> {
+    pub agent_id: Uuid,
+    pub task_id: Uuid,
+    pub main_session_id: Option<Uuid>,
+    pub body: &'a str,
+    pub meta: Value,
+    pub record_history: bool,
+}
+
+fn quest_card_lock_key(agent_id: Uuid, task_id: Uuid) -> i64 {
+    let a = agent_id.as_u128();
+    let t = task_id.as_u128();
+    let mixed = a.rotate_left(17) ^ t.rotate_right(13) ^ 0x517c_c1b7_2722_0a95u128;
+    ((mixed >> 64) ^ mixed) as i64
+}
+
+fn non_empty_str(value: Option<&Value>) -> Option<&str> {
+    value.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn quest_history_entry(at: DateTime<Utc>, body: &str, meta: &serde_json::Map<String, Value>) -> Value {
+    let status = non_empty_str(meta.get("status")).unwrap_or("done");
+    let summary = body.trim();
+    let verdict = non_empty_str(meta.get("verdict"));
+    let pr_url = non_empty_str(meta.get("pr_url"));
+    let error = non_empty_str(meta.get("error")).or_else(|| non_empty_str(meta.get("reason")));
+    json!({
+        "at": at.to_rfc3339(),
+        "status": status,
+        "summary": (!summary.is_empty()).then_some(summary),
+        "verdict": verdict,
+        "pr_url": pr_url,
+        "error": error,
+    })
+}
+
+fn same_quest_history_entry(a: &Value, b: &Value) -> bool {
+    const KEYS: [&str; 5] = ["status", "summary", "verdict", "pr_url", "error"];
+    KEYS.iter().all(|k| a.get(*k) == b.get(*k))
+}
+
+pub(crate) struct ExistingQuestCard<'a> {
+    pub meta: &'a Value,
+    pub body: &'a str,
+    pub at: DateTime<Utc>,
+}
+
+pub(crate) fn merge_quest_card_meta(
+    existing: Option<ExistingQuestCard<'_>>,
+    task_id: Uuid,
+    patch_meta: Value,
+    patch_body: &str,
+    record_history: bool,
+    now: DateTime<Utc>,
+) -> (String, Value) {
+    let mut next = patch_meta.as_object().cloned().unwrap_or_default();
+    next.insert("kind".into(), json!("quest"));
+    next.insert("task_id".into(), json!(task_id));
+
+    let existing_body = existing.as_ref().map(|e| e.body);
+    let existing_at = existing.as_ref().map(|e| e.at);
+    let prev_obj = existing.as_ref().and_then(|e| e.meta.as_object());
+    let next_status = non_empty_str(next.get("status")).unwrap_or("done").to_string();
+
+    if let Some(prev) = prev_obj {
+        for key in ["title", "session_id", "pr_url", "pace"] {
+            if non_empty_str(next.get(key)).is_none() {
+                if let Some(val) = prev.get(key).filter(|v| !v.is_null()) {
+                    next.insert(key.into(), val.clone());
+                }
+            }
+        }
+        let has_outputs = next
+            .get("outputs")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        if !has_outputs {
+            if let Some(prev_outputs) = prev.get("outputs").and_then(Value::as_array).filter(|arr| !arr.is_empty()) {
+                next.insert("outputs".into(), Value::Array(prev_outputs.clone()));
+            }
+        }
+        if next_status != "started" && next.get("timing").is_none_or(Value::is_null) {
+            if let Some(prev_timing) = prev.get("timing").filter(|v| !v.is_null()) {
+                next.insert("timing".into(), prev_timing.clone());
+            }
+        }
+        if next_status == "done" && non_empty_str(next.get("verdict")).is_none() {
+            if let Some(prev_verdict) = prev.get("verdict").filter(|v| !v.is_null()) {
+                next.insert("verdict".into(), prev_verdict.clone());
+            }
+        }
+    }
+
+    if next_status == "started" {
+        for key in ["error", "cause", "reason", "merged", "watching", "verdict", "synthesized"] {
+            if next.get(key).is_none_or(Value::is_null) {
+                next.remove(key);
+            }
+        }
+    } else if next_status == "done" && non_empty_str(next.get("error")).is_none() {
+        for key in ["error", "cause", "reason"] {
+            if next.get(key).is_none_or(Value::is_null) {
+                next.remove(key);
+            }
+        }
+    }
+
+    let trimmed_patch = patch_body.trim();
+    let final_body = if !trimmed_patch.is_empty() {
+        trimmed_patch.to_string()
+    } else if matches!(next_status.as_str(), "started" | "done") {
+        existing_body.map(str::trim).unwrap_or("").to_string()
+    } else {
+        String::new()
+    };
+
+    let mut history: Vec<Value> = prev_obj
+        .and_then(|prev| prev.get("history"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    if record_history {
+        if history.is_empty() {
+            if let Some(prev) = prev_obj {
+                let prev_status = non_empty_str(prev.get("status")).unwrap_or("");
+                let prev_body = existing_body.map(str::trim).unwrap_or("");
+                if !prev_status.is_empty() && prev_status != "started" && (!prev_body.is_empty() || non_empty_str(prev.get("error")).is_some()) {
+                    history.push(quest_history_entry(existing_at.unwrap_or(now), prev_body, prev));
+                }
+            }
+        }
+        let entry = quest_history_entry(now, &final_body, &next);
+        if history.last().is_none_or(|last| !same_quest_history_entry(last, &entry)) {
+            history.push(entry);
+        }
+        if history.len() > QUEST_CARD_HISTORY_CAP {
+            let drop_count = history.len() - QUEST_CARD_HISTORY_CAP;
+            history.drain(..drop_count);
+        }
+    }
+
+    if history.is_empty() {
+        next.remove("history");
+    } else {
+        next.insert("history".into(), Value::Array(history));
+    }
+
+    (final_body, Value::Object(next))
+}
 impl WorldStore {
     pub async fn insert_message(&self, m: NewMessage<'_>) -> Result<AgentMessage> {
         self.insert_reply(m, None).await
@@ -345,6 +984,36 @@ impl WorldStore {
         Ok(message)
     }
 
+    pub async fn withdraw_pending_message(&self, agent_id: Uuid, message_id: Uuid, user_id: Uuid) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let waiting = sqlx::query(
+            "DELETE FROM agent_inbox WHERE agent_id = $1 AND kind = 'message' AND status = 'pending' AND payload->>'message_id' = $2",
+        )
+        .bind(agent_id)
+        .bind(message_id.to_string())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if waiting == 0 {
+            return Ok(false);
+        }
+        let removed = sqlx::query(
+            "DELETE FROM agent_messages
+             WHERE id = $1 AND agent_id = $2 AND author_kind = 'user' AND author_user_id = $3 AND meta->>'answers' IS NULL",
+        )
+        .bind(message_id)
+        .bind(agent_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if removed == 0 {
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     pub async fn rewind_to_message(&self, agent_id: Uuid, message_id: Uuid, user_id: Uuid) -> Result<Rewound> {
         let mut tx = self.pool.begin().await?;
         let claimed = sqlx::query_scalar::<_, Option<String>>(
@@ -520,35 +1189,360 @@ impl WorldStore {
         Ok(true)
     }
 
-    pub async fn post_quest_started(&self, agent_id: Uuid, task_id: Uuid, task_session_id: Uuid, title: &str, brief: Option<&str>) -> Result<()> {
-        let main = self.main_session(agent_id).await?;
-        let msg = self
-            .insert_message(NewMessage {
-                agent_id,
-                author_kind: "system",
-                author_user_id: None,
-                author_agent_id: Some(agent_id),
-                body: brief.map(str::trim).unwrap_or(""),
-                session_id: main.map(|m| m.id),
-                run_id: None,
-                meta: json!({
-                    "kind": "quest",
-                    "title": title,
-                    "status": "started",
-                    "task_id": task_id,
-                    "session_id": task_session_id,
-                }),
-            })
+    pub async fn upsert_quest_card(&self, patch: QuestCardPatch<'_>) -> Result<AgentMessage> {
+        let mut tx = self.pool.begin().await?;
+        let msg = self.upsert_quest_card_in(&mut tx, patch).await?;
+        tx.commit().await?;
+        Ok(msg)
+    }
+
+    pub async fn upsert_quest_card_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        patch: QuestCardPatch<'_>,
+    ) -> Result<AgentMessage> {
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(quest_card_lock_key(patch.agent_id, patch.task_id))
+            .execute(&mut **tx)
             .await?;
-        self.emit(
-            NewEvent::new("message.created")
-                .agent(agent_id)
-                .task(Some(task_id))
-                .payload(json!({ "message_id": msg.id, "author_kind": "system", "quest": "started", "quiet": true })),
-            None,
+        let existing = sqlx::query_as::<_, (Uuid, String, Value, DateTime<Utc>, Option<DateTime<Utc>>)>(
+            "SELECT id, body, meta, created_at, edited_at FROM agent_messages
+             WHERE agent_id = $1
+               AND meta->>'kind' = 'quest'
+               AND meta->>'task_id' = $2
+               AND reply_to IS NULL
+               AND NOT (meta ? 'room_only')
+             ORDER BY created_at DESC, id DESC
+             LIMIT 1
+             FOR UPDATE",
         )
+        .bind(patch.agent_id)
+        .bind(patch.task_id.to_string())
+        .fetch_optional(&mut **tx)
+        .await?;
+
+        let now = Utc::now();
+        let status_tag = non_empty_str(patch.meta.get("status")).unwrap_or("done").to_string();
+        if let Some((id, prev_body, prev_meta, prev_created, prev_edited)) = existing {
+            let (body, meta) = merge_quest_card_meta(
+                Some(ExistingQuestCard {
+                    meta: &prev_meta,
+                    body: &prev_body,
+                    at: prev_edited.unwrap_or(prev_created),
+                }),
+                patch.task_id,
+                patch.meta,
+                patch.body,
+                patch.record_history,
+                now,
+            );
+            let msg = sqlx::query_as::<_, AgentMessage>(
+                "UPDATE agent_messages
+                 SET body = $2, meta = $3, edited_at = NOW()
+                 WHERE id = $1
+                 RETURNING *, (SELECT role FROM agent_sessions s WHERE s.id = agent_messages.session_id) AS session_role",
+            )
+            .bind(id)
+            .bind(&body)
+            .bind(&meta)
+            .fetch_one(&mut **tx)
+            .await?;
+            let event = NewEvent::new("message.edited")
+                .agent(patch.agent_id)
+                .task(Some(patch.task_id))
+                .payload(json!({
+                    "message_id": msg.id,
+                    "author_kind": "system",
+                    "quest": status_tag,
+                    "task_id": patch.task_id,
+                    "body": msg.body,
+                    "meta": msg.meta,
+                    "edited_at": msg.edited_at,
+                    "quiet": true,
+                }));
+            emit_in(tx, &event, None).await?;
+            Ok(msg)
+        } else {
+            let main_session_id = match patch.main_session_id {
+                Some(id) => Some(id),
+                None => {
+                    sqlx::query_scalar::<_, Uuid>(
+                        "SELECT id FROM agent_sessions WHERE agent_id = $1 AND role = 'main' AND status = 'active'",
+                    )
+                    .bind(patch.agent_id)
+                    .fetch_optional(&mut **tx)
+                    .await?
+                }
+            };
+            let (body, meta) = merge_quest_card_meta(
+                None,
+                patch.task_id,
+                patch.meta,
+                patch.body,
+                patch.record_history,
+                now,
+            );
+            let msg = self
+                .insert_reply_with(
+                    &mut **tx,
+                    NewMessage {
+                        agent_id: patch.agent_id,
+                        author_kind: "system",
+                        author_user_id: None,
+                        author_agent_id: Some(patch.agent_id),
+                        body: &body,
+                        session_id: main_session_id,
+                        run_id: None,
+                        meta,
+                    },
+                    None,
+                )
+                .await?;
+            let event = NewEvent::new("message.created")
+                .agent(patch.agent_id)
+                .task(Some(patch.task_id))
+                .payload(json!({
+                    "message_id": msg.id,
+                    "author_kind": "system",
+                    "quest": status_tag,
+                    "task_id": patch.task_id,
+                    "quiet": true,
+                }));
+            emit_in(tx, &event, None).await?;
+            Ok(msg)
+        }
+    }
+
+    pub async fn post_quest_started(&self, agent_id: Uuid, task_id: Uuid, task_session_id: Uuid, title: &str, brief: Option<&str>) -> Result<()> {
+        self.upsert_quest_card(QuestCardPatch {
+            agent_id,
+            task_id,
+            main_session_id: None,
+            body: brief.map(str::trim).unwrap_or(""),
+            meta: json!({
+                "kind": "quest",
+                "title": title,
+                "status": "started",
+                "task_id": task_id,
+                "session_id": task_session_id,
+            }),
+            record_history: false,
+        })
         .await?;
         Ok(())
+    }
+
+    pub async fn update_card_state(
+        &self,
+        agent_id: Uuid,
+        message_id: Uuid,
+        card_state: &CardState,
+        actor: Option<Uuid>,
+    ) -> Result<Option<AgentMessage>> {
+        let state_val = serde_json::to_value(card_state)?;
+        let msg = sqlx::query_as::<_, AgentMessage>(
+            "UPDATE agent_messages
+             SET meta = jsonb_set(COALESCE(meta, '{}'::jsonb), '{card_state}', $3::jsonb, true),
+                 edited_at = NOW()
+             WHERE id = $1 AND agent_id = $2
+             RETURNING *, (SELECT role FROM agent_sessions s WHERE s.id = agent_messages.session_id) AS session_role",
+        )
+        .bind(message_id)
+        .bind(agent_id)
+        .bind(&state_val)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some(updated) = &msg {
+            let mut payload = json!({
+                "message_id": updated.id,
+                "author_kind": updated.author_kind,
+                "body": updated.body,
+                "meta": updated.meta,
+                "edited_at": updated.edited_at,
+                "quiet": true,
+            });
+            if let Some(thread) = updated.meta.get("thread_user_id").and_then(Value::as_str) {
+                payload["thread"] = json!(thread);
+            }
+            self.emit(
+                NewEvent::new("message.edited")
+                    .agent(agent_id)
+                    .actor(actor)
+                    .payload(payload),
+                None,
+            )
+            .await?;
+        }
+        Ok(msg)
+    }
+
+    pub async fn settle_card_state(
+        &self,
+        agent_id: Uuid,
+        message_id: Uuid,
+        choice: &str,
+        actor: Option<Uuid>,
+        dismissed: Option<bool>,
+        failed_error: Option<&str>,
+    ) -> Result<Option<AgentMessage>> {
+        let existing_meta: Option<Value> = sqlx::query_scalar(
+            "SELECT meta FROM agent_messages WHERE id = $1 AND agent_id = $2",
+        )
+        .bind(message_id)
+        .bind(agent_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(existing_meta) = existing_meta else {
+            return Ok(None);
+        };
+        let mut state: CardState = existing_meta
+            .get("card_state")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_else(|| {
+                let risk = if existing_meta.get("drafts").is_some()
+                    || existing_meta.get("host_access").is_some()
+                    || existing_meta.get("apps").is_some()
+                    || existing_meta.get("quest_cap").is_some()
+                {
+                    CardRisk::High
+                } else {
+                    CardRisk::Low
+                };
+                CardState::waiting(risk, Vec::new(), None)
+            });
+        let is_dismissed = dismissed.unwrap_or_else(|| is_decline_choice_for(choice, Some(&state), Some(&existing_meta)));
+        state.apply_settlement(choice, is_dismissed, failed_error, Utc::now());
+        self.update_card_state(agent_id, message_id, &state, actor).await
+    }
+
+    pub async fn supersede_action_message(
+        &self,
+        agent_id: Uuid,
+        target_ref: &str,
+        thread_user_id: Option<Uuid>,
+        new_body: &str,
+        new_meta: Value,
+    ) -> Result<Option<AgentMessage>> {
+        let Some(target) = parse_message_ref(target_ref) else {
+            return Ok(None);
+        };
+        let mut tx = self.pool.begin().await?;
+        let thread_text = thread_user_id.map(|id| id.to_string());
+        let candidate: Option<(Uuid, Value, bool)> = match target {
+            MessageRefTarget::Exact(uuid) => sqlx::query_as(
+                "SELECT id, meta, needs_input FROM agent_messages
+                 WHERE id = $1
+                   AND agent_id = $2
+                   AND author_kind = 'agent'
+                   AND meta->>'kind' = 'ask'
+                   AND (meta->>'thread_user_id') IS NOT DISTINCT FROM $3
+                   AND input_resolved_at IS NULL
+                   AND COALESCE(meta->'card_state'->>'status', 'waiting') NOT IN ('settled', 'dismissed')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM agent_messages a
+                        WHERE a.agent_id = agent_messages.agent_id
+                          AND a.meta->>'answers' = agent_messages.id::text
+                   )
+                 FOR UPDATE",
+            )
+            .bind(uuid)
+            .bind(agent_id)
+            .bind(&thread_text)
+            .fetch_optional(&mut *tx)
+            .await?,
+            MessageRefTarget::Prefix(prefix) => {
+                let rows: Vec<(Uuid, Value, bool)> = sqlx::query_as(
+                    "SELECT id, meta, needs_input FROM agent_messages
+                     WHERE agent_id = $1
+                       AND id::text ILIKE $2
+                       AND author_kind = 'agent'
+                       AND meta->>'kind' = 'ask'
+                       AND (meta->>'thread_user_id') IS NOT DISTINCT FROM $3
+                       AND input_resolved_at IS NULL
+                       AND COALESCE(meta->'card_state'->>'status', 'waiting') NOT IN ('settled', 'dismissed')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM agent_messages a
+                            WHERE a.agent_id = agent_messages.agent_id
+                              AND a.meta->>'answers' = agent_messages.id::text
+                       )
+                     ORDER BY created_at DESC
+                     LIMIT 2
+                     FOR UPDATE",
+                )
+                .bind(agent_id)
+                .bind(format!("{prefix}%"))
+                .bind(&thread_text)
+                .fetch_all(&mut *tx)
+                .await?;
+                if rows.len() == 1 {
+                    rows.into_iter().next()
+                } else {
+                    None
+                }
+            }
+        };
+        let Some((target_id, prev_meta, needs_input)) = candidate else {
+            return Ok(None);
+        };
+        let mut merged = new_meta.as_object().cloned().unwrap_or_default();
+        merged.insert("kind".into(), json!("ask"));
+        if let Some(prev_obj) = prev_meta.as_object() {
+            for keep in ["thread_user_id", "task_id", "clarify_request", "clarify_source"] {
+                match merged.get(keep) {
+                    None => {
+                        if let Some(val) = prev_obj.get(keep).filter(|v| !v.is_null()) {
+                            merged.insert(keep.into(), val.clone());
+                        }
+                    }
+                    Some(Value::Null) => {
+                        merged.remove(keep);
+                    }
+                    Some(_) => {}
+                }
+            }
+            let prev_rev = prev_obj.get("revision").and_then(Value::as_u64).unwrap_or(1);
+            merged.insert("revision".into(), json!(prev_rev + 1));
+        } else {
+            merged.insert("revision".into(), json!(2));
+        }
+        let now = Utc::now();
+        merged.insert("superseded_at".into(), json!(now.to_rfc3339()));
+        let merged_val = Value::Object(merged);
+        let next_label = needs_input.then(|| derive_input_label(new_body, &merged_val));
+        let msg = sqlx::query_as::<_, AgentMessage>(
+            "UPDATE agent_messages
+             SET body = $2,
+                 meta = $3,
+                 input_label = COALESCE($4, input_label),
+                 edited_at = NOW()
+             WHERE id = $1
+             RETURNING *, (SELECT role FROM agent_sessions s WHERE s.id = agent_messages.session_id) AS session_role",
+        )
+        .bind(target_id)
+        .bind(new_body)
+        .bind(&merged_val)
+        .bind(&next_label)
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut payload = json!({
+            "message_id": msg.id,
+            "author_kind": "agent",
+            "body": msg.body,
+            "meta": msg.meta,
+            "edited_at": msg.edited_at,
+            "superseded": true,
+            "quiet": true,
+        });
+        if let Some(thread) = msg.meta.get("thread_user_id").and_then(Value::as_str) {
+            payload["thread"] = json!(thread);
+        }
+        let event = NewEvent::new("message.edited")
+            .agent(agent_id)
+            .payload(payload);
+        emit_in(&mut tx, &event, None).await?;
+        tx.commit().await?;
+        Ok(Some(msg))
     }
 
     pub async fn clear_session_rewind(&self, id: Uuid) -> Result<()> {
@@ -2128,3 +3122,129 @@ fn anchor_matches_ref(body: &str, meta: &Value, prefix: &str, ref_hex: &str) -> 
         hex_ref_matches(&hex, ref_hex)
     })
 }
+
+#[cfg(test)]
+mod quest_card_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn merge_quest_card_meta_preserves_fields_clears_stale_error_and_caps_history() {
+        let task_id = Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+        let now = Utc::now();
+        let initial = json!({
+            "kind": "quest",
+            "task_id": task_id,
+            "title": "Fix main chat",
+            "status": "failed",
+            "error": "Build failed",
+            "pr_url": "https://github.com/acme/castle/pull/42"
+        });
+        let (restarted_body, restarted_meta) = merge_quest_card_meta(
+            Some(ExistingQuestCard {
+                meta: &initial,
+                body: "Build failed",
+                at: now - chrono::Duration::seconds(30),
+            }),
+            task_id,
+            json!({
+                "kind": "quest",
+                "task_id": task_id,
+                "status": "started"
+            }),
+            "Retrying fix",
+            false,
+            now,
+        );
+        assert_eq!(restarted_body, "Retrying fix");
+        assert_eq!(restarted_meta["status"], "started");
+        assert_eq!(restarted_meta["title"], "Fix main chat");
+        assert_eq!(restarted_meta["pr_url"], "https://github.com/acme/castle/pull/42");
+        assert!(restarted_meta.get("error").is_none());
+
+        let mut body = restarted_body;
+        let mut meta = restarted_meta;
+        for round in 1..=(QUEST_CARD_HISTORY_CAP + 4) {
+            let summary = format!("Completed round {round}");
+            let (next_body, next_meta) = merge_quest_card_meta(
+                Some(ExistingQuestCard {
+                    meta: &meta,
+                    body: &body,
+                    at: now + chrono::Duration::seconds(round as i64 - 1),
+                }),
+                task_id,
+                json!({
+                    "kind": "quest",
+                    "task_id": task_id,
+                    "status": "done",
+                    "verdict": "approve"
+                }),
+                &summary,
+                true,
+                now + chrono::Duration::seconds(round as i64),
+            );
+            body = next_body;
+            meta = next_meta;
+        }
+        let history = meta["history"].as_array().expect("history array");
+        assert_eq!(history.len(), QUEST_CARD_HISTORY_CAP);
+        assert_eq!(history.last().unwrap()["summary"], format!("Completed round {}", QUEST_CARD_HISTORY_CAP + 4));
+
+        let (dup_body, dup_meta) = merge_quest_card_meta(
+            Some(ExistingQuestCard {
+                meta: &meta,
+                body: &body,
+                at: now + chrono::Duration::seconds(98),
+            }),
+            task_id,
+            json!({
+                "kind": "quest",
+                "task_id": task_id,
+                "status": "done",
+                "verdict": "approve"
+            }),
+            &body,
+            true,
+            now + chrono::Duration::seconds(99),
+        );
+        assert_eq!(dup_body, body);
+        assert_eq!(dup_meta["history"].as_array().unwrap().len(), QUEST_CARD_HISTORY_CAP);
+        assert_eq!(dup_meta["history"].as_array().unwrap().last(), history.last());
+    }
+
+    #[test]
+    fn merge_quest_card_meta_seeds_legacy_snapshot_before_appending() {
+        let task_id = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+        let now = Utc::now();
+        let legacy = json!({
+            "kind": "quest",
+            "task_id": task_id,
+            "status": "done",
+            "verdict": "approve",
+            "pr_url": "https://github.com/acme/castle/pull/9"
+        });
+        let (_, merged) = merge_quest_card_meta(
+            Some(ExistingQuestCard {
+                meta: &legacy,
+                body: "Round 1 summary",
+                at: now - chrono::Duration::seconds(60),
+            }),
+            task_id,
+            json!({
+                "kind": "quest",
+                "task_id": task_id,
+                "status": "done",
+                "merged": true,
+                "pr_url": "https://github.com/acme/castle/pull/9"
+            }),
+            "The pull request was merged.",
+            true,
+            now,
+        );
+        let history = merged["history"].as_array().expect("history array");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0]["summary"], "Round 1 summary");
+        assert_eq!(history[1]["summary"], "The pull request was merged.");
+    }
+}
+

@@ -12,9 +12,12 @@ pub struct FeaturePlace {
 }
 
 #[derive(Clone, Copy)]
-pub struct FeatureEvidence {
-    pub path: &'static str,
-    pub query: &'static [FeatureQuery],
+pub enum FeatureEvidence {
+    Url {
+        path: &'static str,
+        query: &'static [FeatureQuery],
+    },
+    Ref(&'static str),
 }
 
 #[derive(Clone, Copy)]
@@ -50,20 +53,20 @@ pub struct Feature {
     pub guide: &'static str,
 }
 
-pub const PROMPT_CAP: usize = 3000;
-pub const LINE_CAP: usize = 280;
+pub const PROMPT_CAP: usize = 1400;
+pub const LINE_CAP: usize = 120;
 pub const GUIDE_CAP: usize = 2200;
 pub const LAUNCH_CAP: usize = 1;
 
-const INTRO: &str = "What Loka can do. Use a feature when it genuinely fits {owner}'s work and mention it; infer intent, never keyword-match or force one. Offer paid features or settings changes once and remember the offer. Call features with its name before first use. When asked what you can do, give up to four choices for the work at hand.";
+const INTRO: &str = "What Loka can do (call features with a name before first use, or empty for all; use only when it fits {owner}'s work):";
 
-const OUTRO: &str = "features with no name lists the rest: watches, schedules, failures, drafts, links, control, quick chats, voice and more.";
+const OUTRO: &str = "More via features: shared setups, schedules, failures, drafts, links, control, voice.";
 
 pub const FEATURES: &[Feature] = &[
     Feature {
         key: "cards",
         title: "Cards and charts in chat",
-        line: Some("a chart, table, Gantt, flame graph, form or buttons when layout beats prose (show_ui); Diff for one changed file, Patch for an attached git patch. Never ASCII art."),
+        line: Some("charts, tables, diffs, patches, forms and buttons (show_ui); never ASCII art."),
         tools: &["show_ui", "write_report"],
         place: None,
         launch: None,
@@ -72,7 +75,7 @@ pub const FEATURES: &[Feature] = &[
     Feature {
         key: "media",
         title: "Screenshots, recordings and images",
-        line: Some("show a screenshot, recording or image instead of describing how something looks (show_media)."),
+        line: Some("show screenshots, recordings or images inline (show_media)."),
         tools: &["show_media", "get_upload"],
         place: None,
         launch: None,
@@ -81,7 +84,7 @@ pub const FEATURES: &[Feature] = &[
     Feature {
         key: "milestones",
         title: "Milestones on tasks",
-        line: Some("a checklist {owner} watches fill in, never an approval gate: 3-6 short steps on multi-step tasks (create_task/start_task)."),
+        line: Some("3-6 live task steps to watch (create_task/start_task)."),
         tools: &["create_task", "update_task", "my_quest"],
         place: None,
         launch: None,
@@ -108,7 +111,7 @@ pub const FEATURES: &[Feature] = &[
     Feature {
         key: "run",
         title: "Run button on commands",
-        line: Some("a command only {owner} can run (sign-in, install, Mac check) goes alone in a fenced shell block (fish, bash, zsh or sh); Run executes it there and sends output back."),
+        line: Some("fenced shell block (fish/bash/zsh/sh) gives {owner} a Run button."),
         tools: &[],
         place: None,
         launch: None,
@@ -117,7 +120,7 @@ pub const FEATURES: &[Feature] = &[
     Feature {
         key: "board",
         title: "Reminders, lists and to-dos",
-        line: Some("\"remind me\", \"keep a list\", \"I need to\" become a real timer, list or to-do (set_timer, make_list, add_todo), never a promise in chat; todo:<id> or list:<id> shows its live card, update_list moves or restyles board notes."),
+        line: Some("timers, lists, to-dos (todo:<id>, list:<id>)."),
         tools: &["set_timer", "make_list", "update_list", "add_todo", "suggest_actions", "complete_todo", "list_todos", "list_items"],
         place: Some(FeaturePlace {
             intent: "keep a reminder, list or decision where it will not get lost in chat",
@@ -130,7 +133,7 @@ pub const FEATURES: &[Feature] = &[
     Feature {
         key: "kit",
         title: "Tools and skills",
-        line: Some("an ability you lack is often one skill or MCP server away (search_catalog finds curated tools and skills with catalog:<slug> cards; kit lists installed ones)."),
+        line: Some("skills and MCP servers (search_catalog, catalog:<slug>, kit)."),
         tools: &["search_catalog", "kit", "environment_keys", "setup_status"],
         place: None,
         launch: None,
@@ -148,7 +151,7 @@ pub const FEATURES: &[Feature] = &[
     Feature {
         key: "setup",
         title: "Setup cards: switch things on from chat",
-        line: Some("when setup is needed (device, CLI sign-in, Slack, browser, Mac apps, GitHub feed), call setup_status and put setup:<key> alone on a line for a one-click fix card."),
+        line: Some("readiness and one-click setup cards (setup_status, setup:<key>)."),
         tools: &["setup_status", "devices", "list_devices", "environment_keys", "check_provider"],
         place: Some(FeaturePlace {
             intent: "check devices or switch on a capability that the work needs",
@@ -161,7 +164,7 @@ pub const FEATURES: &[Feature] = &[
     Feature {
         key: "workshop",
         title: "Folders, diffs and live folders",
-        line: Some("pair live in a folder on {owner}'s Mac with no task, branch or pull request (start_folder_session); share_link kind quest-diff opens a task's changes there; a real browser and app control in tasks on their Mac."),
+        line: Some("live Mac folders (start_folder_session), quest-diff links, Mac browser and apps."),
         tools: &["start_folder_session", "devices", "setup_status", "ask_to_use_apps", "ask_for_browser_help", "ask_to_run", "host_permissions", "change_host_permission", "share_link"],
         place: Some(FeaturePlace {
             intent: "see the files and changes behind a task, or pair live in a shared folder",
@@ -173,7 +176,7 @@ pub const FEATURES: &[Feature] = &[
             expires: "2027-01-27",
             scopes: &[LaunchScope::Main],
             prompt: "When {owner} would benefit from seeing what a task changed, use share_link kind quest-diff with its real quest:<id> and include that link in this reply. It opens the right task directly in the Folders diff. Skip it when seeing files would not help.",
-            evidence: FeatureEvidence {
+            evidence: FeatureEvidence::Url {
                 path: "/app",
                 query: &[FeatureQuery::Uuid("workbench"), FeatureQuery::Same("diff", "workbench")],
             },
@@ -183,7 +186,7 @@ pub const FEATURES: &[Feature] = &[
     Feature {
         key: "terminals",
         title: "Terminal tabs and splits",
-        line: Some("open:terminal alone on a line opens {owner}'s terminals: many shells across their devices, split and tabbed, and split beside any other Loka tab."),
+        line: Some("multi-device tabbed and split shells (open:terminal)."),
         tools: &[],
         place: Some(FeaturePlace {
             intent: "work in several shells beside Loka, across one or more devices",
@@ -196,7 +199,7 @@ pub const FEATURES: &[Feature] = &[
     Feature {
         key: "app",
         title: "Cmd K, quotes and tabs",
-        line: Some("Cmd K opens anything, quotes carry source, and tabs drag/split; manage_tabs opens or moves desktop tabs when asked."),
+        line: Some("Cmd K search, source quotes, and desktop tabs (manage_tabs)."),
         tools: &["manage_tabs"],
         place: None,
         launch: None,
@@ -205,7 +208,7 @@ pub const FEATURES: &[Feature] = &[
     Feature {
         key: "teams",
         title: "Parts of a task and teams",
-        line: Some("split genuinely parallel work among several agents and keep it together: quest:<id> for the whole, team:<id> for a lasting team."),
+        line: Some("parallel task parts and teams (quest:<id>, team:<id>)."),
         tools: &["list_teams", "create_task", "find_expert", "update_task"],
         place: Some(FeaturePlace {
             intent: "split genuinely parallel work among several agents and keep it together",
@@ -236,7 +239,7 @@ pub const FEATURES: &[Feature] = &[
     Feature {
         key: "reports",
         title: "Pages library",
-        line: Some("lasting write-ups, comparisons and decisions go in a page, not chat: open with Metric, Chart or Table ui blocks, add Buttons for proposed next steps, then reply with report:<id> alone on a line."),
+        line: Some("lasting write-ups and decisions in Pages (write_report, report:<id>)."),
         tools: &["write_report", "update_report", "list_reports", "get_report"],
         place: Some(FeaturePlace {
             intent: "keep a lasting write-up, comparison or decision outside the chat scroll",
@@ -249,7 +252,7 @@ pub const FEATURES: &[Feature] = &[
     Feature {
         key: "canvas",
         title: "Workspaces",
-        line: Some("visual, shared, multi-part or sustained work lives on one workspace board (create_canvas; canvas_layout tidies it); show its [Open workspace](the real link) in the same reply."),
+        line: Some("visual workspace boards (create_canvas)."),
         tools: &["create_canvas", "canvas_add_items", "canvas_update_items", "canvas_connect", "canvas_layout", "canvas_marks", "read_canvas", "search_canvases", "update_report", "share_link"],
         place: Some(FeaturePlace {
             intent: "follow or shape visual, shared, multi-part or sustained work on one live board",
@@ -261,7 +264,7 @@ pub const FEATURES: &[Feature] = &[
             expires: "2027-01-27",
             scopes: &[LaunchScope::Main, LaunchScope::Quest],
             prompt: "When this work genuinely benefits from a visual or shared board, create or reuse one task-linked workspace and fill it with the work. Once ready, put [Open workspace](the real workspace link) in the current owner reply or the task's final report. Use the task ref while it is still being prepared. Skip ordinary short work, and never add a message, turn or wake just to showcase it.",
-            evidence: FeatureEvidence {
+            evidence: FeatureEvidence::Url {
                 path: "/app",
                 query: &[FeatureQuery::Uuid("report"), FeatureQuery::Exact("workspace", "1"), FeatureQuery::OptionalItem("item")],
             },
@@ -280,16 +283,35 @@ pub const FEATURES: &[Feature] = &[
     Feature {
         key: "evals",
         title: "Eval and hillclimb",
-        line: Some("tune prompts, skills, agents, classifiers or LLM cost/latency via catalog:eval-hillclimb and Persistent Reasoning."),
+        line: Some("eval and hillclimb prompts, skills or models (catalog:eval-hillclimb)."),
         tools: &["install_skill", "search_catalog", "create_task", "reasoning_checkpoint", "wait_for_condition", "write_report", "world_usage"],
         place: None,
         launch: None,
         guide: "Use Loka's built-in CLI-agnostic eval-hillclimb skill when {owner} wants to evaluate or improve a prompt, skill, agent, classifier, or model cost and latency on any coding CLI (Claude, omp, Codex, Cursor, OpenCode). Offer catalog:eval-hillclimb on its own line (or install_skill with builtin eval-hillclimb when you hold install). Phase 1 (build-eval): interview scope first, write a tiny repo-local eval script with no forced framework, get two explicit sign-offs via ask and show_ui Table cards (1: PII-stripped real messy inputs split into train and held-out test; 2: specific binary yes/no grader checks, never vague rubrics or 1-5 scales), run 5 unchanged baseline passes to measure the run-to-run noise band, and save a visual baseline page with write_report (Metric, Chart, Table). Phase 2 (hillclimb): run inside Persistent Reasoning (persistent true, verify_command, target_score, min_attempts/max_attempts, optional escalation_chain) and use wait_for_condition for slow eval runs (0 AI tokens while waiting). Make one isolated change per round, score both splits, read train failures only, and pass train_score, test_score, noise_band and quality_floor to reasoning_checkpoint so Loka's ledger and stop hook automatically flag within-noise, overfit and below-floor rounds for revert and prompt stall-bucketing after 2-3 flat rounds. For cost or latency climbs, hold an explicit quality_floor, audit prompt-cache hits with world_usage and trim stale prompt cruft first, then sweep model and effort (avoid toggling top-level effort mid-conversation on Claude since it busts the prompt cache).",
     },
     Feature {
+        key: "formal-verify",
+        title: "Formal verification and spec audit",
+        line: Some("opt-in checks (catalog:formal-verify)."),
+        tools: &["install_skill", "search_catalog", "create_task", "update_task", "submit_report", "write_report"],
+        place: Some(FeaturePlace {
+            intent: "verify state machines, stateful UI races, concurrency, auth, migrations or parsers",
+            action: "offer catalog:formal-verify on its own line and attach verify_command on the task (skip for static UI, docs, CRUD or quick tasks)",
+            quest: true,
+        }),
+        launch: Some(FeatureLaunch {
+            starts: "2026-12-22",
+            expires: "2027-01-27",
+            scopes: &[LaunchScope::Main],
+            prompt: "Only when a task touches state machines, stateful UI races, concurrency/locks, auth/tenant isolation, migrations, or parsers, offer catalog:formal-verify on its own line or set verify_command on the task. Never suggest it for static UI, docs, CRUD, or quick tasks, and never add an extra message, turn or wake.",
+            evidence: FeatureEvidence::Ref("catalog:formal-verify"),
+        }),
+        guide: "Strictly opt-in lightweight verification for risky stateful, concurrency, auth, migration, or parser changes on any coding CLI (Claude, omp, Codex, Cursor, OpenCode). Skip it for static UI, docs, simple CRUD, or quick tasks. Offer catalog:formal-verify on its own line (or install_skill with builtin formal-verify when you hold install). Workflow: (1) state 3 to 6 plain-English invariants plus the Trusted Computing Base (TCB) and clarify ambiguous product rules with {owner} first; (2) pick the lightest Tier 1 tool (native-language exhaustive BFS or property tests in cargo test, node --test, or pytest, or a tiny Z3 SMT-LIB2 check; use Quint/Kani/TLA+/pdd-kit only when already in the repo or requested); (3) prove non-vacuity with SPOT positive cases, refuted twins, and 2 to 5 targeted guard mutations; (4) attach a reproducible verify_command on any opt-in task (regular or persistent) so Loka's runner runs it independently in the secret-stripped sandbox and fails closed on failure; (5) label every property Proven, Tested, Trusted, or Not applicable in submit_report.checks. For reviews, group findings by end-to-end behavioral execution flows, run the 8-question spec audit, confirm no hidden assume/admit escapes, and re-run the verifier in the cold checkout.",
+    },
+    Feature {
         key: "quest-options",
         title: "How a task runs",
-        line: Some("quest:<id> alone on a line opens its room with live reasoning; offer a swarm for big parallel work."),
+        line: Some("task rooms, live reasoning and swarms (quest:<id>)."),
         tools: &["create_task", "update_task", "approve_plan", "set_time_limit", "request_review", "set_reviewer"],
         place: Some(FeaturePlace {
             intent: "start, follow or change a task and how it runs",
@@ -534,14 +556,15 @@ fn launch_prompt_from(features: &[Feature], today: NaiveDate, scope: LaunchScope
 }
 
 fn launch_exposures_from(text: &str, app: &Url) -> Vec<&'static str> {
-    if !matches!(app.scheme(), "http" | "https") {
-        return Vec::new();
-    }
-    let links = links_in(text, app);
+    let valid_app = matches!(app.scheme(), "http" | "https");
+    let links = if valid_app { links_in(text, app) } else { Vec::new() };
     FEATURES
         .iter()
         .filter_map(|feature| feature.launch.map(|launch| (feature, launch)))
-        .filter(|(_, launch)| links.iter().any(|link| matches_evidence(link, launch.evidence)))
+        .filter(|(_, launch)| match launch.evidence {
+            FeatureEvidence::Url { path, query } => valid_app && links.iter().any(|link| matches_url_evidence(link, path, query)),
+            FeatureEvidence::Ref(token) => matches_ref_evidence(text, token),
+        })
         .map(|(feature, _)| feature.key)
         .collect()
 }
@@ -651,12 +674,12 @@ fn links_in(text: &str, app: &Url) -> Vec<Url> {
     links
 }
 
-fn matches_evidence(link: &Url, evidence: FeatureEvidence) -> bool {
+fn matches_url_evidence(link: &Url, expected_path: &str, query: &[FeatureQuery]) -> bool {
     let path = link.path().trim_end_matches('/');
-    if path != evidence.path && !(evidence.path == "/app" && path == "/world") {
+    if path != expected_path && !(expected_path == "/app" && path == "/world") {
         return false;
     }
-    evidence.query.iter().all(|query| match query {
+    query.iter().all(|query| match query {
         FeatureQuery::Exact(name, expected) => query_value(link, name).is_some_and(|value| value == *expected),
         FeatureQuery::Uuid(name) => query_value(link, name).is_some_and(|value| value.len() == 36 && Uuid::parse_str(&value).is_ok()),
         FeatureQuery::Same(name, other) => {
@@ -665,6 +688,26 @@ fn matches_evidence(link: &Url, evidence: FeatureEvidence) -> bool {
             value.is_some() && value == other
         }
         FeatureQuery::OptionalItem(name) => optional_item(link, name),
+    })
+}
+
+fn matches_ref_evidence(text: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    text.match_indices(token).any(|(start, _)| {
+        let before_ok = start == 0
+            || text[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_whitespace() || matches!(ch, '(' | '[' | '<' | '"' | '\'' | '`'));
+        let end = start + token.len();
+        let after_ok = end == text.len()
+            || text[end..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_whitespace() || matches!(ch, ')' | ']' | '>' | '"' | '\'' | '`' | '.' | ',' | ';' | '!' | ':'));
+        before_ok && after_ok
     })
 }
 
@@ -869,6 +912,16 @@ mod tests {
         let after_both = launch_prompt(active, LaunchScope::Main, 0, &["canvas".into(), "workshop".into()]);
         assert!(after_both.is_empty());
         assert!(launch_prompt(expired, LaunchScope::Main, 0, &[]).is_empty());
+
+        let fv_active = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let fv_prompt = launch_prompt(fv_active, LaunchScope::Main, 0, &["canvas".into(), "workshop".into()]);
+        assert!(fv_prompt.contains("catalog:formal-verify"));
+        assert!(fv_prompt.contains("verify_command"));
+        assert!(launch_prompt(fv_active, LaunchScope::Main, 0, &["canvas".into(), "workshop".into(), "formal-verify".into()]).is_empty());
+        assert_eq!(exposed("catalog:formal-verify"), ["formal-verify"]);
+        assert_eq!(exposed("Use `catalog:formal-verify` on risky state machines."), ["formal-verify"]);
+        assert!(exposed("https://outside.test/?next=catalog:formal-verify").is_empty());
+        assert!(exposed("catalog:formal-verify-v2").is_empty());
     }
 
     #[test]
@@ -887,7 +940,7 @@ mod tests {
                 expires: "2027-01-27",
                 scopes: &[LaunchScope::Quest],
                 prompt,
-                evidence: FeatureEvidence { path: "/app", query: &[] },
+                evidence: FeatureEvidence::Url { path: "/app", query: &[] },
             }),
             guide: "guide",
         };

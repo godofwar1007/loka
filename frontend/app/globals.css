@@ -1,3 +1,27 @@
+@property --w-stage-w {
+  syntax: "<length>";
+  initial-value: 1536px;
+  inherits: false;
+}
+
+@property --w-stage-h {
+  syntax: "<length>";
+  initial-value: 960px;
+  inherits: false;
+}
+
+@property --w-stage-base-w {
+  syntax: "<length>";
+  initial-value: 1536px;
+  inherits: false;
+}
+
+@property --w-stage-base-h {
+  syntax: "<length>";
+  initial-value: 960px;
+  inherits: false;
+}
+
 @layer theme, base, xyflow, components, utilities;
 
 @import 'tailwindcss' source(none);
@@ -11,6 +35,18 @@
 @custom-variant dark (&:is(.dark *));
 
 @custom-variant stacked (& > :not([hidden]) ~ :not([hidden]));
+
+@custom-variant pull {
+  @media (min-width: 1024px) and (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+    @slot;
+  }
+}
+
+@custom-variant stage {
+  @media (min-width: 1024px) and (min-height: 44rem) {
+    @slot;
+  }
+}
 
 @custom-variant touch {
   @media (pointer: coarse), (max-width: 767px) {
@@ -93,6 +129,9 @@
   --color-w-invert: rgb(var(--w-invert));
   --color-w-oninvert: rgb(var(--w-oninvert));
   --color-w-onaction: rgb(var(--w-onaction));
+  --color-w-stop: rgb(var(--w-stop));
+  --color-w-stop-hover: rgb(var(--w-stop-hover));
+  --color-w-onstop: rgb(var(--w-onstop));
   --color-w-action: rgb(var(--w-action));
   --color-w-action-hover: rgb(var(--w-action-hover));
   --color-w-alert: rgb(var(--w-alert));
@@ -197,6 +236,7 @@
   --animate-w-pop: w-pop 160ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
   --animate-w-rise: w-rise 220ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
   --animate-w-pin: w-pin 560ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  --animate-w-line: w-line 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
   --animate-w-fade: w-fade 180ms ease-out both;
   --animate-w-fade-quick: w-fade 100ms cubic-bezier(0.23, 1, 0.32, 1) both;
   --animate-w-tab-in: w-tab-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
@@ -354,6 +394,27 @@
     100% {
       opacity: 1;
       transform: translateY(0) scale(1);
+    }
+  }
+  @keyframes w-line {
+    from {
+      clip-path: inset(-0.1em -0.1em 100% -0.1em);
+      transform: translateY(0.55em);
+    }
+    to {
+      clip-path: inset(-0.1em -0.1em -0.25em -0.1em);
+      transform: none;
+    }
+  }
+  @keyframes w-weigh {
+    from {
+      translate: 0 var(--weigh, 20svh);
+      scale: var(--weigh-from, 1);
+    }
+  }
+  @keyframes w-header-away {
+    to {
+      translate: 0 -110%;
     }
   }
   @keyframes w-fade {
@@ -847,6 +908,9 @@
     --w-muted: 138 112 90;
     --w-faint: 160 136 112;
     --w-danger: 163 59 50;
+    --w-stop: 196 60 50;
+    --w-stop-hover: 209 70 59;
+    --w-onstop: 255 250 244;
     --w-link: 11 111 111;
     --w-ok: 14 143 99;
     --w-warn: 138 90 43;
@@ -935,6 +999,9 @@
     --w-muted: 187 166 146;
     --w-faint: 160 140 124;
     --w-danger: 255 154 138;
+    --w-stop: 196 60 50;
+    --w-stop-hover: 209 70 59;
+    --w-onstop: 255 250 244;
     --w-link: 111 214 204;
     --w-ok: 116 217 168;
     --w-warn: 240 196 106;
@@ -1380,6 +1447,79 @@ html[data-pane-resizing] iframe {
 @media (prefers-reduced-motion: no-preference) {
   @view-transition {
     navigation: auto;
+  }
+
+  :root[data-leaving] * {
+    view-transition-name: none !important;
+  }
+
+  :root[data-handoff]::view-transition-old(root) {
+    z-index: 1;
+    mix-blend-mode: normal;
+    animation: 160ms linear 60ms both vt-fade-out;
+  }
+
+  :root[data-handoff]::view-transition-new(root) {
+    mix-blend-mode: normal;
+    animation: none;
+  }
+
+  ::view-transition-group(open-title),
+  ::view-transition-group(open-date),
+  ::view-transition-group(.doc-title) {
+    z-index: 5;
+    animation-duration: 380ms;
+    animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  ::view-transition-old(open-title),
+  ::view-transition-new(open-title),
+  ::view-transition-old(open-date),
+  ::view-transition-new(open-date),
+  ::view-transition-old(.doc-title),
+  ::view-transition-new(.doc-title) {
+    width: auto;
+    height: 100%;
+    max-width: none;
+    animation-duration: 200ms;
+  }
+
+  ::view-transition-group(market-scrim) {
+    z-index: 11;
+    animation-duration: 240ms;
+  }
+
+  ::view-transition-group(market-panel) {
+    z-index: 12;
+    overflow: clip;
+    background: #f7f6f3;
+    border-radius: 1.5rem;
+    box-shadow: 0 30px 80px -20px rgb(44 40 38 / 0.45);
+    animation-duration: 380ms;
+    animation-timing-function: cubic-bezier(0.32, 0.72, 0, 1);
+  }
+
+  ::view-transition-old(market-panel),
+  ::view-transition-new(market-panel) {
+    height: 100%;
+    object-fit: none;
+    object-position: left top;
+    animation-duration: 180ms;
+  }
+
+  ::view-transition-group(market-tile),
+  ::view-transition-group(market-title) {
+    z-index: 13;
+    animation-duration: 380ms;
+    animation-timing-function: cubic-bezier(0.32, 0.72, 0, 1);
+  }
+
+  ::view-transition-old(market-title),
+  ::view-transition-new(market-title) {
+    width: auto;
+    height: 100%;
+    max-width: none;
+    animation-duration: 200ms;
   }
 
   ::view-transition-old(.site-out) {

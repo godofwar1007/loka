@@ -330,7 +330,7 @@ function SoundsPage({ musicOpen = false, onToggleMusic }: { musicOpen?: boolean;
                     aria-label="Sound volume"
                     className="flex-1"
                   />
-                  <span className="w-9 text-right font-mono text-w-xs tabular-nums text-w-muted">{Math.round(prefs.volume * 100)}%</span>
+                  <span className="w-9 text-right text-w-xs tabular-nums text-w-muted">{Math.round(prefs.volume * 100)}%</span>
                 </div>
               }
             />
@@ -1098,7 +1098,7 @@ export function YouPanel({
 
       {active === "rules" && (
         <Loaded ready={rulesLoaded} error={rulesFailed ? "Your rules could not load" : null} onRetry={refresh} label="Loading your rules" className="space-y-8">
-          <SettingsGroup description="Instructions every agent follows from its next turn.">
+          <SettingsGroup description="Instructions your agents follow from their next turn. Add a domain or limit by agents, teams, or repos so rules stay scoped to the work they cover.">
             {canWrite && (
               <form onSubmit={add} className={cn("overflow-hidden", FIELD, FIELD_FOCUS_WITHIN, "rounded-xl")}>
                 <div className="px-2 pt-2 [&_textarea]:min-h-18 [&_textarea]:border-0 [&_textarea]:bg-transparent [&_textarea]:shadow-none [&_textarea]:ring-0 focus-visible:[&_textarea]:ring-0">
@@ -1107,8 +1107,8 @@ export function YouPanel({
                 <div className="flex flex-wrap items-center gap-3 border-t border-w-line bg-w-card/60 px-3 py-2.5">
                   <WSelect className="w-52" size="sm" ariaLabel="When it applies" value={scope} onChange={setScope} options={SCOPES} />
                   <input
-                    className={cn(INPUT_SM, "w-44 font-mono")}
-                    placeholder="Domain (optional)"
+                    className={cn(INPUT_SM, "w-48 font-mono")}
+                    placeholder="Domain (e.g. loka, ops-fleet)"
                     aria-label="Rule domain"
                     value={draftDomain}
                     onChange={(e) => setDraftDomain(e.target.value)}

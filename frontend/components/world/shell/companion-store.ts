@@ -91,6 +91,7 @@ export interface CompanionStoreDeps {
   canWrite: boolean;
   cancelPendingNavigation: () => NavigationRequest;
   onStartTerminalTab: (device: string | null) => void;
+  onRequestTerminalClose: () => boolean;
   onMessageJump: (link: LinkedMessage, tabKey: string, request: NavigationRequest) => void;
   onCloseAllWindows: () => void;
   onCloseWindow: () => void;
@@ -111,6 +112,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
 
   const callbacksRef = useRef({
     onStartTerminalTab: deps.onStartTerminalTab,
+    onRequestTerminalClose: deps.onRequestTerminalClose,
     onMessageJump: deps.onMessageJump,
     onCloseAllWindows: deps.onCloseAllWindows,
     onCloseWindow: deps.onCloseWindow,
@@ -119,6 +121,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
   });
   callbacksRef.current = {
     onStartTerminalTab: deps.onStartTerminalTab,
+    onRequestTerminalClose: deps.onRequestTerminalClose,
     onMessageJump: deps.onMessageJump,
     onCloseAllWindows: deps.onCloseAllWindows,
     onCloseWindow: deps.onCloseWindow,
@@ -815,6 +818,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
         const slot = webSlot(closing);
         if (slot !== null) void import("@/lib/desktop").then((m) => m.browserApi.close(slot)).catch(() => {});
       }
+      if (closing.kind === "browser" && isDesktopApp()) void import("@/lib/desktop").then((m) => m.browserApi.close(0)).catch(() => {});
       if (closing.key.startsWith("patch:")) {
         const id = closing.key.slice(6);
         setPatchPresentations((cur) => {
@@ -887,8 +891,15 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
       .map((k) => scope.querySelector(`[data-companion-tab="${CSS.escape(k)}"]`)?.closest<HTMLElement>("[data-tab-shell]") ?? null)
       .filter((el): el is HTMLElement => el !== null && el.dataset.closing === undefined);
 
+  const closeTabSet = (keys: string[]) => {
+    const handedOver = keys.includes("terminal") && callbacksRef.current.onRequestTerminalClose();
+    const rest = handedOver ? keys.filter((k) => k !== "terminal") : keys;
+    if (rest.length) animateTabsOut(tabShellsFor(rest), () => closeCompanionTabs(rest));
+  };
+
   const shutTab = (from: Element, key: string) => {
     if (!canCloseTab(companionRef.current, key)) return;
+    if (key === "terminal" && callbacksRef.current.onRequestTerminalClose()) return;
     const shell = from.closest<HTMLElement>("[data-tab-shell]");
     if (!shell || key === MAIN_TAB) {
       if (key === MAIN_TAB) callbacksRef.current.onCloseWindow();
@@ -910,7 +921,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
       shutTab(target, key);
       return;
     }
-    closeCompanionTabs([key]);
+    closeTabSet([key]);
   };
 
   useWorldEvent(
@@ -946,7 +957,8 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
         }
         if (key === MAIN_TAB) return;
         if (command.action === "close") {
-          closeCompanionTab(key);
+          if (key !== "terminal") closeCompanionTab(key);
+          else if (canCloseTab(state, key)) animateTabsOut(tabShellsFor([key]), () => closeCompanionTabs([key]));
           return;
         }
         changeCompanion((current) => moveForPlacement(current, key, command.placement));
@@ -1012,7 +1024,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
         callbacksRef.current.onCloseWindow();
         return;
       }
-      animateTabsOut(tabShellsFor(keys), () => closeCompanionTabs(keys));
+      closeTabSet(keys);
     };
     if (keys.length === 1) return shut();
     setConfirmRequest({
@@ -1125,6 +1137,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
     closableTabKeys,
     canCloseAllTabs,
     closeCompanionTabs,
+    closeTabSet,
     animateTabsOut,
     tabShellsFor,
     shutTab,
@@ -1153,6 +1166,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
     closableTabKeys,
     canCloseAllTabs,
     closeCompanionTabs,
+    closeTabSet,
     animateTabsOut,
     tabShellsFor,
     shutTab,
@@ -1182,6 +1196,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
       closableTabKeys: (...args: Parameters<typeof closableTabKeys>) => stableMethodsRef.current.closableTabKeys(...args),
       canCloseAllTabs: (...args: Parameters<typeof canCloseAllTabs>) => stableMethodsRef.current.canCloseAllTabs(...args),
       closeCompanionTabs: (...args: Parameters<typeof closeCompanionTabs>) => stableMethodsRef.current.closeCompanionTabs(...args),
+      closeTabSet: (...args: Parameters<typeof closeTabSet>) => stableMethodsRef.current.closeTabSet(...args),
       animateTabsOut: (...args: Parameters<typeof animateTabsOut>) => stableMethodsRef.current.animateTabsOut(...args),
       tabShellsFor: (...args: Parameters<typeof tabShellsFor>) => stableMethodsRef.current.tabShellsFor(...args),
       shutTab: (...args: Parameters<typeof shutTab>) => stableMethodsRef.current.shutTab(...args),

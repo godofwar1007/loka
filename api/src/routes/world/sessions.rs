@@ -757,7 +757,7 @@ pub async fn stop_run(
     let run = state.world.get_run(id).await.map_err(internal)?.ok_or(StatusCode::NOT_FOUND)?;
     let stepping = body.mode.as_deref() == Some("step");
     let withdraw_only = body.mode.as_deref() == Some("withdraw");
-    if run.kind == "turn"
+    if (run.kind == "turn" && (stepping || withdraw_only))
         || (withdraw_only && run.status != "queued")
         || (stepping && run.status != "running")
         || (!withdraw_only && !stepping && !matches!(run.status.as_str(), "queued" | "running"))
@@ -788,6 +788,56 @@ pub async fn stop_run(
     }
     let mode = if was_queued { "withdraw" } else { "run" };
     Ok((StatusCode::ACCEPTED, Json(json!({ "mode": mode, "withdrawn": was_queued }))))
+}
+
+#[derive(Default, Deserialize)]
+pub struct StopReply {
+    #[serde(default)]
+    run_id: Option<Uuid>,
+    #[serde(default)]
+    session_id: Option<Uuid>,
+}
+
+pub async fn stop_reply(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserId>,
+    Path(agent_id): Path<Uuid>,
+    Json(body): Json<StopReply>,
+) -> axum::response::Response {
+    let session = match body.session_id {
+        Some(id) => state.world.get_session(id).await.map(|found| {
+            found.filter(|s| {
+                let asker = s.asked_by.as_ref().and_then(|by| by.get("user_id")).and_then(Value::as_str);
+                s.agent_id == agent_id && s.role == loka_shared::quick::ROLE && asker == Some(user.0.to_string().as_str())
+            })
+        }),
+        None => state.world.main_session(agent_id).await,
+    };
+    let session = match session {
+        Ok(Some(session)) => session,
+        Ok(None) if body.session_id.is_some() => return StatusCode::NOT_FOUND.into_response(),
+        Ok(None) => return Json(json!({ "stopped": false })).into_response(),
+        Err(error) => return internal(error).into_response(),
+    };
+    let stopping = async {
+        let Some(id) = state.world.live_reply(session.id).await?.filter(|id| body.run_id.is_none_or(|asked| asked == *id)) else {
+            return Ok(Some(None));
+        };
+        let Some(run) = state.world.get_run(id).await? else {
+            return Ok(Some(None));
+        };
+        if !loka_agent::runner_server::RunnerCoordinator::stoppable_reply(&run) {
+            return Ok(None);
+        }
+        let name = state.world.user_display_name(user.0).await?.unwrap_or_else(|| "someone".into());
+        let coordinator = loka_agent::runner_server::RunnerCoordinator::new(state.db.clone(), state.world.clone());
+        anyhow::Ok(Some(coordinator.stop_reply(&run, &name).await?))
+    };
+    match stopping.await {
+        Ok(Some(message)) => Json(json!({ "stopped": message.is_some(), "message": message })).into_response(),
+        Ok(None) => (StatusCode::CONFLICT, Json(json!({ "error": "They are tidying their memory, which cannot be stopped partway." }))).into_response(),
+        Err(error) => internal(error).into_response(),
+    }
 }
 
 pub async fn retry_run(

@@ -2,12 +2,12 @@
 
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowLeft, CaretDown, ChatCircleDots, ClockCounterClockwise, Ear, GearSix, GitFork, Info, Lightning, Pause, Play, Scroll, Star, TerminalWindow, Waveform } from "@phosphor-icons/react";
+import { ArrowDown, ArrowLeft, CaretDown, CaretRight, ChatCircleDots, ClockCounterClockwise, Ear, GearSix, GitFork, Info, Lightning, Pause, Play, Scroll, Star, TerminalWindow, Waveform } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
-import { createAgentMessageCache, latestMessageCreatedAt, mergeMessageDelta, type AgentProgressStore } from "@/lib/agent-chat";
+import { applyMessageEditedEvent, canonicalQuestRowIds, createAgentMessageCache, dedupeLegacyQuestMessages, groupSettledReceipts, isAgentRelayMessage, isCardSettled, latestMessageCreatedAt, mergeMessageDelta, receiptGroupKeyForFoldedMessage, renderedQuestIdsInWindow, type AgentProgressStore, type ReceiptTimelineItem } from "@/lib/agent-chat";
 import { sameDay } from "@/lib/date-format";
 import { conversationIsForeground, conversationIsForegroundNow, type ConversationForeground, type ConversationSurface, type NavigationRequest } from "@/lib/exact-world-navigation";
-import { settleCompletedRunsByIds, stableMessageKey, useLiveChatDraftRunId, wasRunStreamed } from "@/lib/live-stream";
+import { getLiveRun, settleCompletedRunsByIds, stableMessageKey, useFailedReply, useLiveChatDraftRunId, wasRunStreamed } from "@/lib/live-stream";
 import { runtimeName } from "@/lib/model-names";
 import { qk } from "@/lib/query-keys";
 import { reportsApi } from "@/lib/reports";
@@ -33,13 +33,13 @@ import { BrowserHelpButton, WatchBrowserButton } from "../browser-view";
 import { ChatAnchorMinimap, ChatAnchorUndoToast, openInputTagsSettings, useInputTags } from "../chat-input-anchors";
 import { ChosenMark, NeedsYouDock, NextStepChips, useNeedsYouCursor } from "../needs-you-dock";
 import { isMac } from "../keycap";
-import { AgentFace, startsGroup } from "../channel-ui";
+import { AgentFace, portraitOf, startsGroup, useArtVersion } from "../channel-ui";
 import {
-  AskChoices,
   AttachmentGrid,
   DayDivider,
   DayPill,
   DraftQueue,
+  LiveAskCard,
   MessageEditor,
   MessageStamp,
   NewMessagesPill,
@@ -62,7 +62,10 @@ import { TabUnderline } from "../glide";
 import { UiCard } from "../lazy";
 import { useLiveQuests, useSetLiveQuests } from "../live-quests";
 import { SettledThinkingDisclosure, useChatThinkingPref } from "../live-thinking";
+import { STOPPED } from "@/lib/reply-outcome";
+import { QueuedNote, StoppedNote } from "../stop-reply";
 import { LocalPathContext } from "../local-path";
+import { buildMentionCandidates, type MentionCandidate } from "../mention-picker";
 import { HIGHLIGHT, LinkButton, plainExcerpt, requestJump, useMessageJump } from "../message-links";
 import { MESSAGE_BODY_INDENT, MSG_IN, MSG_OUT, MSG_SEND, MessageAuthor, MessageRow, MessageToolbar, SETTLED_ROW, useFreshMessages, type MessageActions } from "../message-row";
 import { EASE_SMOOTH } from "../motion";
@@ -84,7 +87,7 @@ import { RepliesButton } from "../thread-panel";
 import { SpokenMark } from "../voice-ui";
 import { AgentStatus, JobList, LiveJobLine, Shimmer, STATUS_LABEL, StatusMark } from "../work-ui";
 import { AgentComposer, LiveDraftRow, type AgentComposerHandle, type OutgoingMessageState } from "./agent-composer";
-import { AgentRelay, AgentSettingsPanel, AgentThreadView, AgentWorkTab, TypingBubble } from "./agent-dialog-parts";
+import { AgentRelay, AgentRelayFold, AgentSettingsPanel, AgentThreadView, AgentWorkTab, TypingBubble } from "./agent-dialog-parts";
 import { SelfAvatar } from "./board-view";
 import { ThoughtMatrix } from "../thought-matrix";
 import { mergeLatestMessages, reportTitleFrom, reportWorthy, useEscape } from "./helpers";
@@ -104,9 +107,10 @@ interface AgentRowHandlers {
   onSaveEdit: (message: AgentMessage, text: string) => Promise<void>;
   onRewind: (message: AgentMessage) => void;
   onSaveReport: (message: AgentMessage) => void;
+  onRetryStopped: (message: AgentMessage) => void;
   onSendNext: (option: string, answersId?: string) => void;
   onAnswer: (askId: string, choice: string) => Promise<boolean>;
-  onAnswerWithPending: (askId: string, choice: string) => void;
+  onAnswerWithPending: (askId: string, choice: string) => Promise<boolean>;
   onRuleUpdated: (updated: AgentMessage) => void;
   onOutcomeUpdated: (updated: AgentMessage, reply?: AgentMessage | null) => void;
   onQuoteInput: (id: string, body: string, label?: string | null) => void;
@@ -127,6 +131,7 @@ const AgentMessageRowItem = memo(function AgentMessageRowItem({
   freshIn,
   answered,
   answeringThis,
+  canRetry,
   mine,
   showSettledThought,
   inDock,
@@ -140,6 +145,7 @@ const AgentMessageRowItem = memo(function AgentMessageRowItem({
   canInstall,
   tab,
   handles,
+  mentionCandidates,
   localPathAgent,
   runCommand,
   handlers,
@@ -156,6 +162,7 @@ const AgentMessageRowItem = memo(function AgentMessageRowItem({
   freshIn: boolean;
   answered: boolean;
   answeringThis: boolean;
+  canRetry: boolean;
   mine: boolean;
   showSettledThought: boolean;
   inDock: boolean;
@@ -169,6 +176,7 @@ const AgentMessageRowItem = memo(function AgentMessageRowItem({
   canInstall: boolean;
   tab: "talk" | "aside";
   handles: Map<string, WorldAgent>;
+  mentionCandidates: MentionCandidate[];
   localPathAgent: WorldAgent | null;
   runCommand: ReturnType<typeof useRunCommand>;
   handlers: AgentRowHandlers;
@@ -240,14 +248,14 @@ const AgentMessageRowItem = memo(function AgentMessageRowItem({
             badges={
               <>
                 {speaker && sender && <span className="text-w-2xs text-w-muted">to {agent.name}</span>}
-                {m.meta?.kind === "ask" && !answered && !inDock && (
-                  <span className={cn(PILL_WARN, "self-center")}>{ownsAgent ? "Needs your answer" : "Question for the owner"}</span>
+                {m.meta?.kind === "ask" && !answered && !inDock && !ownsAgent && (
+                  <span className={cn(PILL_WARN, "self-center")}>Question for the owner</span>
                 )}
               </>
             }
           >
             {opts && (opts.model || opts.effort || opts.fast) && (
-              <span className="font-mono text-w-2xs text-w-faint">{[opts.model, opts.effort && `${opts.effort} effort`, opts.fast && "fast"].filter(Boolean).join(" · ")}</span>
+              <span className="text-w-2xs text-w-faint">{[opts.model, opts.effort && `${opts.effort} effort`, opts.fast && "fast"].filter(Boolean).join(" · ")}</span>
             )}
           </MessageAuthor>
         }
@@ -258,10 +266,11 @@ const AgentMessageRowItem = memo(function AgentMessageRowItem({
             runId={m.run_id}
             agentName={agent.name}
             deviceName={agent.runner_name}
+            outcome={m.meta?.stopped ? STOPPED : undefined}
           />
         )}
         {editing ? (
-          <MessageEditor rewind initial={m.body} onSave={(text) => handlers.onSaveEdit(m, text)} onCancel={handlers.onCancelEdit} />
+          <MessageEditor rewind initial={m.body} candidates={mentionCandidates} onSave={(text) => handlers.onSaveEdit(m, text)} onCancel={handlers.onCancelEdit} />
         ) : m.meta?.kind === "rule_offer" && m.meta.rule_offer ? (
           <RuleOfferCard
             agentId={agent.id}
@@ -271,6 +280,7 @@ const AgentMessageRowItem = memo(function AgentMessageRowItem({
             answered={m.meta.rule_offer_answered ?? null}
             canAct={ownsAgent && accessUse}
             isAdmin={canInstall}
+            highlighted={highlighted}
             onUpdated={handlers.onRuleUpdated}
           />
         ) : m.meta?.kind === "outcome_offer" && m.meta.outcome_offer ? (
@@ -280,10 +290,80 @@ const AgentMessageRowItem = memo(function AgentMessageRowItem({
             offer={m.meta.outcome_offer}
             answered={m.meta.outcome_offer_answered ?? null}
             canAct={ownsAgent && accessUse}
+            highlighted={highlighted}
             onUpdated={handlers.onOutcomeUpdated}
           />
-        ) : m.meta?.drafts?.length ? (
-          <RichText text={m.body.split("\n\n**Draft 1**")[0]} handles={handles} onOpenAgent={handlers.onOpenAgent} className="text-w-text" />
+        ) : m.meta?.kind === "ask" && !!m.meta.drafts?.length ? (
+          <>
+            {(m.meta.reply_context || (!answered && m.body.split("\n\n**Draft 1**")[0].trim())) && (
+              <RichText
+                text={m.meta.reply_context ?? m.body.split("\n\n**Draft 1**")[0]}
+                handles={handles}
+                onOpenAgent={handlers.onOpenAgent}
+                suppressQuestIds={adjacentQuestIds}
+                className="text-w-text"
+              />
+            )}
+            <DraftQueue
+              drafts={m.meta.drafts}
+              answered={answered}
+              canAct={ownsAgent}
+              cardState={m.meta.card_state}
+              title={m.meta.draft_title}
+              timestamp={m.edited_at ?? m.created_at}
+              superseded={Boolean(m.meta.superseded_at)}
+              highlighted={highlighted}
+              answerText={cardAnswer ?? m.meta.card_state?.approved_choice}
+              onAnswer={(text) => handlers.onAnswer(m.id, text)}
+            />
+          </>
+        ) : m.meta?.kind === "ask" && (!inDock || reviewAsk || answered) ? (
+          <>
+            {m.meta.reply_context && (
+              <RichText
+                text={m.meta.reply_context}
+                handles={handles}
+                onOpenAgent={handlers.onOpenAgent}
+                suppressQuestIds={adjacentQuestIds}
+                className="text-w-text"
+              />
+            )}
+            <LiveAskCard
+              meta={m.meta}
+              body={m.meta.ask_prompt ?? m.body}
+              answered={answered}
+              answerText={cardAnswer ?? m.meta.card_state?.approved_choice}
+              canAct={ownsAgent}
+              timestamp={m.edited_at ?? m.created_at}
+              superseded={Boolean(m.meta.superseded_at)}
+              highlighted={highlighted}
+              allowReply={askAllowsReply(m.meta)}
+              scopes={m.meta.host_access?.scopes}
+              scoped={m.meta.host_access ? HOST_SCOPED_CHOICES : undefined}
+              recommended={m.meta.suggestion}
+              browserHelp={
+                m.meta.browser_help && !answered ? (
+                  <BrowserHelpButton agentId={agent.id} cardId={m.id} help={m.meta.browser_help} />
+                ) : undefined
+              }
+              promptBody={
+                <RunCommandContext.Provider value={tab === "talk" && m.author_kind === "agent" ? runCommand : null}>
+                  <LocalPathContext.Provider value={localPathAgent}>
+                    <div {...quoteProps(`msg:${m.id}`, `${m.author_kind === "agent" ? agent.name : "Loka"}'s message`, `agent:${agent.id}`)}>
+                      <RichText
+                        text={m.meta.ask_prompt ?? (m.meta.partial ? `${m.body} ...` : m.body)}
+                        handles={handles}
+                        onOpenAgent={handlers.onOpenAgent}
+                        suppressQuestIds={adjacentQuestIds}
+                        className={m.author_kind === "system" ? "text-w-muted" : "text-w-text"}
+                      />
+                    </div>
+                  </LocalPathContext.Provider>
+                </RunCommandContext.Provider>
+              }
+              onAnswer={(c) => handlers.onAnswerWithPending(m.id, c)}
+            />
+          </>
         ) : (
           <RunCommandContext.Provider value={tab === "talk" && m.author_kind === "agent" ? runCommand : null}>
             <LocalPathContext.Provider value={localPathAgent}>
@@ -298,6 +378,13 @@ const AgentMessageRowItem = memo(function AgentMessageRowItem({
               </div>
             </LocalPathContext.Provider>
           </RunCommandContext.Provider>
+        )}
+        {m.meta?.stopped && (
+          <StoppedNote
+            by={m.meta.stopped_by}
+            onRetry={canRetry ? () => handlers.onRetryStopped(m) : undefined}
+            className="mt-1"
+          />
         )}
         <AttachmentGrid items={m.meta?.attachments ?? []} collapsed={m.meta?.media?.collapsed} />
         {tab === "talk" && <RepliesButton count={m.reply_count ?? 0} lastAt={m.last_reply_at} authors={m.reply_authors} agents={replyAgents} onOpen={() => handlers.onOpenThread(m.id)} />}
@@ -317,24 +404,7 @@ const AgentMessageRowItem = memo(function AgentMessageRowItem({
           </div>
         )}
         {m.meta?.kind === "equip" && !!m.meta.keys?.length && accessManage && <EquipCard agentId={agent.id} agentName={agent.name} keys={m.meta.keys} />}
-        {m.meta?.kind === "ask" && !!m.meta.drafts?.length && (
-          <DraftQueue drafts={m.meta.drafts} answered={answered || !ownsAgent} onAnswer={(text) => handlers.onAnswer(m.id, text)} />
-        )}
-        {m.meta?.kind === "ask" && m.meta.browser_help && !answered && (
-          <BrowserHelpButton agentId={agent.id} cardId={m.id} help={m.meta.browser_help} />
-        )}
-        {m.meta?.kind === "ask" && (!inDock || reviewAsk) && (
-          <AskChoices
-            choices={m.meta.choices ?? []}
-            answered={answered}
-            recommended={m.meta.suggestion}
-            allowReply={askAllowsReply(m.meta)}
-            scopes={m.meta.host_access?.scopes}
-            scoped={m.meta.host_access ? HOST_SCOPED_CHOICES : undefined}
-            onAnswer={(c) => handlers.onAnswerWithPending(m.id, c)}
-          />
-        )}
-        {choiceAnswer && <ChosenMark answer={choiceAnswer} />}
+        {choiceAnswer && m.meta?.kind !== "ask" && <ChosenMark answer={choiceAnswer} />}
       </MessageRow>
     </>
   );
@@ -799,6 +869,19 @@ export const AgentDialog = memo(function AgentDialog({
         return;
       }
       if (ev.type === "message.created" && (ev.payload.room != null || (ev.payload.quick_session_id != null && ev.payload.reply_to == null))) return;
+      if (ev.type === "message.edited" && ev.agent_id === agent.id) {
+        const patched = applyMessageEditedEvent(messagesRef.current, ev);
+        if (patched) {
+          messagesRef.current = patched;
+          setMessages(patched);
+        }
+        setDetachedWindow((cur) => {
+          if (!cur || cur.agentId !== agent.id) return cur;
+          const next = applyMessageEditedEvent(cur.messages, ev);
+          return next ? { ...cur, messages: next } : cur;
+        });
+        if (patched || ev.payload.quiet === true) return;
+      }
       const sentByAgent = ev.type === "message.created" && ev.payload.author_agent_id === agent.id;
       const mine = (ev.agent_id === agent.id && !CHAT_STILL_EVENTS.has(ev.type)) || sentByAgent || (ev.type === "task.updated" && ev.payload.from_agent_id === agent.id);
       if (!mine) return;
@@ -847,6 +930,8 @@ export const AgentDialog = memo(function AgentDialog({
     surface: tab === "aside" ? "aside" : "main",
     persistedRunIds,
   });
+  const failedReply = useFailedReply(ownsAgentEarly && tab === "talk" && !viewingHistory ? agent.id : "");
+  const errorShown = agent.status === "error" && !!agent.status_detail && !failedReply;
   const liveDraftRunId = !viewingHistory && (tab === "talk" || tab === "aside") ? rawLiveDraftRunId : null;
   const lastId = messages[messages.length - 1]?.id;
   const followSignal = viewingHistory ? undefined : liveDraftRunId ?? lastId;
@@ -902,6 +987,11 @@ export const AgentDialog = memo(function AgentDialog({
     },
     [agent.id, follow],
   );
+  const [expandedReceiptGroups, setExpandedReceiptGroups] = useState<Set<string>>(() => new Set());
+  const timelineItemsRef = useRef<ReceiptTimelineItem[]>([]);
+  useEffect(() => {
+    setExpandedReceiptGroups(new Set());
+  }, [agent.id]);
   const noopLoadOlder = useCallback(async () => false, []);
   const highlighted = useMessageJump(
     { agentId: (companionTabKey || active) && (messageFocus || activeAnchorId) ? agent.id : null },
@@ -910,6 +1000,10 @@ export const AgentDialog = memo(function AgentDialog({
     (id) => {
       follow.unpin();
       setActiveAnchorId(id);
+      const foldedKey = receiptGroupKeyForFoldedMessage(timelineItemsRef.current, id);
+      if (foldedKey) {
+        setExpandedReceiptGroups((prev) => (prev.has(foldedKey) ? prev : new Set(prev).add(foldedKey)));
+      }
       const m = displayMessagesRef.current.find((x) => x.id === id) ?? (exactMessageRef.current?.id === id ? exactMessageRef.current : undefined);
       const aside = m && (m.session_role === "aside" || (m.session_id ? asides.has(m.session_id) : false));
       setTab(aside ? "aside" : "talk");
@@ -926,17 +1020,102 @@ export const AgentDialog = memo(function AgentDialog({
     refreshMessages();
     follow.stick();
   }, [follow, onClearMessageFocus, refreshMessages]);
+  const replying = tab === "talk" && ownsAgentEarly && agent.status === "thinking";
+  const [stopping, setStopping] = useState(false);
+  const stopInFlight = useRef<Promise<void> | null>(null);
+  const stopOnceStarted = useRef<(() => void) | null>(null);
+  const starting = tab === "talk" && ownsAgentEarly && !!waiting && !replying;
+  const stopReply = useCallback(() => {
+    if (stopInFlight.current) return stopInFlight.current;
+    if (starting) {
+      setStopping(true);
+      stopInFlight.current = new Promise<void>((resolve) => {
+        stopOnceStarted.current = resolve;
+      });
+      return stopInFlight.current;
+    }
+    const id = agent.id;
+    const live = getLiveRun(liveDraftRunId);
+    const stop = async () => {
+      setStopping(true);
+      setError(null);
+      try {
+        const { message } = await worldApi.stopReply(id, live && live.completedAt === null ? { run_id: live.runId } : {});
+        if (!mounted.current || activeAgent.current !== id) return;
+        if (message) setMessages((cur) => (cur.some((m) => m.id === message.id) ? cur : [...cur, message]));
+        setWaiting(null);
+        refreshMessages();
+      } catch (e) {
+        if (mounted.current && activeAgent.current === id) setError(e instanceof Error ? e.message : "Could not stop the reply. Try again.");
+      } finally {
+        stopInFlight.current = null;
+        setStopping(false);
+      }
+    };
+    stopInFlight.current = stop();
+    return stopInFlight.current;
+  }, [agent.id, liveDraftRunId, refreshMessages, starting]);
+  useEffect(() => {
+    const resume = stopOnceStarted.current;
+    if (!resume || starting) return;
+    stopOnceStarted.current = null;
+    stopInFlight.current = null;
+    if (replying) {
+      void stopReply().then(resume);
+      return;
+    }
+    setStopping(false);
+    resume();
+  }, [starting, replying, stopReply]);
+  const liveStartedAt = replying && liveDraftRunId ? Date.parse(getLiveRun(liveDraftRunId)?.startedAt ?? "") || null : null;
+  const isQueued = (m: AgentMessage) => liveStartedAt !== null && Date.parse(m.created_at) > liveStartedAt;
+  const lastQueuedId = liveStartedAt === null ? undefined : messages.findLast((m) => m.author_kind === "user" && isQueued(m))?.id;
+  const askedBefore = (stopped: AgentMessage) => {
+    const list = messagesRef.current;
+    const at = list.findIndex((m) => m.id === stopped.id);
+    return list.slice(0, Math.max(0, at)).findLast((m) => m.author_kind === "user" && m.author_user_id === meId && !!m.body && !asides.has(m.session_id ?? ""));
+  };
+  const retryStopped = async (stopped: AgentMessage) => {
+    const asked = askedBefore(stopped);
+    if (!asked || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await saveEdit(asked, asked.body);
+      follow.stick();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not try again. Send the message once more.");
+    } finally {
+      setBusy(false);
+    }
+  };
   const saveEdit = async (message: AgentMessage, text: string) => {
+    if (replying && !isQueued(message)) await stopReply();
     const attachments = (message.meta?.attachments ?? []).map((a) => a.id);
     await worldApi.rewind(agent.id, message.id, { body: text, attachments, options: turn.effective });
     setEditing(null);
     refreshMessages();
   };
 
+  const removeQueued = async (message: AgentMessage) => {
+    setError(null);
+    try {
+      await worldApi.rewind(agent.id, message.id);
+      setMessages((cur) => cur.filter((m) => m.id !== message.id));
+      composerApiRef.current?.setInput((cur) => (cur.trim() ? cur : message.body));
+      refreshMessages();
+    } catch {
+      setError(`${agent.name} already picked that message up.`);
+      refreshMessages();
+    }
+  };
+
   const rewindTo = async (message: AgentMessage) => {
+    if (isQueued(message)) return removeQueued(message);
     if (!(await confirmAction(`Remove this message and everything after it? ${agent.name} forgets them too.`, { action: "Remove", danger: true }))) return;
     setError(null);
     try {
+      if (replying) await stopReply();
       await worldApi.rewind(agent.id, message.id);
       composerApiRef.current?.setInput(message.body);
       refreshMessages();
@@ -948,8 +1127,8 @@ export const AgentDialog = memo(function AgentDialog({
     onReply: tab === "talk" && m.author_kind !== "system" ? () => openLocalThread(m.id) : undefined,
     copy: m.body,
     link: m.id,
-    onEdit: mine ? () => setEditing(m.id) : undefined,
-    onRewind: mine ? () => void rewindTo(m) : undefined,
+    onEdit: mine && !isQueued(m) ? () => setEditing(m.id) : undefined,
+    onRewind: mine && !isQueued(m) ? () => void rewindTo(m) : undefined,
     onSaveReport: access.use && m.author_kind === "agent" && reportWorthy(m.body) ? () => void saveAsReport(m) : undefined,
   });
   const saveAsReport = async (m: AgentMessage) => {
@@ -963,6 +1142,12 @@ export const AgentDialog = memo(function AgentDialog({
   };
 
   const handles = useAgentHandles(agents);
+  const artVersion = useArtVersion();
+  const portraits = useMemo(() => Object.fromEntries(agents.map((a) => [a.id, portraitOf(a)])), [agents, artVersion]);
+  const mentionCandidates = useMemo(
+    () => buildMentionCandidates({ agents, meId: meId ?? null, portraits }),
+    [agents, meId, portraits],
+  );
   const turn = useTurnOptions(agent);
   const ensureTalkOrAside = useCallback(() => {
     setTab((t) => (t === "talk" || t === "aside" ? t : "talk"));
@@ -1051,16 +1236,18 @@ export const AgentDialog = memo(function AgentDialog({
     }
   };
 
-  const visible = useMemo(
-    () =>
-      messages.filter((m) => {
-        if (m.meta?.voice_request || m.meta?.hidden) return false;
-        if (m.author_kind === "system" && NOT_ASSIGNED_NOTE.test(m.body)) return false;
-        const isAside = m.session_role === "aside" || (m.session_id ? asides.has(m.session_id) : false);
-        return tab === "aside" ? isAside : !isAside;
-      }),
-    [messages, asides, tab],
-  );
+  const visible = useMemo(() => {
+    const filtered = messages.filter((m) => {
+      if (m.meta?.voice_request || m.meta?.hidden) return false;
+      if (m.author_kind === "system" && NOT_ASSIGNED_NOTE.test(m.body)) return false;
+      const isAside = m.session_role === "aside" || (m.session_id ? asides.has(m.session_id) : false);
+      return tab === "aside" ? isAside : !isAside;
+    });
+    return tab === "talk" ? dedupeLegacyQuestMessages(filtered, highlighted) : filtered;
+  }, [messages, asides, tab, highlighted]);
+  const canonicalQuestRows = useMemo(() => canonicalQuestRowIds(visible), [visible]);
+  const renderedQuestIds = useMemo(() => renderedQuestIdsInWindow(visible), [visible]);
+  const renderedQuestIdsKey = useMemo(() => renderedQuestIds.join("\u0001"), [renderedQuestIds]);
   const visibleIds = useMemo(() => visible.map((m) => m.id), [visible]);
   const fresh = useFreshMessages(
     `${agent.id}:${tab}`,
@@ -1075,13 +1262,15 @@ export const AgentDialog = memo(function AgentDialog({
   );
   const cardAnswers = useMemo(() => {
     const map = new Map<string, string>();
-    for (const m of visible) {
+    for (const m of messages) {
+      const isAside = m.session_role === "aside" || (m.session_id ? asides.has(m.session_id) : false);
+      if (tab === "aside" ? !isAside : isAside) continue;
       if (m.author_kind === "user" && m.author_user_id === agent.owner_user_id && m.meta?.answers && !map.has(m.meta.answers)) {
         map.set(m.meta.answers, m.body);
       }
     }
     return map;
-  }, [visible, agent.owner_user_id]);
+  }, [messages, asides, tab, agent.owner_user_id]);
   const ownsAgent = !!meId && agent.owner_user_id === meId;
   const latestAgentRef = useRef(agent);
   latestAgentRef.current = agent;
@@ -1334,6 +1523,7 @@ export const AgentDialog = memo(function AgentDialog({
     onOpenAgent,
     openLocalThread,
     saveEdit,
+    retryStopped,
     rewindTo,
     saveAsReport,
     sendNext,
@@ -1345,6 +1535,7 @@ export const AgentDialog = memo(function AgentDialog({
     onOpenAgent,
     openLocalThread,
     saveEdit,
+    retryStopped,
     rewindTo,
     saveAsReport,
     sendNext,
@@ -1361,19 +1552,20 @@ export const AgentDialog = memo(function AgentDialog({
       onSaveEdit: (message, text) => rowActionsRef.current.saveEdit(message, text),
       onRewind: (message) => void rowActionsRef.current.rewindTo(message),
       onSaveReport: (message) => void rowActionsRef.current.saveAsReport(message),
+      onRetryStopped: (message) => void rowActionsRef.current.retryStopped(message),
       onSendNext: (option, answersId) => void rowActionsRef.current.sendNext(option, answersId),
       onAnswer: (askId, choice) => rowActionsRef.current.answer(askId, choice),
-      onAnswerWithPending: (askId, choice) => {
+      onAnswerWithPending: async (askId, choice) => {
         setAnswering((prev) => new Set(prev).add(askId));
-        void rowActionsRef.current.answer(askId, choice).then((ok) => {
-          if (!ok) {
-            setAnswering((prev) => {
-              const next = new Set(prev);
-              next.delete(askId);
-              return next;
-            });
-          }
-        });
+        const ok = await rowActionsRef.current.answer(askId, choice);
+        if (!ok) {
+          setAnswering((prev) => {
+            const next = new Set(prev);
+            next.delete(askId);
+            return next;
+          });
+        }
+        return ok;
       },
       onRuleUpdated: (updated) => {
         setMessages((cur) => cur.map((item) => (item.id === updated.id ? updated : item)));
@@ -1408,6 +1600,58 @@ export const AgentDialog = memo(function AgentDialog({
     [docked, openAnchors, visible, answering, cardAnswers],
   );
   const dockIds = useMemo(() => new Set(needsYou.map((item) => item.id)), [needsYou]);
+  const liveJobTaskIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const job of dedupeAgentJobs(agent.jobs)) {
+      if (job.task_id) ids.add(job.task_id.trim().toLowerCase());
+    }
+    return ids;
+  }, [agent.jobs]);
+  const receiptOpenInputIds = useMemo(() => {
+    const ids = new Set<string>(dockIds);
+    for (const anchor of openAnchors) ids.add(anchor.id);
+    return ids;
+  }, [dockIds, openAnchors]);
+  const receiptAnsweredIds = useMemo(() => {
+    const ids = new Set<string>(cardAnswers.keys());
+    for (const id of answering) ids.add(id);
+    return ids;
+  }, [cardAnswers, answering]);
+  const receiptIgnoredIds = useMemo(() => {
+    if (!folded?.folded.size) return undefined;
+    const ids = new Set<string>();
+    for (const id of folded.folded) {
+      if (id !== highlighted && id !== editing) ids.add(id);
+    }
+    return ids;
+  }, [folded, highlighted, editing]);
+  const timelineItems = useMemo(
+    () =>
+      tab === "talk"
+        ? groupSettledReceipts(visible, {
+            agentId: agent.id,
+            liveQuests: liveTasks,
+            liveJobTaskIds,
+            answeredIds: receiptAnsweredIds,
+            answerTextFor: (id) => cardAnswers.get(id),
+            openInputIds: receiptOpenInputIds,
+            editingId: editing,
+            ownsAgent,
+            ignoredIds: receiptIgnoredIds,
+            sameDayFn: sameDay,
+          })
+        : visible.map((message, index) => ({ kind: "message" as const, index, message })),
+    [tab, visible, agent.id, liveTasks, liveJobTaskIds, receiptAnsweredIds, cardAnswers, receiptOpenInputIds, editing, ownsAgent, receiptIgnoredIds],
+  );
+  timelineItemsRef.current = timelineItems;
+  useEffect(() => {
+    for (const targetId of [highlighted, activeAnchorId, messageFocus?.message?.id]) {
+      const foldedKey = receiptGroupKeyForFoldedMessage(timelineItems, targetId);
+      if (foldedKey) {
+        setExpandedReceiptGroups((prev) => (prev.has(foldedKey) ? prev : new Set(prev).add(foldedKey)));
+      }
+    }
+  }, [timelineItems, highlighted, activeAnchorId, messageFocus?.message?.id]);
   const cursor = useNeedsYouCursor(needsYou);
   const jumpToQuestion = useCallback(
     (id: string) => {
@@ -1470,7 +1714,7 @@ export const AgentDialog = memo(function AgentDialog({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
   const nextFor =
-    docked && !viewingHistory && !waiting && !needsYou.length && lastVisible?.author_kind === "agent" && lastVisible.meta?.next?.length && hiddenNextFor !== lastVisible.id
+    docked && !viewingHistory && !waiting && !replying && !needsYou.length && lastVisible?.author_kind === "agent" && lastVisible.meta?.next?.length && hiddenNextFor !== lastVisible.id
       ? lastVisible
       : null;
   const answerTo = docked && dockOpen && cursor.active?.ask && !cursor.active.review ? cursor.active.id : null;
@@ -1485,10 +1729,10 @@ export const AgentDialog = memo(function AgentDialog({
       ? agent.status === "thinking"
         ? agent.status_detail || "Thinking"
         : waiting && !outgoing
-          ? `${agent.name} got your message`
+          ? "Got your message"
           : null
       : asidePending
-        ? `${agent.name} is thinking it over on the side`
+        ? "Thinking it over on the side"
         : null;
 
   useEffect(() => {
@@ -1746,9 +1990,9 @@ export const AgentDialog = memo(function AgentDialog({
         </div>
       </CollapsibleContent>
 
-      {((agent.status === "error" && agent.status_detail) || (!compact && (agent.jobs?.length ?? 0) > 0)) && (
+      {(errorShown || (!compact && (agent.jobs?.length ?? 0) > 0)) && (
         <div className="shrink-0 space-y-1.5 border-b border-w-line bg-w-paper px-3 py-2 @lg:px-5">
-          {agent.status === "error" && agent.status_detail && (
+          {errorShown && agent.status_detail && (
             <StatusNotice message={agent.status_detail} compact className={cn(!compact && "max-w-2xl")} />
           )}
           {!compact && (
@@ -1799,7 +2043,7 @@ export const AgentDialog = memo(function AgentDialog({
         />
       )}
       <div key={tab} className={cn("relative flex min-h-0 flex-1 flex-col [@media(max-height:500px)]:min-h-28", ((tab === "quick" && renderQuick) || ((tab === "history" || tab === "settings") && (access.read || access.use))) && "hidden")}>
-        <div ref={chatBody} className={cn("min-h-0 flex-1 overflow-y-auto px-4 pt-4 @lg:px-5 @lg:pt-5 [@media(max-height:500px)]:pt-2", (tab === "talk" || tab === "aside") ? "flex flex-col pb-5" : "pb-2", tab === "talk" && ownsAgent && "@md:pr-8")}>
+        <div ref={chatBody} className={cn("min-h-0 flex-1 overflow-y-auto px-4 pt-4 @lg:px-5 @lg:pt-5 [@media(max-height:500px)]:pt-2", (tab === "talk" || tab === "aside") ? cn("flex flex-col", nextFor || (docked && !viewingHistory) ? "pb-2" : "pb-5") : "pb-2", tab === "talk" && ownsAgent && "@md:pr-8")}>
           {!access.read && !access.use ? (
             <p className="text-w-md text-w-text2">You can watch {agent.name} around Loka. Ask an admin for more access to see their tasks or talk to them.</p>
           ) : tab === "work" ? (
@@ -1818,7 +2062,7 @@ export const AgentDialog = memo(function AgentDialog({
               onOpenQuest={(id) => onHistory({ taskId: id })}
               onChanged={refreshMessages}
             />
-          ) : visible.length || (tab === "talk" && (outgoing || waiting)) || Boolean(liveDraftRunId) ? (
+          ) : visible.length || (tab === "talk" && (outgoing || waiting)) || Boolean(liveDraftRunId) || failedReply ? (
             <div className="mt-auto flex flex-col" aria-live="polite">
               {(() => {
                 const seenRuns = new Set<string>();
@@ -1831,12 +2075,204 @@ export const AgentDialog = memo(function AgentDialog({
                   !m.meta?.partial &&
                   liveDraftRunId !== m.run_id &&
                   !["quest", "shell", "reset", "voice", "phone", "equip"].includes(m.meta?.kind ?? "");
-                const isRelay = (x: (typeof visible)[number] | undefined) =>
-                  Boolean(x) &&
-                  !["quest", "shell", "reset"].includes(x!.meta?.kind ?? "") &&
-                  (x!.agent_id !== agent.id || (x!.author_kind === "agent" && !!x!.author_agent_id && x!.author_agent_id !== agent.id && x!.meta?.kind !== "ask"));
                 const latestThoughtRunId = liveDraftRunId ? null : visible.findLast(hasSettledThought)?.run_id;
-                const rows = visible.map((m, i) => {
+                const renderStackedReceipt = (m: AgentMessage) => {
+                  const isItemHighlighted = highlighted === m.id;
+                  if (m.meta?.kind === "quest") {
+                    return (
+                      <div key={m.id} data-message-id={m.id} className={cn(isItemHighlighted && HIGHLIGHT)}>
+                        <QuestCard
+                          meta={m.meta}
+                          body={m.body}
+                          handles={handles}
+                          onOpenAgent={onOpenAgent}
+                          onOpenSession={(sessionId) => onHistory({ sessionId, taskId: m.meta?.task_id ?? null })}
+                          createdAt={m.edited_at ?? m.created_at}
+                          highlighted={isItemHighlighted}
+                          stacked
+                        />
+                      </div>
+                    );
+                  }
+                  if (m.meta?.kind === "rule_offer" && m.meta.rule_offer) {
+                    return (
+                      <div key={m.id} data-message-id={m.id} className={cn(isItemHighlighted && HIGHLIGHT)}>
+                        <RuleOfferCard
+                          agentId={agent.id}
+                          agentName={m.meta.rule_offer.agent_name || agent.name}
+                          messageId={m.id}
+                          offer={m.meta.rule_offer}
+                          answered={m.meta.rule_offer_answered ?? null}
+                          canAct={ownsAgent && access.use}
+                          isAdmin={canInstall}
+                          highlighted={isItemHighlighted}
+                          stacked
+                          onUpdated={rowHandlers.onRuleUpdated}
+                        />
+                      </div>
+                    );
+                  }
+                  if (m.meta?.kind === "outcome_offer" && m.meta.outcome_offer) {
+                    return (
+                      <div key={m.id} data-message-id={m.id} className={cn(isItemHighlighted && HIGHLIGHT)}>
+                        <OutcomeOfferCard
+                          agentId={agent.id}
+                          messageId={m.id}
+                          offer={m.meta.outcome_offer}
+                          answered={m.meta.outcome_offer_answered ?? null}
+                          canAct={ownsAgent && access.use}
+                          highlighted={isItemHighlighted}
+                          stacked
+                          onUpdated={rowHandlers.onOutcomeUpdated}
+                        />
+                      </div>
+                    );
+                  }
+                  if (m.meta?.kind === "ask" && m.meta.drafts?.length) {
+                    return (
+                      <div key={m.id} data-message-id={m.id} className={cn(isItemHighlighted && HIGHLIGHT)}>
+                        <DraftQueue
+                          drafts={m.meta.drafts}
+                          answered
+                          canAct={ownsAgent}
+                          cardState={m.meta.card_state}
+                          title={m.meta.draft_title}
+                          timestamp={m.edited_at ?? m.created_at}
+                          superseded={Boolean(m.meta.superseded_at)}
+                          highlighted={isItemHighlighted}
+                          stacked
+                          answerText={cardAnswers.get(m.id) ?? m.meta.card_state?.approved_choice}
+                          onAnswer={(text) => rowHandlers.onAnswer(m.id, text)}
+                        />
+                      </div>
+                    );
+                  }
+                  return (
+                    <div key={m.id} data-message-id={m.id} className={cn(isItemHighlighted && HIGHLIGHT)}>
+                      <LiveAskCard
+                        meta={m.meta ?? { kind: "ask" }}
+                        body={m.meta?.ask_prompt ?? m.body}
+                        answered
+                        answerText={cardAnswers.get(m.id) ?? m.meta?.card_state?.approved_choice}
+                        canAct={ownsAgent}
+                        timestamp={m.edited_at ?? m.created_at}
+                        superseded={Boolean(m.meta?.superseded_at)}
+                        highlighted={isItemHighlighted}
+                        stacked
+                        allowReply={askAllowsReply(m.meta)}
+                        scopes={m.meta?.host_access?.scopes}
+                        scoped={m.meta?.host_access ? HOST_SCOPED_CHOICES : undefined}
+                        recommended={m.meta?.suggestion}
+                        promptBody={
+                          <RichText
+                            text={m.meta?.ask_prompt ?? m.body}
+                            handles={handles}
+                            onOpenAgent={onOpenAgent}
+                            suppressQuestIds={renderedQuestIds}
+                            className="text-w-text"
+                          />
+                        }
+                        onAnswer={(c) => rowHandlers.onAnswerWithPending(m.id, c)}
+                      />
+                    </div>
+                  );
+                };
+                const relayOther = (m: AgentMessage) => {
+                  const otherId = m.agent_id !== agent.id ? m.agent_id : m.author_agent_id;
+                  return agents.find((a) => a.id === otherId) ?? null;
+                };
+                const renderRelay = (m: AgentMessage) => (
+                  <AgentRelay
+                    key={m.id}
+                    direction={m.agent_id !== agent.id ? "to" : "from"}
+                    other={relayOther(m)}
+                    message={m}
+                    handles={handles}
+                    onOpenAgent={onOpenAgent}
+                    highlighted={highlighted === m.id}
+                  />
+                );
+                const toggleReceiptGroup = (key: string) =>
+                  setExpandedReceiptGroups((prev) => {
+                    const next = new Set(prev);
+                    if (next.has(key)) next.delete(key);
+                    else next.add(key);
+                    return next;
+                  });
+                const rows = timelineItems.map((timelineItem) => {
+                  if (timelineItem.kind === "relay_fold") {
+                    const fold = timelineItem;
+                    const others = [...new Set(fold.messages.map(relayOther))].filter((other) => other !== null);
+                    return (
+                      <Fragment key={fold.key}>
+                        <DayDivider at={fold.messages[0].created_at} previous={visible[fold.startIndex - 1]?.created_at} />
+                        <div className={cn("mt-1.5", MESSAGE_BODY_INDENT)}>
+                          <AgentRelayFold
+                            messages={fold.messages}
+                            others={others}
+                            open={expandedReceiptGroups.has(fold.key)}
+                            onToggle={() => {
+                              if (!expandedReceiptGroups.has(fold.key)) follow.unpin();
+                              toggleReceiptGroup(fold.key);
+                            }}
+                          >
+                            {fold.messages.map(renderRelay)}
+                          </AgentRelayFold>
+                        </div>
+                      </Fragment>
+                    );
+                  }
+                  if (timelineItem.kind === "receipt_group") {
+                    const group = timelineItem;
+                    const autoExpanded = Boolean(
+                      group.foldedCount > 0 &&
+                        group.messages
+                          .slice(0, group.visibleTailStart)
+                          .some((item) => item.id === highlighted || item.id === activeAnchorId || item.id === messageFocus?.message?.id),
+                    );
+                    const isGroupExpanded = expandedReceiptGroups.has(group.key) || autoExpanded;
+                    return (
+                      <Fragment key={group.key}>
+                        <DayDivider at={group.messages[0].created_at} previous={visible[group.startIndex - 1]?.created_at} />
+                        <div className={cn("my-2 max-w-[min(100%,34rem)] divide-y divide-w-line/70 overflow-hidden rounded-lg border border-w-line/85 bg-w-card/55", MESSAGE_BODY_INDENT)}>
+                          {group.foldedCount > 0 && (
+                            <div>
+                              <button
+                                type="button"
+                                onClick={() => toggleReceiptGroup(group.key)}
+                                aria-expanded={isGroupExpanded}
+                                className={cn(
+                                  "group/fold flex w-full min-w-0 items-center gap-2 bg-w-sand/35 px-2.5 py-1.5 text-left text-w-xs font-medium text-w-muted transition-colors hover:bg-w-sand/65 hover:text-w-strong",
+                                  FOCUS,
+                                  "focus-visible:ring-offset-0",
+                                )}
+                              >
+                                <CaretRight
+                                  size={11}
+                                  weight="bold"
+                                  aria-hidden
+                                  className={cn(
+                                    "shrink-0 text-w-faint transition-transform duration-200 ease-w-out group-hover/fold:text-w-strong motion-reduce:transition-none",
+                                    isGroupExpanded && "rotate-90 text-w-text2",
+                                  )}
+                                />
+                                <span className="min-w-0 flex-1 truncate">
+                                  {isGroupExpanded ? "Hide earlier updates" : `${group.foldedCount} earlier updates`}
+                                </span>
+                                <MessageStamp createdAt={group.messages[0].created_at} className="shrink-0" />
+                              </button>
+                              <CollapsibleContent open={isGroupExpanded} contentClassName="divide-y divide-w-line/70 border-t border-w-line/70">
+                                {group.messages.slice(0, group.visibleTailStart).map(renderStackedReceipt)}
+                              </CollapsibleContent>
+                            </div>
+                          )}
+                          {group.messages.slice(group.visibleTailStart).map(renderStackedReceipt)}
+                        </div>
+                      </Fragment>
+                    );
+                  }
+                  const m = timelineItem.message;
+                  const i = timelineItem.index;
                   const stableKey = stableMessageKey(m, seenRuns);
                   const showSettledThought =
                     hasSettledThought(m) &&
@@ -1848,6 +2284,11 @@ export const AgentDialog = memo(function AgentDialog({
                   if (m.meta?.kind === "quest") {
                     const prev = visible[i - 1];
                     const attachedToPrev = Boolean(prev && prev.author_kind === "agent" && prev.meta?.kind !== "quest");
+                    const taskKey = typeof m.meta.task_id === "string" ? m.meta.task_id.trim().toLowerCase() : null;
+                    const isCanonical = !taskKey || canonicalQuestRows.get(taskKey) === m.id;
+                    const liveJob = isCanonical && m.meta.task_id
+                      ? dedupeAgentJobs(agent.jobs).find((j) => j.task_id === m.meta?.task_id)
+                      : undefined;
                     return (
                       <Fragment key={m.id}>
                         {divider}
@@ -1858,11 +2299,10 @@ export const AgentDialog = memo(function AgentDialog({
                             handles={handles}
                             onOpenAgent={onOpenAgent}
                             onOpenSession={(sessionId) => onHistory({ sessionId, taskId: m.meta?.task_id ?? null })}
-                            live={(() => {
-                              if (m.meta.status !== "started") return null;
-                              const job = dedupeAgentJobs(agent.jobs).find((j) => j.task_id === m.meta?.task_id);
-                              return job ? <LiveJobLine job={job} /> : null;
-                            })()}
+                            createdAt={m.edited_at ?? m.created_at}
+                            highlighted={highlighted === m.id}
+                            hasLiveJob={Boolean(liveJob)}
+                            live={liveJob ? <LiveJobLine job={liveJob} /> : null}
                           />
                           <div className="mt-0.5 flex items-center gap-1">
                             <MessageStamp createdAt={m.created_at} />
@@ -1902,37 +2342,24 @@ export const AgentDialog = memo(function AgentDialog({
                     );
                   }
                   const sent = m.agent_id !== agent.id;
-                  if (isRelay(m)) {
-                    const otherId = sent ? m.agent_id : m.author_agent_id;
+                  if (isAgentRelayMessage(m, agent.id)) {
                     const prevRow = visible[i - 1];
                     const nextRow = visible[i + 1];
-                    const joinsPrev = isRelay(prevRow) && sameDay(prevRow.created_at, m.created_at);
-                    const joinsNext = isRelay(nextRow) && sameDay(m.created_at, nextRow.created_at);
+                    const joinsPrev = isAgentRelayMessage(prevRow, agent.id) && sameDay(prevRow.created_at, m.created_at);
+                    const joinsNext = isAgentRelayMessage(nextRow, agent.id) && sameDay(m.created_at, nextRow.created_at);
                     return (
                       <Fragment key={m.id}>
                         {divider}
                         <div className={cn(joinsPrev ? "mt-0" : "mt-1.5", joinsNext ? "mb-0" : "mb-1", MESSAGE_BODY_INDENT, fresh(m.id) && MSG_IN)}>
-                          <AgentRelay
-                            direction={sent ? "to" : "from"}
-                            other={agents.find((a) => a.id === otherId) ?? null}
-                            message={m}
-                            handles={handles}
-                            onOpenAgent={onOpenAgent}
-                            highlighted={highlighted === m.id}
-                          />
+                          {renderRelay(m)}
                         </div>
                       </Fragment>
                     );
                   }
-                  const answered = Boolean(m.input_resolved_at) || cardAnswers.has(m.id) || answering.has(m.id) || !ownsAgent;
+                  const answered = Boolean(m.input_resolved_at) || isCardSettled(m.meta?.card_state) || cardAnswers.has(m.id) || answering.has(m.id) || !ownsAgent;
                   const opts = m.meta?.options;
                   const mine = m.author_kind === "user" && !!meId && m.author_user_id === meId && !!m.body;
                   const prev = visible[i - 1];
-                  const next = visible[i + 1];
-                  const adjacentQuestIds = [
-                    next?.meta?.kind === "quest" && typeof next.meta.task_id === "string" ? next.meta.task_id : null,
-                    prev?.meta?.kind === "quest" && typeof prev.meta.task_id === "string" ? prev.meta.task_id : null,
-                  ].filter((id): id is string => Boolean(id));
                   const plainPrev = prev && !["quest", "shell", "reset"].includes(prev.meta?.kind ?? "") && prev.agent_id === agent.id && !(prev.author_kind === "agent" && prev.author_agent_id && prev.author_agent_id !== agent.id);
                   const first = !plainPrev || startsGroup(m, prev) || m.meta?.kind === "ask";
                   const speaker = m.author_kind === "agent" ? sender ?? agent : null;
@@ -1961,7 +2388,7 @@ export const AgentDialog = memo(function AgentDialog({
                           {first && (
                             <p className="mb-1 flex flex-wrap items-baseline justify-end gap-x-2 text-w-sm">
                               {opts && (opts.model || opts.effort || opts.fast) && (
-                                <span className="font-mono text-w-2xs text-w-faint">{[opts.model, opts.effort && `${opts.effort} effort`, opts.fast && "fast"].filter(Boolean).join(" · ")}</span>
+                                <span className="text-w-2xs text-w-faint">{[opts.model, opts.effort && `${opts.effort} effort`, opts.fast && "fast"].filter(Boolean).join(" · ")}</span>
                               )}
                               <MessageStamp createdAt={m.created_at} editedAt={m.meta?.kind === "voice" ? null : m.edited_at} />
                               {name !== "You" && <span className="font-semibold text-w-strong">{name}</span>}
@@ -1970,18 +2397,28 @@ export const AgentDialog = memo(function AgentDialog({
                           <div className={cn("relative min-w-0 rounded-xl rounded-tr-sm border border-w-teal/25 bg-w-aqua/45 px-3.5 py-2", isEditing ? "w-full max-w-3xl" : "w-fit max-w-[min(85%,56rem)]")}>
                             <CollapsibleSwap activeKey={isEditing ? "edit" : "view"}>
                               {isEditing ? (
-                                <MessageEditor rewind initial={m.body} onSave={(text) => saveEdit(m, text)} onCancel={() => setEditing(null)} />
+                                <MessageEditor rewind initial={m.body} candidates={mentionCandidates} onSave={(text) => saveEdit(m, text)} onCancel={() => setEditing(null)} />
                               ) : (
                                 <>
                                   {m.meta?.quote && <QuotedBlock quote={m.meta.quote} />}
                                   <div {...quoteProps(`msg:${m.id}`, "Your message", `agent:${agent.id}`)}>
-                                    <RichText text={m.body} handles={handles} onOpenAgent={onOpenAgent} className="text-w-text" />
+                                    <RichText text={m.body} handles={handles} onOpenAgent={onOpenAgent} suppressQuestIds={renderedQuestIds} className="text-w-text" />
                                   </div>
                                 </>
                               )}
                             </CollapsibleSwap>
                             <AttachmentGrid items={m.meta?.attachments ?? []} />
                           </div>
+                          {tab === "talk" && ownsAgent && (
+                            <CollapsibleContent open={!isEditing && isQueued(m)} className="w-full">
+                              <QueuedNote
+                                busy={stopping}
+                                onSendNow={m.id === lastQueuedId ? () => void stopReply() : undefined}
+                                onEdit={() => setEditing(m.id)}
+                                onRemove={mine && !m.meta?.answers ? () => void removeQueued(m) : undefined}
+                              />
+                            </CollapsibleContent>
+                          )}
                           {(m.meta?.spoken || m.meta?.kind === "voice") && <SpokenMark call={m.meta?.kind === "voice"} className="mt-0.5" />}
                           {tab === "talk" && <RepliesButton count={m.reply_count ?? 0} lastAt={m.last_reply_at} authors={m.reply_authors} agents={agents} onOpen={() => openLocalThread(m.id)} />}
                           {!isEditing && <MessageToolbar actions={actionsFor(m, mine)} className="right-2" />}
@@ -1990,6 +2427,22 @@ export const AgentDialog = memo(function AgentDialog({
                     );
                   }
                   const isLastVisible = m.id === lastVisible?.id;
+                  const canRetry = !!m.meta?.stopped && isLastVisible && tab === "talk" && ownsAgent && access.use && !replying && !stopping && !busy && !outgoing;
+                  if (m.author_kind === "system" && m.meta?.stopped) {
+                    const underAsk = prev?.author_kind === "user";
+                    return (
+                      <Fragment key={m.id}>
+                        {divider}
+                        <div data-message-id={m.id} className={cn(underAsk ? "mt-0.5" : cn("mt-1", MESSAGE_BODY_INDENT), isFresh && MSG_IN, isHighlighted && HIGHLIGHT)}>
+                          <StoppedNote
+                            by={m.meta.stopped_by}
+                            onRetry={canRetry ? () => rowHandlers.onRetryStopped(m) : undefined}
+                            className={underAsk ? "justify-end" : undefined}
+                          />
+                        </div>
+                      </Fragment>
+                    );
+                  }
                   const showOpenInputFooter = tab === "talk" && ownsAgent && !dismissedAnchors.has(m.id) && isMessageInputOpen(m);
                   const pendingOffer =
                     (m.meta?.kind === "rule_offer" && !m.meta.rule_offer_answered) ||
@@ -2010,11 +2463,12 @@ export const AgentDialog = memo(function AgentDialog({
                       freshIn={isFresh}
                       answered={answered}
                       answeringThis={answering.has(m.id)}
+                      canRetry={canRetry}
                       mine={mine}
                       showSettledThought={showSettledThought}
                       inDock={dockIds.has(m.id)}
                       choiceAnswer={m.meta?.kind === "ask" || m.meta?.kind === "ui" ? folded?.byAsk.get(m.id) : undefined}
-                      adjacentQuestIdsKey={adjacentQuestIds.join("\u0001")}
+                      adjacentQuestIdsKey={renderedQuestIdsKey}
                       cardAnswer={m.meta?.kind === "ui" ? cardAnswers.get(m.id) : undefined}
                       meId={meId}
                       ownsAgent={ownsAgent}
@@ -2023,6 +2477,7 @@ export const AgentDialog = memo(function AgentDialog({
                       canInstall={canInstall}
                       tab={tab === "aside" ? "aside" : "talk"}
                       handles={handles}
+                      mentionCandidates={mentionCandidates}
                       localPathAgent={localPathAgent}
                       runCommand={runCommand}
                       handlers={rowHandlers}
@@ -2174,6 +2629,10 @@ export const AgentDialog = memo(function AgentDialog({
         attach={attach}
         injected={injected}
         busy={busy}
+        replying={replying || starting}
+        hasQueued={lastQueuedId !== undefined}
+        stopping={stopping}
+        onStop={stopReply}
         error={error}
         retryable={retryable}
         turnOptions={turn.options}

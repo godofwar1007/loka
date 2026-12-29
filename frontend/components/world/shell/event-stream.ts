@@ -7,7 +7,8 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 import type { AgentProgressStore } from "@/lib/agent-chat";
 import { desktopApi, isDesktopApp } from "@/lib/desktop";
 import { clearClientCachesForReset, isLocalFactoryResetInFlight, markLocalFactoryResetInFlight, shouldRunLocalDesktopReset } from "@/lib/factory-reset";
-import { applyLiveEvent, clearLiveRun, markRunCompleted } from "@/lib/live-stream";
+import { applyLiveEvent, clearFailedReply, clearLiveRun, failLiveReply, getLiveRun, markRunCompleted } from "@/lib/live-stream";
+import { failureFromPayload } from "@/lib/reply-outcome";
 import { isOwnNotificationsSync } from "@/lib/notifications-sync";
 import { openPractice } from "@/lib/practice";
 import { roomAsk } from "@/lib/quest-board";
@@ -225,7 +226,10 @@ export function useWorldEvents(deps: WorldEventsDeps) {
         return;
       }
       if ((ev.type === "run.failed" || ev.type === "run.timed_out" || ev.type === "run.cancelled") && ev.run_id) {
-        clearLiveRun(ev.run_id);
+        const kept = ev.payload.stopped === true && getLiveRun(ev.run_id)?.blocks.some((block) => block.kind === "text" && block.text.trim());
+        if (kept) markRunCompleted(ev.run_id);
+        else if (ev.type !== "run.cancelled" && ev.agent_id && ev.payload.quiet !== true) failLiveReply(ev.agent_id, ev.run_id, failureFromPayload(ev.type, ev.payload), ev.payload.run_kind);
+        else clearLiveRun(ev.run_id);
       } else if ((ev.type === "run.completed" || ev.type === "aside.answered") && ev.run_id) {
         markRunCompleted(ev.run_id);
       }
@@ -248,6 +252,7 @@ export function useWorldEvents(deps: WorldEventsDeps) {
       if (ev.type === "agent.status" && ev.agent_id) {
         const status = (ev.payload.status as WorldAgent["status"]) ?? "idle";
         const detail = (ev.payload.detail as string | null) ?? null;
+        if (status !== "error") clearFailedReply(ev.agent_id);
         for (const pending of [loadInFlight.current, agentRefreshInFlight.current]) {
           if (pending?.identity === scopeIdentityRef.current) pending.patches.status.set(ev.agent_id, { status, status_detail: detail });
         }
@@ -369,7 +374,7 @@ export function useWorldEvents(deps: WorldEventsDeps) {
         playSound("reply");
       const mine = meRef.current?.id;
       const mentioned = Array.isArray(ev.payload.mentions_users) && mine && (ev.payload.mentions_users as string[]).includes(mine);
-      if (ev.type === "channel.message" && mentioned) {
+      if ((ev.type === "channel.message" || ev.type === "channel.edited") && mentioned) {
         const channelId = ev.payload.channel_id as string;
         actionsRef.current.pushToast({
           id: ev.seq,

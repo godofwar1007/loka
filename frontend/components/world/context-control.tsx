@@ -686,7 +686,7 @@ export function ContextButton({
               {usage && (
                 <div className="flex items-center justify-between gap-2 border-t border-w-line pt-2 text-w-2xs tabular-nums text-w-muted">
                   <span>Session spend</span>
-                  <span className="font-mono font-semibold text-w-text2">{usage}</span>
+                  <span className="tabular-nums font-semibold text-w-text2">{usage}</span>
                 </div>
               )}
             </motion.div>

@@ -959,7 +959,7 @@ export function MarketplacePanel({
                       <div className="space-y-2 border-t border-w-line/80 pt-2.5">
                         <div className="flex items-center justify-between gap-2">
                           <SafetyBadge tier={item.safety_tier} label={item.safety_label} />
-                          <span className="shrink-0 font-mono text-w-3xs tabular-nums text-w-muted">
+                          <span className="shrink-0 text-w-3xs tabular-nums text-w-muted">
                             {item.install_count} {item.install_count === 1 ? "install" : "installs"}
                           </span>
                         </div>

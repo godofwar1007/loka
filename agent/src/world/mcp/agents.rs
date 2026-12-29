@@ -473,6 +473,33 @@ impl Server {
                     &catalog,
                 )
                 .map_err(|e| anyhow!(e))?;
+                let requested_powers: Vec<String> = args
+                    .get("powers")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(|p| p.trim().to_string())
+                            .filter(|p| !p.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let revoked_powers = if requested_powers.is_empty() {
+                    None
+                } else {
+                    self.require(powers::MANAGE_POWERS)?;
+                    if let Some(bad) = requested_powers.iter().find(|p| !powers::is_power(p)) {
+                        bail!(
+                            "{bad} is not a power; powers are {}",
+                            powers::ALL.iter().map(|(p, _)| *p).collect::<Vec<_>>().join(", ")
+                        );
+                    }
+                    if let Some(missing) = requested_powers.iter().find(|p| !self.can(p)) {
+                        bail!("you do not hold {missing}, so you cannot grant it");
+                    }
+                    Some(powers::revoked_except(&requested_powers))
+                };
                 let mut agent = self
                     .store
                     .create_agent(NewAgent {
@@ -492,6 +519,7 @@ impl Server {
                         },
                         owner_user_id: self.caller.owner_user_id,
                         org_id: self.caller.org_id,
+                        revoked_powers,
                     })
                     .await?;
                 if let Some(Some(level)) = parsed_effort {

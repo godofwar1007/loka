@@ -3,6 +3,7 @@ pub(crate) mod sandbox;
 
 use anyhow::{Context, Result};
 use detect::Launch;
+use loka_shared::context_budget::CompactionStats;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -720,6 +721,9 @@ impl TurnReader {
                 self.checkpoint = Some(uuid.to_string());
             }
         }
+        if let Some(sizes) = compaction_sizes(json) {
+            crate::cli::note_compaction(|stats| *stats = sizes);
+        }
         match kind {
             Some("stream_event") => {
                 if Self::is_subagent_event(json) {
@@ -1201,6 +1205,24 @@ async fn run_inner(opts: &CliOptions<'_>, mcp_config_path: Option<&Path>, launch
     Ok((reader.into_result(exit_code), timing))
 }
 
+fn compaction_sizes(json: &serde_json::Value) -> Option<CompactionStats> {
+    if json.get("subtype").and_then(|v| v.as_str()) != Some("compact_boundary") {
+        return None;
+    }
+    let meta = json.get("compact_metadata").or_else(|| json.get("compactMetadata"))?;
+    if meta.get("trigger").and_then(|v| v.as_str()) == Some("auto") {
+        return None;
+    }
+    let tokens = |snake: &str, camel: &str| meta.get(snake).or_else(|| meta.get(camel)).and_then(|v| v.as_u64());
+    let post_tokens = tokens("post_tokens", "postTokens");
+    Some(CompactionStats {
+        pre_tokens: tokens("pre_tokens", "preTokens"),
+        post_tokens,
+        summary_tokens: post_tokens,
+        ..Default::default()
+    })
+}
+
 fn is_error_result(json: &serde_json::Value) -> bool {
     match json.get("subtype").and_then(|v| v.as_str()) {
         Some("error_response") => true,
@@ -1607,6 +1629,52 @@ mod tests {
         opts.fork = false;
         opts.rewind_to = Some("m1");
         assert!(!crate::cli::compacts_first(true, &opts), "a rewind keeps the history it rewinds into");
+    }
+
+    #[test]
+    fn claude_gets_a_bounded_compact_command_and_rpc_clis_keep_the_marker() {
+        let bounded = crate::cli::compaction_prompt("claude", crate::cli::COMPACT_PROMPT);
+        assert_eq!(bounded, format!("/compact {}", crate::cli::COMPACT_INSTRUCTIONS));
+        assert_eq!(bounded.lines().count(), 1, "a slash command takes its arguments from one line");
+        for rule in ["never over 6,000", "quest, task and report IDs", "decisions and blockers", "commit SHAs", "Drop resolved items", "raw tool output", "distill it"] {
+            assert!(bounded.contains(rule), "{rule}");
+        }
+        for backend in ["codex", "omp"] {
+            assert_eq!(crate::cli::compaction_prompt(backend, crate::cli::COMPACT_PROMPT), crate::cli::COMPACT_PROMPT, "{backend}");
+        }
+        assert_eq!(crate::cli::compaction_prompt("claude", "please /compact this"), "please /compact this");
+    }
+
+    #[tokio::test]
+    async fn a_claude_compaction_reports_its_sizes_and_wall_clock() {
+        let boundary = |trigger: &str| serde_json::json!({
+            "type": "system", "subtype": "compact_boundary", "session_id": "s1",
+            "compact_metadata": { "trigger": trigger, "pre_tokens": 143_000, "post_tokens": 5_700 },
+        });
+        let sink = crate::cli::CompactionSink::default();
+        let run = crate::cli::timed_compaction(async {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            super::TurnReader::new(Instant::now()).feed(&boundary("manual"), None);
+            Ok(())
+        });
+        crate::cli::collect_compaction(sink.clone(), run).await.unwrap();
+        let stats = sink.lock().unwrap().expect("measured");
+        assert!(stats.duration_ms >= 5 && !stats.failed);
+        assert_eq!((stats.pre_tokens, stats.post_tokens, stats.summary_tokens), (Some(143_000), Some(5_700), Some(5_700)));
+
+        let camel = serde_json::json!({ "subtype": "compact_boundary", "compactMetadata": { "preTokens": 9, "postTokens": 4 } });
+        assert_eq!(super::compaction_sizes(&camel).and_then(|sizes| sizes.post_tokens), Some(4));
+        assert_eq!(super::compaction_sizes(&boundary("auto")), None, "Claude's own mid-turn compaction is not one Loka asked for");
+        assert_eq!(super::compaction_sizes(&serde_json::json!({ "type": "result" })), None);
+
+        let sink = crate::cli::CompactionSink::default();
+        let failing = crate::cli::timed_compaction(async { anyhow::bail!("529 Overloaded") as anyhow::Result<()> });
+        assert!(crate::cli::collect_compaction(sink.clone(), failing).await.is_err());
+        assert!(sink.lock().unwrap().is_some_and(|stats| stats.failed && stats.post_tokens.is_none()));
+
+        let sink = crate::cli::CompactionSink::default();
+        crate::cli::collect_compaction(sink.clone(), async { super::TurnReader::new(Instant::now()).feed(&serde_json::json!({ "type": "result", "result": "hi" }), None) }).await;
+        assert!(sink.lock().unwrap().is_none(), "an ordinary turn reports no compaction");
     }
 
     #[test]

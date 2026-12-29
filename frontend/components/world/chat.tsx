@@ -1795,17 +1795,21 @@ export function ChatPanel({
                       >
                         <CollapsibleSwap activeKey={editing === m.id ? "edit" : "view"}>
                           {editing === m.id ? (
-                            <MessageEditor initial={m.body} onSave={(text) => saveEdit(m.id, text)} onCancel={() => setEditing(null)} />
+                            <MessageEditor initial={m.body} candidates={candidates} onSave={(text) => saveEdit(m.id, text)} onCancel={() => setEditing(null)} />
                           ) : (
                             <>
                               {m.meta?.quote && <QuotedBlock quote={m.meta.quote} />}
-                              <div {...quoteProps(`msg:${channelRef(m.id)}`, `${name}'s message${shown.kind === "dm" ? "" : ` in #${shown.name}`}`, `channel:${m.channel_id}`)}>
-                                <RunCommandContext.Provider value={runnerOf(m)}>
-                                  <RichText text={m.body} handles={agentsByHandle} people={peopleByHandle} onOpenAgent={selectAgent} onOpenPerson={openPerson} className="select-text text-w-text" />
-                                </RunCommandContext.Provider>
+                              <div className={!first && (m.edited_at || m.meta?.spoken) ? "flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5" : undefined}>
+                                <div className="min-w-0 max-w-full">
+                                  <div {...quoteProps(`msg:${channelRef(m.id)}`, `${name}'s message${shown.kind === "dm" ? "" : ` in #${shown.name}`}`, `channel:${m.channel_id}`)}>
+                                    <RunCommandContext.Provider value={runnerOf(m)}>
+                                      <RichText text={m.body} handles={agentsByHandle} people={peopleByHandle} onOpenAgent={selectAgent} onOpenPerson={openPerson} className="select-text text-w-text" />
+                                    </RunCommandContext.Provider>
+                                  </div>
+                                </div>
+                                {!first && m.edited_at && <span className="shrink-0 text-w-3xs leading-none text-w-faint">(edited)</span>}
+                                {!first && m.meta?.spoken && <SpokenMark className="shrink-0" />}
                               </div>
-                              {!first && m.edited_at && <span className="text-w-3xs text-w-faint">(edited)</span>}
-                              {!first && m.meta?.spoken && <SpokenMark className="ml-1.5" />}
                             </>
                           )}
                         </CollapsibleSwap>

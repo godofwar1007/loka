@@ -2344,6 +2344,7 @@ async fn execute_t3_job_with_tracker(
         published_head: None,
         transcript_span: None,
         verify_result: None,
+        compaction: None,
     };
     if let Err(error) = api.complete(job.lease_id, completion).await {
         warn!(lease_id = %job.lease_id, %error, "Failed to submit T3 run completion");
@@ -2436,6 +2437,7 @@ async fn finish_with_error(
         published_head: None,
         transcript_span: None,
         verify_result: None,
+        compaction: None,
     };
     let _ = api.complete(job.lease_id, completion).await;
 }

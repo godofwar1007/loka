@@ -3,14 +3,20 @@
 import { useEffect, useMemo, useRef } from "react";
 import { isAppVisible, subscribeAppVisibility } from "@/lib/app-visibility";
 import { cn } from "@/lib/utils";
+import type { OutcomePattern } from "@/lib/reply-outcome";
 import { buildThoughtProfile } from "@/lib/thought-steps";
+
 export type ThoughtMatrixMode = "live" | "compact" | "rail" | "badge";
-export type ThoughtMatrixAccent = "teal" | "alert" | "danger";
+export type ThoughtMatrixAccent = "teal" | "alert" | "ok" | "quiet" | "warn" | "danger";
 export type ThoughtMatrixBadgeVariant = "wave" | "scan" | "idle";
 
 export interface RailBand {
   top: number;
   bottom: number;
+}
+
+export interface RailSegment extends RailBand {
+  accent: ThoughtMatrixAccent;
 }
 
 interface Palette {
@@ -88,6 +94,14 @@ function subscribeTheme(repaint: () => void): () => void {
   };
 }
 
+const ACCENT_VAR: Record<Exclude<ThoughtMatrixAccent, "teal">, string> = {
+  alert: "--w-alert",
+  ok: "--w-ok",
+  quiet: "--w-muted",
+  warn: "--w-warn",
+  danger: "--w-danger",
+};
+
 function readPalette(accent: ThoughtMatrixAccent): Palette {
   if (typeof window === "undefined") {
     return { strong: "38 24 34", muted: "138 112 90", accent: "15 163 163" };
@@ -96,14 +110,7 @@ function readPalette(accent: ThoughtMatrixAccent): Palette {
   const dark = document.documentElement.dataset.theme === "dark";
   const strong = styles.getPropertyValue("--w-strong").trim() || "38 24 34";
   const muted = styles.getPropertyValue("--w-muted").trim() || "138 112 90";
-  const accentVar =
-    accent === "danger"
-      ? "--w-danger"
-      : accent === "alert"
-        ? "--w-alert"
-        : dark
-          ? "--w-link"
-          : "--w-teal";
+  const accentVar = accent === "teal" ? (dark ? "--w-link" : "--w-teal") : accent === "warn" && !dark ? "--w-gold" : ACCENT_VAR[accent];
   const accentRgb = styles.getPropertyValue(accentVar).trim() || "15 163 163";
   return { strong, muted, accent: accentRgb };
 }
@@ -210,7 +217,21 @@ function paintLive(
   }
 }
 
-function paintCompact(canvas: HTMLCanvasElement, profile: readonly number[], accent: ThoughtMatrixAccent) {
+interface CompactColumn {
+  filled: number;
+  lit: "crest" | "all" | "top" | "none";
+}
+
+function compactColumn(pattern: OutcomePattern, at: number, filled: number, rows: number): CompactColumn {
+  if (pattern === "cut") return at < 0.55 ? { filled, lit: "crest" } : { filled: 0, lit: "none" };
+  if (pattern === "ceiling") return { filled: at < 0.3 ? Math.min(filled, rows - 1) : rows, lit: at < 0.3 ? "none" : "top" };
+  if (pattern === "gap") return at > 0.35 && at < 0.65 ? { filled: 0, lit: "none" } : { filled, lit: "crest" };
+  if (pattern === "flat") return at < 0.4 ? { filled, lit: "crest" } : { filled: 1, lit: "all" };
+  if (pattern === "wall") return at < 0.5 ? { filled, lit: "none" } : at < 0.72 ? { filled: rows, lit: "all" } : { filled: 0, lit: "none" };
+  return { filled, lit: "crest" };
+}
+
+function paintCompact(canvas: HTMLCanvasElement, profile: readonly number[], accent: ThoughtMatrixAccent, pattern: OutcomePattern) {
   const sized = sizeCanvas(canvas, 56, 18);
   if (!sized) return;
   const { ctx, w, h } = sized;
@@ -219,24 +240,26 @@ function paintCompact(canvas: HTMLCanvasElement, profile: readonly number[], acc
   const cell = 2;
   const gap = 1;
   const step = cell + gap;
-  const maxCols = Math.min(profile.length, Math.max(8, Math.floor(w / step)));
-  const rows = Math.max(4, Math.min(6, Math.floor(h / step)));
+  const maxCols = Math.min(profile.length, Math.max(8, Math.floor((w + gap) / step)));
+  const rows = Math.max(4, Math.min(6, Math.floor((h + gap) / step)));
   const ox = Math.floor((w - (maxCols * cell + (maxCols - 1) * gap)) / 2);
   const oy = h - (rows * cell + (rows - 1) * gap);
 
   for (let c = 0; c < maxCols; c += 1) {
-    const pIdx = Math.min(profile.length - 1, Math.floor((c / Math.max(1, maxCols - 1)) * (profile.length - 1)));
-    const filled = Math.max(1, Math.round(profile[pIdx] * rows));
+    const at = c / Math.max(1, maxCols - 1);
+    const pIdx = Math.min(profile.length - 1, Math.floor(at * (profile.length - 1)));
+    const { filled, lit } = compactColumn(pattern, at, Math.max(1, Math.round(profile[pIdx] * rows)), rows);
     for (let r = 0; r < rows; r += 1) {
       const fromBottom = rows - 1 - r;
       const x = ox + c * step;
       const y = oy + r * step;
       if (fromBottom < filled) {
-        const crest = fromBottom === filled - 1;
-        ctx.fillStyle = crest ? rgba(palette.accent, 0.78) : rgba(palette.strong, 0.86);
+        const top = fromBottom === filled - 1;
+        const hot = lit === "all" || (top && lit !== "none");
+        ctx.fillStyle = hot ? rgba(palette.accent, 0.96) : rgba(palette.strong, accent === "quiet" ? 0.5 : 0.8);
         ctx.fillRect(x, y, cell, cell);
-      } else if (fromBottom === filled && c % 2 === 0) {
-        ctx.fillStyle = rgba(palette.strong, 0.14);
+      } else if (filled === 0 ? fromBottom === 0 : fromBottom === filled && c % 2 === 0) {
+        ctx.fillStyle = rgba(palette.strong, filled === 0 ? 0.24 : 0.14);
         ctx.fillRect(x, y, cell, cell);
       }
     }
@@ -248,11 +271,13 @@ function paintRail(
   profile: readonly number[],
   accent: ThoughtMatrixAccent,
   activeBand: RailBand | null,
+  segments: readonly RailSegment[],
 ) {
   const sized = sizeCanvas(canvas, 24, 160);
   if (!sized) return;
   const { ctx, w, h } = sized;
   const palette = readPalette(accent);
+  const accents = new Map(segments.map((segment) => [segment.accent, readPalette(segment.accent).accent]));
 
   const cell = 2.25;
   const gap = 1.5;
@@ -266,14 +291,16 @@ function paintRail(
     const pIdx = Math.min(profile.length - 1, Math.floor(t * profile.length));
     const filled = Math.max(1, Math.round(profile[pIdx] * maxCols));
     const hot = Boolean(activeBand && y >= activeBand.top && y <= activeBand.bottom);
+    const segment = segments.find((item) => y >= item.top && y <= item.bottom);
+    const tone = (segment && accents.get(segment.accent)) ?? palette.accent;
 
     for (let c = 0; c < maxCols; c += 1) {
       const x = 1 + c * step;
       if (c < filled) {
-        ctx.fillStyle = hot ? rgba(palette.accent, 0.96) : rgba(palette.strong, 0.76);
+        ctx.fillStyle = segment ? rgba(tone, hot || c === filled - 1 ? 0.96 : 0.62) : rgba(hot ? tone : palette.strong, hot ? 0.96 : 0.7);
         ctx.fillRect(x, y, cell, cell);
       } else if (c === filled && r % 2 === 0) {
-        ctx.fillStyle = hot ? rgba(palette.accent, 0.28) : rgba(palette.strong, 0.13);
+        ctx.fillStyle = hot ? rgba(tone, 0.28) : rgba(palette.strong, 0.13);
         ctx.fillRect(x, y, cell, cell);
       }
     }
@@ -335,6 +362,8 @@ function paintBadge(
   }
 }
 
+const NO_SEGMENTS: readonly RailSegment[] = [];
+
 export function ThoughtMatrix({
   mode,
   seed = "loka",
@@ -344,6 +373,8 @@ export function ThoughtMatrix({
   energy = 0,
   badgeVariant = "wave",
   accent = "teal",
+  pattern = "full",
+  segments = NO_SEGMENTS,
   className,
 }: {
   mode: ThoughtMatrixMode;
@@ -354,6 +385,8 @@ export function ThoughtMatrix({
   energy?: number;
   badgeVariant?: ThoughtMatrixBadgeVariant;
   accent?: ThoughtMatrixAccent;
+  pattern?: OutcomePattern;
+  segments?: readonly RailSegment[];
   className?: string;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -363,8 +396,8 @@ export function ThoughtMatrix({
     () => profileProp ?? buildThoughtProfile(seed, weights, mode === "compact" ? 18 : 22),
     [profileProp, seed, weightsKey, mode],
   );
-  const stateRef = useRef({ mode, profile, activeBand, energy, badgeVariant, accent });
-  stateRef.current = { mode, profile, activeBand, energy, badgeVariant, accent };
+  const stateRef = useRef({ mode, profile, activeBand, energy, badgeVariant, accent, pattern, segments });
+  stateRef.current = { mode, profile, activeBand, energy, badgeVariant, accent, pattern, segments };
 
   const animated = mode === "live" || (mode === "badge" && badgeVariant !== "idle");
 
@@ -376,8 +409,8 @@ export function ThoughtMatrix({
     const paint = (now: number) => {
       const s = stateRef.current;
       if (s.mode === "live") paintLive(canvas, now, startRef.current, s.accent, s.energy);
-      else if (s.mode === "compact") paintCompact(canvas, s.profile, s.accent);
-      else if (s.mode === "rail") paintRail(canvas, s.profile, s.accent, s.activeBand);
+      else if (s.mode === "compact") paintCompact(canvas, s.profile, s.accent, s.pattern);
+      else if (s.mode === "rail") paintRail(canvas, s.profile, s.accent, s.activeBand, s.segments);
       else paintBadge(canvas, now, s.badgeVariant, s.accent);
     };
 
@@ -418,14 +451,14 @@ export function ThoughtMatrix({
     const canvas = canvasRef.current;
     if (!canvas) return;
     const now = performance.now();
-    if (mode === "compact") paintCompact(canvas, profile, accent);
-    else if (mode === "rail") paintRail(canvas, profile, accent, activeBand);
+    if (mode === "compact") paintCompact(canvas, profile, accent, pattern);
+    else if (mode === "rail") paintRail(canvas, profile, accent, activeBand, segments);
     else if (mode === "badge" && badgeVariant === "idle") paintBadge(canvas, now, "idle", accent);
     else if (prefersReducedMotion()) {
       if (mode === "live") paintLive(canvas, now, startRef.current || now, accent, energy);
       else paintBadge(canvas, now, badgeVariant, accent);
     }
-  }, [mode, profile, accent, activeBand?.top, activeBand?.bottom, badgeVariant, energy]);
+  }, [mode, profile, accent, pattern, segments, activeBand?.top, activeBand?.bottom, badgeVariant, energy]);
 
   const cls = className ?? "";
   const hasWidth = /\b(?:size|w)-/.test(cls);

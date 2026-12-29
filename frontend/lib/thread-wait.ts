@@ -1,4 +1,4 @@
-export const RUN_END_EVENTS: ReadonlySet<string> = new Set(["run.completed", "run.failed", "run.timed_out"]);
+export const RUN_END_EVENTS: ReadonlySet<string> = new Set(["run.completed", "run.failed", "run.timed_out", "run.cancelled"]);
 
 export const THINKING_WINDOW_MS = 30 * 60 * 1000;
 

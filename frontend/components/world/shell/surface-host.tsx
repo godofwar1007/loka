@@ -346,6 +346,7 @@ export const SurfaceHost = memo(function SurfaceHost() {
                                   agents={agents.filter((a) => a.owner_user_id === me?.id)}
                                   visible={nav.windowKey === "browser" && !nav.paletteOpen && !nav.benchOver && !companionStore.dockMenu && !companionStore.newTabAt && !companionStore.draggingTab && !companionStore.sourceMenu && !companionStore.tabList}
                                   startUrl={nav.browserUrl}
+                                  onStartConsumed={() => nav.setBrowserUrl(null)}
                                   onSplit={tabbed ? openWebBeside : undefined}
                                   onWatch={tabbed ? watchAgentBrowser : undefined}
                                   onClose={nav.closeBrowser}

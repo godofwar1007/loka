@@ -249,8 +249,11 @@ fn omp_efforts(model: &Value) -> Option<Vec<Effort>> {
     Some(Effort::parse_all(levels.iter().filter_map(Value::as_str)))
 }
 
-pub(crate) fn parse_omp(listing: &Value, models_yml: Option<&str>) -> Vec<ModelOption> {
-    let configured = configured_providers(models_yml);
+pub(crate) fn parse_omp(listing: &Value, models_yml: Option<&str>, signed_in: Option<&str>) -> Vec<ModelOption> {
+    let mut configured = configured_providers(models_yml);
+    if !configured.is_empty() {
+        configured.extend(signed_in.map(str::to_string));
+    }
     listing
         .get("models")
         .and_then(Value::as_array)
@@ -338,12 +341,15 @@ mod tests {
         let listing = json!({"models": [
             {"provider": "amazon-bedrock", "kind": "chat", "selector": "amazon-bedrock/kimi", "name": "Kimi"},
             {"provider": "fal", "kind": "chat", "selector": "fal/kimi-k3", "name": "fal Kimi-K3"},
-            {"provider": "fal", "kind": "image", "selector": "fal/flux", "name": "Flux"}
+            {"provider": "fal", "kind": "image", "selector": "fal/flux", "name": "Flux"},
+            {"provider": "stencil", "kind": "chat", "selector": "stencil/anthropic/claude-opus-5-5", "name": "Claude Opus 5.5"}
         ]});
         let yml = include_str!("../../shared/omp-models.yml");
-        let ids: Vec<_> = parse_omp(&listing, Some(yml)).into_iter().map(|m| m.id).collect();
+        let ids: Vec<_> = parse_omp(&listing, Some(yml), None).into_iter().map(|m| m.id).collect();
         assert_eq!(ids, ["fal/kimi-k3"]);
-        assert_eq!(parse_omp(&listing, None).len(), 2);
+        let signed_in: Vec<_> = parse_omp(&listing, Some(yml), Some("stencil")).into_iter().map(|m| m.id).collect();
+        assert_eq!(signed_in, ["fal/kimi-k3", "stencil/anthropic/claude-opus-5-5"]);
+        assert_eq!(parse_omp(&listing, None, None).len(), 3);
     }
 
     #[test]
@@ -396,7 +402,7 @@ mod tests {
             {"provider": "fal", "id": "plain", "selector": "fal/plain", "reasoning": false, "thinking": null},
             {"provider": "fal", "id": "legacy", "selector": "fal/legacy", "reasoning": true}
         ]});
-        let omp_models = parse_omp(&omp, None);
+        let omp_models = parse_omp(&omp, None, None);
         assert_eq!(omp_models[0].efforts, Some(vec![Effort::Low, Effort::High, Effort::Max]));
         assert_eq!(omp_models[0].aliases, vec!["glm-5.3"]);
         assert_eq!(omp_models[1].efforts, Some(Vec::new()));

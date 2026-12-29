@@ -473,7 +473,7 @@ export function PowersSection({ agent, onUpdated }: { agent: WorldAgent; onUpdat
         <div className="min-w-0 flex-1">
           <p className="text-w-sm font-semibold text-w-strong">Permissions</p>
           <p className="mt-0.5 max-w-prose text-w-xs leading-relaxed text-w-muted">
-            Every agent starts with every permission. Switch one off to take it away, or ask any agent with Manage permissions.
+            New agents start with minimal permissions. Switch one on when this agent needs it, or ask any agent with Manage permissions.
           </p>
         </div>
         <span className="shrink-0 rounded-md border border-w-line2 bg-w-paper px-2 py-0.5 text-w-2xs font-semibold tabular-nums text-w-text2">

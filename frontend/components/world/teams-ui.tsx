@@ -368,7 +368,7 @@ function TeamCard({
             <div className="flex items-center gap-1.5" title="Everything the team's agents spent, team tasks or not">
               <Coins size={13} weight="bold" className="shrink-0" />
               <dt className="sr-only">Spent this week</dt>
-              <dd><span className="font-mono font-semibold tabular-nums text-w-strong">{money(team.cost_week_usd)}</span> this week</dd>
+              <dd><span className="font-semibold tabular-nums text-w-strong">{money(team.cost_week_usd)}</span> this week</dd>
             </div>
           </dl>
 

@@ -872,7 +872,7 @@ export function DesktopCommandPalette({
                       <span className="min-w-0 truncate font-medium text-w-strong">{cleanAnchorLabel(anchor.input_label)}</span>
                       <span className="min-w-0 flex-1 truncate text-w-xs text-w-muted">{[agent?.name ?? anchor.agent_name, plainExcerpt(anchor.excerpt)].filter(Boolean).join(" · ")}</span>
                     </span>
-                    <span className={cn("shrink-0 font-mono text-w-2xs font-semibold", tone.text)}>
+                    <span className={cn("shrink-0 text-w-2xs font-semibold", tone.text)}>
                       {tag ? tag.label : "Needs you"}
                     </span>
                   </Command.Item>
@@ -942,7 +942,7 @@ export function DesktopCommandPalette({
                             const tag = resolveInputTag(hit.input_tag, inputTags);
                             const tone = tag ? INPUT_TAG_TONE_STYLES[tag.tone] : INPUT_TAG_TONE_STYLES.amber;
                             return (
-                              <span className={cn("shrink-0 font-mono font-semibold", tone.text)}>
+                              <span className={cn("shrink-0 font-semibold", tone.text)}>
                                 {tag ? tag.label : hit.input_label ? cleanAnchorLabel(hit.input_label) : "Needs you"}
                               </span>
                             );

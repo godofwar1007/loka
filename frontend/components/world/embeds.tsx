@@ -509,7 +509,7 @@ function QuestBadge({ quest, progress }: { quest: TaskBrief; progress?: string |
           <span className="min-w-0 truncate font-mono text-w-2xs font-medium">{quest.repo}</span>
         </>
       )}
-      {progress && <span className="ml-auto shrink-0 font-mono text-w-2xs font-semibold tabular-nums text-w-text2">{progress}</span>}
+      {progress && <span className="ml-auto shrink-0 text-w-2xs font-semibold tabular-nums text-w-text2">{progress}</span>}
     </span>
   );
 }

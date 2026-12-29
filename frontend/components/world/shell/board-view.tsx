@@ -429,7 +429,7 @@ export function Board({
                                   )}
                                 </div>
                                 {agentSpend && (
-                                  <p className="inline-flex w-fit max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-md bg-w-sand/55 px-2 py-0.5 font-mono text-w-3xs tabular-nums text-w-muted">
+                                  <p className="inline-flex w-fit max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-md bg-w-sand/55 px-2 py-0.5 text-w-3xs tabular-nums text-w-muted">
                                     {agentSpend}
                                   </p>
                                 )}

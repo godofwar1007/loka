@@ -1223,6 +1223,7 @@ mod tests {
                 visibility: "private",
                 owner_user_id: Some(uid),
                 org_id: None,
+                revoked_powers: None,
             })
             .await
             .expect("create agent");

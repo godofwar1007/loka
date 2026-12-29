@@ -26,12 +26,15 @@ use uuid::Uuid;
 use crate::prompts::{self, Action, Report};
 use crate::quests::{finish_error, finish_step, followup_step, incomplete_report, salvages, Finish, FollowupStep, Started};
 use loka_shared::context::SentContext;
+use loka_shared::context_budget::CompactionStats;
 use loka_shared::pr_actions;
 use loka_shared::run_causes::{Cause, Required};
 
 pub const LOST_REPLY_GRACE_SECS: i64 = 20;
 
 const TURN_BATCH: i64 = 20;
+
+const STOP_LAST_WORDS: std::time::Duration = std::time::Duration::from_millis(2500);
 
 fn quick_answer(output: &str) -> String {
     let text = prompts::plain_dashes(&prompts::split_actions(output).0);
@@ -53,6 +56,10 @@ struct AttentionCard {
     choices: Vec<String>,
     drafts: Vec<prompts::Draft>,
     clarify_request: Option<Value>,
+    reply_context: Option<String>,
+    card_title: Option<String>,
+    next: Vec<String>,
+    replaces: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -135,6 +142,9 @@ impl RunnerCoordinator {
     }
 
     pub async fn stop_run(&self, run_id: Uuid, by: &str) -> Result<bool> {
+        if let Some(run) = self.store.get_run(run_id).await?.filter(|run| loka_shared::stopped::is_reply(&run.kind)) {
+            return Ok(self.stop_reply(&run, by).await?.is_some());
+        }
         let Some(on_runner) = self.store.request_stop(run_id, by).await? else {
             return self.withdraw_queued_run(run_id, by).await;
         };
@@ -146,6 +156,84 @@ impl RunnerCoordinator {
         }
         let _ = self.store.clear_t3_runtime_requests(None, Some(run_id), &[]).await;
         Ok(true)
+    }
+
+    pub fn stoppable_reply(run: &SessionRun) -> bool {
+        loka_shared::stopped::is_reply(&run.kind) && run.prompt != prompts::COMPACT_PROMPT && run.prompt != prompts::RESET_PROMPT
+    }
+
+    pub async fn stop_reply(&self, run: &SessionRun, by: &str) -> Result<Option<loka_shared::world::AgentMessage>> {
+        if !Self::stoppable_reply(run) {
+            return Ok(None);
+        }
+        let (Some(session), Some(agent)) = (self.store.get_session(run.session_id).await?, self.store.get_agent(run.agent_id).await?) else {
+            return Ok(None);
+        };
+        let error = format!("Stopped by {by}. Do not restart this work unless they ask.");
+        let started = if self.store.request_stop(run.id, by).await?.is_some() {
+            if !self.store.stop_runner_run(run.id, &error).await? {
+                return Ok(None);
+            }
+            true
+        } else if self.store.withdraw_reply(run.id, by, &error).await? {
+            false
+        } else {
+            return Ok(None);
+        };
+        let _ = self.store.finish_wake_from_run(run.id, loka_shared::ledgers::WakeOutcome::Cancelled).await;
+        let _ = self.store.clear_t3_runtime_requests(None, Some(run.id), &[]).await;
+        let mut thread = None;
+        let mut root = None;
+        if run.kind == "turn" {
+            let items = self.run_inbox_items(run.id).await?;
+            thread = self.store.reply_thread(&agent, &items).await?;
+            root = loka_shared::replies::reply_root(&items);
+            self.stop_typing(&agent, run.id).await;
+            self.store.settle_stopped_inbox(run.id, started).await?;
+            self.store.set_agent_status(agent.id, "idle", None).await?;
+            let _ = self.store.announce_context(agent.id).await;
+        }
+        let mut payload = json!({ "run_kind": run.kind, "stopped_by": by, "stopped": true, "quiet": true });
+        if run.kind == "quick" {
+            payload["quick_session_id"] = json!(session.id);
+        }
+        self.store
+            .emit(NewEvent::new("run.cancelled").agent(agent.id).session(session.id).run(run.id).payload(in_thread(payload, thread)), None)
+            .await?;
+        let (this, run, by) = (self.clone(), run.clone(), by.to_string());
+        let recorded = tokio::spawn(async move {
+            let output = if started { this.last_words(run.id).await? } else { String::new() };
+            let shown = loka_shared::stopped::shown_text(&run.kind, &output);
+            this.store.record_stopped_reply(&agent, &session, &run, &by, &shown, loka_shared::stopped::ReplyPlace { thread, reply_to: root }).await
+        });
+        Ok(Some(recorded.await??))
+    }
+
+    async fn last_words(&self, run_id: Uuid) -> Result<String> {
+        let deadline = tokio::time::Instant::now() + STOP_LAST_WORDS;
+        loop {
+            if let Some(output) = self.store.stopped_output(run_id).await? {
+                return Ok(output);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(self.store.run_checkpoint(run_id).await?.and_then(|cp| cp.partial_output).unwrap_or_default());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        }
+    }
+
+    async fn keep_last_words(&self, lease: &LeaseContext, completion: &RunnerCompletion) -> Result<()> {
+        if !loka_shared::stopped::is_reply(&lease.kind) {
+            return Ok(());
+        }
+        let output = self.redact_completion(lease, completion).await?.output;
+        if !self.store.keep_stopped_output(lease.run_id, &output).await? {
+            return Ok(());
+        }
+        if let Some(agent) = self.store.get_agent(lease.agent_id).await? {
+            self.store.extend_stopped_reply(&agent, lease.run_id, &loka_shared::stopped::shown_text(&lease.kind, &output)).await?;
+        }
+        Ok(())
     }
 
     pub async fn withdraw_queued_run(&self, run_id: Uuid, by: &str) -> Result<bool> {
@@ -461,6 +549,10 @@ impl RunnerCoordinator {
                 prompt = format!("{prompt}\n\n{offer_hint}");
             }
         }
+        let stopped = self.store.recently_stopped_turns(main.id).await.unwrap_or_default();
+        if !stopped.is_empty() {
+            prompt = format!("{}\n\n{prompt}", prompts::stopped_turns(&stopped));
+        }
         if main.cli_session_id.is_some() {
             let last = prompts::last_replies(&self.store.last_turn_replies(agent.id, main.id).await.unwrap_or_default());
             if !last.is_empty() {
@@ -489,7 +581,7 @@ impl RunnerCoordinator {
         Ok(run)
     }
 
-    async fn main_system_and_rules(&self, agent: &WorldAgent) -> Result<(String, String, String)> {
+    async fn main_system_and_rules(&self, agent: &WorldAgent) -> Result<(String, String)> {
         let (rules, skills, teams, before_big_work) = tokio::try_join!(
             self.store.rules_for(agent.owner_user_id, agent.org_id),
             self.store.skills_for(agent.id),
@@ -500,28 +592,21 @@ impl RunnerCoordinator {
             .iter()
             .map(|skill| (skill.name.clone(), skill.description.clone()))
             .collect::<Vec<_>>();
-        let skills_index = if skills.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "Skills available in this job. Read the matching skill with read_skill (or read_my_notes for your own notes) before using it:\n{}",
-                skills
-                    .iter()
-                    .map(|skill| format!("- {}: {}", skill.name, skill.description))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )
-        };
         let team_ids: Vec<Uuid> = teams.iter().map(|t| t.team.id).collect();
         let team_names: Vec<&str> = teams.iter().map(|t| t.team.name.as_str()).collect();
         let domains = loka_shared::world::active_rule_domains(&agent.tags, &agent.slug, &team_names, None);
-        let main_rules = loka_shared::world::rules_for_main(rules, agent.id, &team_ids);
-        let (rules, other_domains) = loka_shared::world::split_domain_rules(main_rules, &domains);
-        let before_big_work = loka_shared::care::level(&loka_shared::world::without_repo_rules(&rules)).before_big_work(before_big_work);
-        let (shared_bd, targeted_bd) = prompts::split_main_rules_with_domains(&rules, &other_domains, &self.owner_name);
+        let place = loka_shared::world::RulePlace {
+            agent: agent.id,
+            teams: &team_ids,
+            repo: None,
+            kind: Some("talk"),
+            domains: &domains,
+        };
+        let split = prompts::split_rules_for_place(rules, &place);
+        let before_big_work = loka_shared::care::level(&split.matching).before_big_work(before_big_work);
+        let (shared_bd, targeted_bd) = prompts::split_main_rules_with_domains(&split.matching, &split.other_domains, &self.owner_name);
         let before_big_work_text = prompts::before_big_work(before_big_work);
         let teams_text = prompts::teams(&teams, agent.id, "talk");
-        let system = prompts::persona_with_shared_rules(agent, &self.owner_name, &shared_bd.text);
         let input_tags_text = match agent.owner_user_id {
             Some(owner_id) => self
                 .store
@@ -531,19 +616,19 @@ impl RunnerCoordinator {
                 .unwrap_or_default(),
             None => String::new(),
         };
-        let stable_rules = prompts::main_stable_rules(&targeted_bd.text, before_big_work_text, &teams_text, &stable_skills);
-        let rules_text = [
+        let agent_context = [
             targeted_bd.text,
             before_big_work_text.to_string(),
             teams_text,
             input_tags_text,
-            skills_index,
         ]
         .into_iter()
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
-        Ok((system, rules_text, stable_rules))
+        let system = prompts::persona_with_main_context(agent, &self.owner_name, &shared_bd.text, &agent_context);
+        let stable_rules = prompts::main_stable_rules("", "", "", &stable_skills);
+        Ok((system, stable_rules))
     }
 
     async fn main_instructions(
@@ -553,14 +638,10 @@ impl RunnerCoordinator {
         resumes: bool,
         continues: bool,
     ) -> Result<(SentContext, Option<String>, Option<String>, String, String)> {
-        let (system, rules_text, stable_rules) = self.main_system_and_rules(agent).await?;
+        let (system, stable_rules) = self.main_system_and_rules(agent).await?;
         let mut sent = SentContext::carried(session.context_sent.as_ref(), continues);
-        let update = prompts::instructions_update(&mut sent, resumes, &system, &rules_text);
-        let fresh = match update {
-            Some(_) => None,
-            None => prompts::instructions_update(&mut SentContext::default(), false, &system, &rules_text),
-        };
-        Ok((sent, update, fresh, system, stable_rules))
+        let update = prompts::instructions_update(&mut sent, resumes, &system, "");
+        Ok((sent, update, None, system, stable_rules))
     }
 
     pub async fn build_job(&self, mut claimed: ClaimedRun, mcp_token: String) -> Result<RunnerJob> {
@@ -701,11 +782,6 @@ impl RunnerCoordinator {
             Some(desc) => desc.to_string(),
             None => claimed.prompt.clone(),
         };
-        if claimed.kind == "followup" && matches!(session.role.as_str(), "task" | "review") {
-            let rkind = if session.role == "review" { "review" } else { "task" };
-            let rules = self.work_rules(&agent, task.as_ref().and_then(|task| task.repo.as_deref()), Some(rkind), Some(&combined_brief)).await?;
-            claimed.prompt = prompts::with_current_rules(std::mem::take(&mut claimed.prompt), &rules);
-        }
         if room_answer && runner.as_ref().is_some_and(|r| !isolates_room_answers(&r.capabilities)) {
             self.store.deliver_question_answer(&agent, &session, "", false).await?;
             bail!("this device app is too old to answer safely in a quest room; update Loka on that device, then ask again");
@@ -815,6 +891,29 @@ impl RunnerCoordinator {
                 self.runners.set_run_rules_hash(claimed.run_id, hash).await?;
             }
             (sent, update, fresh, Some(system))
+        } else if matches!(claimed.kind.as_str(), "task" | "review" | "followup")
+            && matches!(session.role.as_str(), "task" | "review")
+        {
+            let rkind = if session.role == "review" { "review" } else { "task" };
+            let rules = self
+                .work_rules(&agent, task.as_ref().and_then(|task| task.repo.as_deref()), Some(rkind), Some(&combined_brief))
+                .await?;
+            let hash = loka_shared::context::block_hash(&rules);
+            let mut sent = SentContext::carried(session.context_sent.as_ref(), continues);
+            let fresh = if claimed.kind == "followup" {
+                if sent.hash(loka_shared::context::INSTRUCTIONS_BLOCK) != Some(hash.as_str()) {
+                    sent.set(loka_shared::context::INSTRUCTIONS_BLOCK, &hash);
+                    claimed.prompt = prompts::with_current_rules(std::mem::take(&mut claimed.prompt), &rules);
+                    None
+                } else {
+                    (!rules.is_empty()).then(|| prompts::with_current_rules(String::new(), &rules).trim_start().to_string())
+                }
+            } else {
+                sent.set(loka_shared::context::INSTRUCTIONS_BLOCK, &hash);
+                None
+            };
+            self.runners.set_run_rules_hash(claimed.run_id, &hash).await?;
+            (sent, None, fresh, None)
         } else {
             (SentContext::carried(session.context_sent.as_ref(), continues), None, None, None)
         };
@@ -1203,8 +1302,14 @@ impl RunnerCoordinator {
             self.store.record_stable_head(claimed.run_id, &fingerprint).await?;
         }
         if let Some(prefix_role) = loka_shared::ledgers::PrefixRole::from_run_kind(&claimed.kind) {
+            let pending_skills = if context_sent.hash(loka_shared::context::SKILLS_BLOCK).is_none() {
+                skills.as_slice()
+            } else {
+                &[]
+            };
+            let rules_included = claimed.kind != "followup" || fresh_instructions.is_none();
             let (rules_bytes, approvals_bytes, notes_skills_bytes) = self
-                .measure_job_rules(&agent, &claimed.kind, task.as_ref().and_then(|t| t.repo.as_deref()), &full_prompt, &skills, fresh_instructions.is_none())
+                .measure_job_rules(&agent, &claimed.kind, task.as_ref().and_then(|t| t.repo.as_deref()), &full_prompt, pending_skills, rules_included)
                 .await;
             let external_servers = mcp_servers.as_object().map_or(0, |m| m.len());
             let catalog_role = match claimed.kind.as_str() {
@@ -1271,6 +1376,14 @@ impl RunnerCoordinator {
             options.effort.as_deref(),
             &effort_catalog,
         );
+        let verify_command = task
+            .as_ref()
+            .filter(|_| {
+                matches!(claimed.kind.as_str(), "task" | "followup")
+                    && !session.planning()
+                    && !loka_shared::quests::is_best_of_prework(session.asked_by.as_ref())
+            })
+            .and_then(|t| t.verify_command.clone());
         Ok(RunnerJob {
             lease_id: claimed.lease_id,
             run_id: claimed.run_id,
@@ -1336,7 +1449,7 @@ impl RunnerCoordinator {
                 let secs = (dl - created).num_seconds();
                 (secs > 0).then_some(secs as u64)
             }),
-            verify_command: task.as_ref().filter(|t| t.persistent_mode).and_then(|t| t.verify_command.clone()),
+            verify_command,
         })
     }
 
@@ -1413,10 +1526,14 @@ impl RunnerCoordinator {
         } else {
             false
         };
-        let redacted_verify = completion.verify_result.as_ref().map(|verify| {
-            let output = redactor.redact(&verify.output);
-            (verify.passed, output)
-        });
+        let redacted_verify = (!yielded_to_wait)
+            .then(|| {
+                completion.verify_result.as_ref().map(|verify| {
+                    let output = redactor.redact(&verify.output);
+                    (verify.passed, output)
+                })
+            })
+            .flatten();
         if let (Some((passed, ref output)), Some(task_id)) = (redacted_verify.as_ref(), session.task_id) {
             if matches!(lease.kind.as_str(), "task" | "followup") {
                 let check = loka_shared::persistent_reasoning::ConstraintCheck {
@@ -1566,6 +1683,11 @@ impl RunnerCoordinator {
             {
                 tracing::warn!(%err, run = %lease.run_id, "Could not save transcript pointer on failed run");
             }
+            if let Some(stats) = completion.compaction {
+                if !self.is_compaction(lease.run_id, &lease.kind).await? {
+                    self.settle_compaction(&agent, &session, lease.run_id, stats).await;
+                }
+            }
             self.fail_run(
                 lease.run_id,
                 &lease.kind,
@@ -1634,6 +1756,10 @@ impl RunnerCoordinator {
                 self.store.clear_session_rewind(session.id).await?;
             }
         }
+        if let Some(stats) = completion.compaction.or(compaction.then(CompactionStats::default)) {
+            self.settle_compaction(&agent, &session, lease.run_id, stats).await;
+        }
+        let verify_ref = redacted_verify.as_ref().map(|(passed, output)| (*passed, output.as_str()));
         let settled = async {
             match lease.kind.as_str() {
                 "turn" if reset => {
@@ -1702,11 +1828,18 @@ impl RunnerCoordinator {
                                 .await?;
                             if queued.is_none() {
                                 if lease.kind == "task" {
-                                    self.after_task(&agent, &session, lease.run_id, &output, completion.work_summary.as_deref())
-                                        .await?;
+                                    self.after_task_with_verify(
+                                        &agent,
+                                        &session,
+                                        lease.run_id,
+                                        &output,
+                                        completion.work_summary.as_deref(),
+                                        verify_ref,
+                                    )
+                                    .await?;
                                 } else {
                                     let task = self.db.get_task(task_id).await?;
-                                    self.after_followup(
+                                    self.after_followup_with_verify(
                                         &agent,
                                         &session,
                                         lease.run_id,
@@ -1717,6 +1850,7 @@ impl RunnerCoordinator {
                                             task.as_ref().and_then(|task| task.pr_url.as_deref()),
                                             task.as_ref().and_then(|task| task.repo.as_deref()),
                                         ),
+                                        verify_ref,
                                     )
                                     .await?;
                                 }
@@ -1726,8 +1860,15 @@ impl RunnerCoordinator {
                     let _ = self.store.finish_wake_from_run(lease.run_id, loka_shared::ledgers::WakeOutcome::WorkDone).await;
                 }
                 "task" => {
-                    self.after_task(&agent, &session, lease.run_id, &output, completion.work_summary.as_deref())
-                        .await?;
+                    self.after_task_with_verify(
+                        &agent,
+                        &session,
+                        lease.run_id,
+                        &output,
+                        completion.work_summary.as_deref(),
+                        verify_ref,
+                    )
+                    .await?;
                     let _ = self.store.finish_wake_from_run(lease.run_id, loka_shared::ledgers::WakeOutcome::WorkDone).await;
                 }
                 "followup" => {
@@ -1735,7 +1876,7 @@ impl RunnerCoordinator {
                         Some(task_id) => self.db.get_task(task_id).await?,
                         None => None,
                     };
-                    self.after_followup(
+                    self.after_followup_with_verify(
                         &agent,
                         &session,
                         lease.run_id,
@@ -1746,8 +1887,9 @@ impl RunnerCoordinator {
                             task.as_ref().and_then(|task| task.pr_url.as_deref()),
                             task.as_ref().and_then(|task| task.repo.as_deref()),
                         ),
+                        verify_ref,
                     )
-                        .await?;
+                    .await?;
                     let unchanged = sqlx::query_scalar::<_, bool>("SELECT unchanged_work FROM session_runs WHERE id = $1")
                         .bind(lease.run_id)
                         .fetch_optional(self.store.pool())
@@ -1799,6 +1941,9 @@ impl RunnerCoordinator {
         if !loka_shared::run_recording::accounts_spend(&lease.kind) {
             return Ok(false);
         }
+        if let Err(error) = self.keep_last_words(&lease, completion).await {
+            tracing::warn!(run = %lease.run_id, %error, "Could not keep the text of a stopped reply");
+        }
         self.runners.keep_late_spend(&lease, &reported(completion)).await
     }
 
@@ -1808,6 +1953,9 @@ impl RunnerCoordinator {
         };
         if !loka_shared::run_recording::accounts_spend(&lease.kind) {
             return Ok(false);
+        }
+        if let Err(error) = self.keep_last_words(&lease, completion).await {
+            tracing::warn!(run = %lease.run_id, %error, "Could not keep the text of a stopped reply");
         }
         self.runners.keep_late_spend(&lease, &reported(completion)).await
     }
@@ -1822,6 +1970,9 @@ impl RunnerCoordinator {
         let mut completion = completion.clone();
         completion.output = redactor.redact(&completion.output);
         completion.error = completion.error.as_deref().map(|value| redactor.redact(value));
+        if let Some(verify) = completion.verify_result.as_mut() {
+            verify.output = redactor.redact(&verify.output);
+        }
         if let Some(raw) = completion.checkpoint.as_deref() {
             if let Some(cp) = loka_shared::runners::RunCheckpoint::parse(raw) {
                 if let Ok(encoded) = cp.redacted(&redactor).encode() {
@@ -2031,6 +2182,22 @@ impl RunnerCoordinator {
         Ok(true)
     }
 
+    pub async fn settle_compaction(&self, agent: &WorldAgent, session: &AgentSession, run_id: Uuid, stats: CompactionStats) {
+        let settled = async {
+            let verdict = self.store.record_compaction(session, run_id, stats).await?;
+            if verdict.reset && session.role == "main" && agent.paused_reason.is_none() {
+                let detail = json!({ "origin": "compaction", "action": "reset", "streak": verdict.streak });
+                if self.store.request_context_reset(agent.id, detail).await? {
+                    tracing::info!(agent = %agent.slug, streak = verdict.streak, "Compactions keep leaving a bloated summary, resetting the main session with saved notes");
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        if let Err(error) = settled.await {
+            tracing::warn!(agent = %agent.slug, run = %run_id, %error, "Could not settle the compaction");
+        }
+    }
+
     async fn after_compaction(&self, agent: &WorldAgent, main: &AgentSession, run_id: Uuid, runner_id: Option<Uuid>) -> Result<()> {
         self.store.forget_sent_context(main.id).await?;
         self.store
@@ -2067,9 +2234,11 @@ impl RunnerCoordinator {
         let thread = self.store.reply_thread(agent, &items).await?;
         let root = loka_shared::replies::reply_root(&items);
         let (text, actions) = prompts::split_actions(output);
-        let actions_count = actions.len();
+        let actions = prompts::merge_turn_actions(actions);
+        let actions_count = actions.iter().filter(|a| !matches!(a, Action::Status { .. })).count();
         let mut problems = prompts::action_problems(output);
         let mut replied = false;
+        let mut status_detail_override: Option<String> = None;
         let mut started = HashSet::new();
         let mut retry_continuations = HashSet::new();
         let mut attempted_continuations = HashSet::new();
@@ -2210,9 +2379,10 @@ impl RunnerCoordinator {
                     }
                 }
                 Action::Status { text } => {
-                    self.store
-                        .set_agent_status(agent.id, "thinking", Some(&truncate(&text, 120)))
-                        .await?;
+                    let clean = prompts::plain_dashes(text.trim());
+                    if !clean.is_empty() {
+                        status_detail_override = Some(truncate(&clean, 120));
+                    }
                 }
                 Action::Escalate { text } if !text.trim().is_empty() => {
                     let msg_id = self
@@ -2221,43 +2391,14 @@ impl RunnerCoordinator {
                             main,
                             run_id,
                             &text,
-                            AttentionCard { choices: Vec::new(), drafts: Vec::new(), clarify_request: None },
-                            (thread, root),
-                        )
-                        .await?;
-                    if !anchor_emitted {
-                        if let (Some(id), Some((p_label, p_tag))) = (msg_id, pending_input.take()) {
-                            let _ = self
-                                .store
-                                .mark_message_needs_input(agent.id, Some(id), &p_label, p_tag.as_deref())
-                                .await;
-                        }
-                        anchor_emitted = true;
-                    } else {
-                        pending_input = None;
-                    }
-                    replied = true;
-                }
-                Action::Ask { text, choices, clarify_request, clarify_source } if !text.trim().is_empty() => {
-                    let choices = choices
-                        .into_iter()
-                        .map(|choice| prompts::plain_dashes(choice.trim()))
-                        .filter(|choice| !choice.is_empty())
-                        .take(4)
-                        .collect();
-                    let clarify_request = clarify_request
-                        .then(|| prompts::clarification_origin(&items, &tasks, clarify_source.as_deref()))
-                        .flatten();
-                    let msg_id = self
-                        .attention(
-                            agent,
-                            main,
-                            run_id,
-                            &text,
                             AttentionCard {
-                                choices,
+                                choices: Vec::new(),
                                 drafts: Vec::new(),
-                                clarify_request,
+                                clarify_request: None,
+                                reply_context: None,
+                                card_title: None,
+                                next: Vec::new(),
+                                replaces: None,
                             },
                             (thread, root),
                         )
@@ -2275,16 +2416,78 @@ impl RunnerCoordinator {
                     }
                     replied = true;
                 }
-                Action::Drafts { text, items } if !text.trim().is_empty() => {
+                Action::Ask { text, choices, clarify_request, clarify_source, replaces, reply_context, next } if !text.trim().is_empty() => {
+                    let choices = choices
+                        .into_iter()
+                        .map(|choice| prompts::plain_dashes(choice.trim()))
+                        .filter(|choice| !choice.is_empty())
+                        .take(4)
+                        .collect();
+                    let clarify_request = clarify_request
+                        .then(|| prompts::clarification_origin(&items, &tasks, clarify_source.as_deref()))
+                        .flatten();
+                    let card_title = reply_context.as_ref().map(|_| prompts::plain_dashes(text.trim()));
+                    let msg_id = self
+                        .attention(
+                            agent,
+                            main,
+                            run_id,
+                            &text,
+                            AttentionCard {
+                                choices,
+                                drafts: Vec::new(),
+                                clarify_request,
+                                reply_context,
+                                card_title,
+                                next,
+                                replaces,
+                            },
+                            (thread, root),
+                        )
+                        .await?;
+                    if !anchor_emitted {
+                        if let (Some(id), Some((p_label, p_tag))) = (msg_id, pending_input.take()) {
+                            let _ = self
+                                .store
+                                .mark_message_needs_input(agent.id, Some(id), &p_label, p_tag.as_deref())
+                                .await;
+                        }
+                        anchor_emitted = true;
+                    } else {
+                        pending_input = None;
+                    }
+                    replied = true;
+                }
+                Action::Drafts { text, items, replaces, reply_context, next } if !text.trim().is_empty() => {
                     let drafts = prompts::clean_drafts(&items);
-                    let body = if drafts.is_empty() { text } else { prompts::drafts_body(&text, &drafts) };
+                    let clean_title = prompts::plain_dashes(text.trim());
+                    let lead = match reply_context.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(reply_prose) => {
+                            let clean_reply = prompts::plain_dashes(reply_prose);
+                            if clean_title.is_empty() || clean_reply.contains(&clean_title) {
+                                clean_reply
+                            } else {
+                                format!("{clean_reply}\n\n{clean_title}")
+                            }
+                        }
+                        None => clean_title.clone(),
+                    };
+                    let body = if drafts.is_empty() { lead } else { prompts::drafts_body(&lead, &drafts) };
                     let msg_id = self
                         .attention(
                             agent,
                             main,
                             run_id,
                             &body,
-                            AttentionCard { choices: Vec::new(), drafts, clarify_request: None },
+                            AttentionCard {
+                                choices: Vec::new(),
+                                drafts,
+                                clarify_request: None,
+                                reply_context,
+                                card_title: (!clean_title.is_empty()).then_some(clean_title),
+                                next,
+                                replaces,
+                            },
                             (thread, root),
                         )
                         .await?;
@@ -2388,15 +2591,16 @@ impl RunnerCoordinator {
         }
         crate::quests::tell_agent(&self.store, agent, run_id, &items, &problems).await?;
         self.runners.finish_run_inbox(run_id, "done", None).await?;
-        if let Some(current) = self
-            .store
-            .get_agent(agent.id)
-            .await?
-            .filter(|agent| agent.status != "waiting")
-        {
-            self.store
-                .set_agent_status(agent.id, "idle", current.status_detail.as_deref())
-                .await?;
+        if let Some(current) = self.store.get_agent(agent.id).await? {
+            let next_status = if current.status == "waiting" { "waiting" } else { "idle" };
+            let next_detail = status_detail_override
+                .as_deref()
+                .or(current.status_detail.as_deref());
+            if next_status != current.status || next_detail != current.status_detail.as_deref() {
+                self.store
+                    .set_agent_status(agent.id, next_status, next_detail)
+                    .await?;
+            }
         }
         let wake_outcome = loka_shared::ledgers::classify_turn_outcome(replied, actions_count, !started.is_empty(), !text.trim().is_empty(), false);
         let _ = self.store.record_tick_outcomes(&items, wake_outcome == loka_shared::ledgers::WakeOutcome::Noop).await;
@@ -2560,6 +2764,28 @@ impl RunnerCoordinator {
         crate::quests::label_attempts(&self.store, &task, &opened).await
     }
 
+    async fn resolve_verify_for_run(
+        &self,
+        task_id: Option<Uuid>,
+        run_id: Uuid,
+        verify_result: Option<(bool, &str)>,
+    ) -> Result<(Option<String>, Option<(bool, String)>)> {
+        let Some(task_id) = task_id else {
+            return Ok((None, verify_result.map(|(passed, detail)| (passed, detail.to_string()))));
+        };
+        let verify_cmd = self
+            .db
+            .get_task(task_id)
+            .await?
+            .and_then(|task| task.verify_command);
+        let resolved = match verify_result {
+            Some((passed, detail)) => Some((passed, detail.to_string())),
+            None => self.store.verify_check_for_run(task_id, run_id).await?,
+        };
+        Ok((verify_cmd, resolved))
+    }
+
+    #[cfg(test)]
     async fn after_task(
         &self,
         agent: &WorldAgent,
@@ -2567,6 +2793,18 @@ impl RunnerCoordinator {
         run_id: Uuid,
         output: &str,
         work: Option<&str>,
+    ) -> Result<()> {
+        self.after_task_with_verify(agent, session, run_id, output, work, None).await
+    }
+
+    async fn after_task_with_verify(
+        &self,
+        agent: &WorldAgent,
+        session: &AgentSession,
+        run_id: Uuid,
+        output: &str,
+        work: Option<&str>,
+        verify_result: Option<(bool, &str)>,
     ) -> Result<()> {
         let run = self.store.get_run(run_id).await?.ok_or_else(|| anyhow!("completed task run disappeared"))?;
         if self.store.run_yielded_to_wait(session.id, run_id, run.created_at).await? {
@@ -2580,6 +2818,11 @@ impl RunnerCoordinator {
         let parsed = prompts::parse_report(output);
         let missing = parsed.as_ref().and_then(|report| report.status.as_deref()).is_none();
         let mut report = parsed.unwrap_or_default();
+        let (verify_cmd, effective_verify) = self
+            .resolve_verify_for_run(session.task_id, run_id, verify_result)
+            .await?;
+        let verify_ref = effective_verify.as_ref().map(|(passed, detail)| (*passed, detail.as_str()));
+        crate::quests::apply_verify_result(&mut report, verify_cmd.as_deref(), verify_ref);
         self.store
             .set_session_status(session.id, "active", Some(&serde_json::to_string(&report)?))
             .await?;
@@ -2588,6 +2831,12 @@ impl RunnerCoordinator {
                 return Ok(());
             }
             report = self.session_report(session.id).await?;
+            if verify_ref.is_some() {
+                crate::quests::apply_verify_result(&mut report, verify_cmd.as_deref(), verify_ref);
+                self.store
+                    .set_session_summary(session.id, &serde_json::to_string(&report)?)
+                    .await?;
+            }
         }
         let run = self
             .store
@@ -2608,7 +2857,7 @@ impl RunnerCoordinator {
             .await?
             .unwrap_or_else(|| session.clone());
         if session.racing() {
-            return self.attempt_done(agent, &session, run_id, incomplete_report(&report).is_none()).await;
+            return self.attempt_done(agent, &session, run_id, finish_error(&report, None).is_none()).await;
         }
         let has_repo = self.quest_has_repo(&session).await?;
         let quick = match session.task_id {
@@ -2829,6 +3078,26 @@ impl RunnerCoordinator {
             .filter(|run| run.session_id == task_session.id)
             .and_then(|run| run.output);
         prompt.push_str(&prompts::executor_checks(author_output.as_deref()));
+        let session_report = self.session_report(task_session.id).await.ok();
+        let runner_verify = self
+            .store
+            .verify_check_for_run(task.id, source_run_id)
+            .await
+            .ok()
+            .flatten();
+        let verification_section = prompts::review_verification_section(prompts::ReviewVerification {
+            verify_command: task.verify_command.as_deref(),
+            runner_result: runner_verify
+                .as_ref()
+                .map(|(passed, output)| (*passed, output.as_str())),
+            report: session_report.as_ref(),
+            task_title: &task.title,
+            task_description: task.description.as_deref(),
+            author_output: author_output.as_deref(),
+        });
+        if !verification_section.is_empty() {
+            prompt.push_str(&verification_section);
+        }
         let Some(run) = self.store
             .create_quest_run(NewRun {
                 session_id: review.id,
@@ -3330,6 +3599,20 @@ impl RunnerCoordinator {
         work: Option<&str>,
         verified_pr: FollowupPrSync<'_>,
     ) -> Result<()> {
+        self.after_followup_with_verify(agent, session, run_id, output, work, verified_pr, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn after_followup_with_verify(
+        &self,
+        agent: &WorldAgent,
+        session: &AgentSession,
+        run_id: Uuid,
+        output: &str,
+        work: Option<&str>,
+        verified_pr: FollowupPrSync<'_>,
+        verify_result: Option<(bool, &str)>,
+    ) -> Result<()> {
         let FollowupPrSync { sync: observed_sync, merged_pr_url } = verified_pr;
         let run = self.store.get_run(run_id).await?.ok_or_else(|| anyhow!("completed follow-up disappeared"))?;
         let settled_merge = if let ("task", loka_shared::runners::PrSync::Merged, Some(task_id), Some(url)) =
@@ -3354,7 +3637,8 @@ impl RunnerCoordinator {
                 crate::quests::PreworkStep::FanOut => return self.start_best_of_attempts(agent, session, &run, output).await,
             }
         }
-        if let Some(report) = prompts::parse_report(output) {
+        if let Some(mut report) = prompts::parse_report(output) {
+            crate::quests::apply_verify_result(&mut report, None, None);
             self.store
                 .set_session_summary(session.id, &serde_json::to_string(&report)?)
                 .await?;
@@ -3399,6 +3683,15 @@ impl RunnerCoordinator {
             } else {
                 false
             };
+            let (verify_cmd, effective_verify) = self
+                .resolve_verify_for_run(session.task_id, run_id, verify_result)
+                .await?;
+            if let Some((passed, ref detail)) = effective_verify {
+                crate::quests::apply_verify_result(&mut report, verify_cmd.as_deref(), Some((passed, detail.as_str())));
+                self.store
+                    .set_session_summary(session.id, &serde_json::to_string(&report)?)
+                    .await?;
+            }
             let has_repo = self.quest_has_repo(&session).await?;
             let verdict = crate::quests::review_on_record(&self.store, session.id, run_id, pr_sync)
                 .await?
@@ -3687,51 +3980,32 @@ impl RunnerCoordinator {
             let summary = report.get("summary").and_then(Value::as_str).unwrap_or("");
             let main = self.store.main_session(agent.id).await?;
             let outputs = crate::quests::quest_outputs(&self.store, task_id, &report).await;
-            let has_card = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(
-                   SELECT 1 FROM agent_messages
-                   WHERE agent_id = $1 AND meta->>'kind' = 'quest'
-                     AND meta->>'session_id' = $2
-                     AND COALESCE(meta->>'status', '') <> 'started'
-                     AND created_at > COALESCE(
-                       (SELECT MAX(created_at) FROM session_runs WHERE session_id = $3 AND kind IN ('task', 'followup')),
-                       '-infinity'))",
-            )
-            .bind(agent.id)
-            .bind(session.id.to_string())
-            .bind(session.id)
-            .fetch_one(self.store.pool())
-            .await?;
-            if !has_card {
-                self.store
-                    .insert_message(NewMessage {
-                        agent_id: agent.id,
-                        author_kind: "system",
-                        author_user_id: None,
-                        author_agent_id: Some(agent.id),
-                        body: &prompts::plain_dashes(summary),
-                        session_id: main.map(|session| session.id),
-                        run_id: None,
-                        meta: json!({
-                            "kind": "quest",
-                            "title": title,
-                            "status": task_status,
-                            "pr_url": pr_url,
-                            "verdict": verdict_label,
-                            "error": error,
-                            "task_id": task_id,
-                            "session_id": session.id,
-                            "watching": watching,
-                            "pace": wrap.pace,
-                            "timing": wrap.timing,
-                            "cause": diagnosis.as_ref().map(|d| d.cause.as_str()),
-                            "reason": diagnosis.as_ref().map(|d| d.reason.as_str()),
-                            "synthesized": parsed.synthesized,
-                            "outputs": outputs
-                        }),
-                    })
-                    .await?;
-            }
+            self.store
+                .upsert_quest_card(loka_shared::world::QuestCardPatch {
+                    agent_id: agent.id,
+                    task_id,
+                    main_session_id: main.map(|session| session.id),
+                    body: &prompts::plain_dashes(summary),
+                    meta: json!({
+                        "kind": "quest",
+                        "title": title,
+                        "status": task_status,
+                        "pr_url": pr_url,
+                        "verdict": verdict_label,
+                        "error": error,
+                        "task_id": task_id,
+                        "session_id": session.id,
+                        "watching": watching,
+                        "pace": wrap.pace,
+                        "timing": wrap.timing,
+                        "cause": diagnosis.as_ref().map(|d| d.cause.as_str()),
+                        "reason": diagnosis.as_ref().map(|d| d.reason.as_str()),
+                        "synthesized": parsed.synthesized,
+                        "outputs": outputs
+                    }),
+                    record_history: true,
+                })
+                .await?;
         }
         let mut payload = json!({
             "task_id": session.task_id,
@@ -3787,6 +4061,7 @@ impl RunnerCoordinator {
         }
         if self.is_compaction(run_id, kind).await? {
             tracing::warn!(agent = %agent.slug, %error, "Main session compaction failed");
+            self.settle_compaction(agent, session, run_id, CompactionStats { failed: true, ..Default::default() }).await;
             self.store.recover_main_overflow(agent.id, error, true).await?;
             if !self.run_inbox_items(run_id).await?.is_empty() {
                 self.system_note(
@@ -4184,9 +4459,92 @@ impl RunnerCoordinator {
         reply_scope: (Option<Uuid>, Option<Uuid>),
     ) -> Result<Option<Uuid>> {
         let (thread, root) = reply_scope;
-        let AttentionCard { choices, drafts, clarify_request } = card;
+        let AttentionCard {
+            choices,
+            drafts,
+            clarify_request,
+            reply_context,
+            card_title,
+            next,
+            replaces,
+        } = card;
         let clarification = clarify_request.is_some();
-        let text = self.store.expand_message_links(&prompts::plain_dashes(text), agent.id).await;
+        let raw_body = if drafts.is_empty() {
+            match reply_context.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(reply_prose) => {
+                    let clean_reply = prompts::plain_dashes(reply_prose);
+                    let clean_ask = prompts::plain_dashes(text.trim());
+                    if clean_ask.is_empty() || clean_reply.contains(&clean_ask) {
+                        clean_reply
+                    } else {
+                        format!("{clean_reply}\n\n{clean_ask}")
+                    }
+                }
+                None => prompts::plain_dashes(text),
+            }
+        } else {
+            prompts::plain_dashes(text)
+        };
+        let text = self.store.expand_message_links(&raw_body, agent.id).await;
+        let expanded_reply_context = match reply_context.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ctx) => Some(self.store.expand_message_links(&prompts::plain_dashes(ctx), agent.id).await),
+            None => None,
+        };
+        let card_state = if drafts.is_empty() {
+            loka_shared::world::CardState::for_ask(&choices, clarification)
+        } else {
+            let summary_items: Vec<loka_shared::world::DraftStepSpec<'_>> = drafts
+                .iter()
+                .map(|d| (d.to.as_deref(), d.subject.as_deref(), d.path.as_deref(), d.pr.as_deref()))
+                .collect();
+            loka_shared::world::CardState::for_drafts(&summary_items)
+        };
+        let mut meta = if drafts.is_empty() {
+            let mut m = json!({
+                "kind": "ask",
+                "choices": choices.clone(),
+                "card_state": card_state,
+            });
+            if let Some(origin) = clarify_request.as_ref() {
+                m["clarify_request"] = origin.clone();
+            }
+            m
+        } else {
+            json!({
+                "kind": "ask",
+                "choices": [],
+                "drafts": drafts,
+                "card_state": card_state,
+            })
+        };
+        if let Some(ctx) = expanded_reply_context {
+            meta["reply_context"] = json!(ctx);
+        }
+        if let Some(title) = card_title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if drafts.is_empty() {
+                meta["ask_prompt"] = json!(title);
+            } else {
+                meta["draft_title"] = json!(title);
+            }
+        }
+        if let Some(thread_user) = thread {
+            meta["thread_user_id"] = json!(thread_user);
+        }
+        meta = prompts::with_next(meta, &next);
+        if !clarification {
+            if let Some(target_ref) = replaces.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(updated) = self
+                    .store
+                    .supersede_action_message(agent.id, target_ref, thread, &text, meta.clone())
+                    .await?
+                {
+                    self.store
+                        .set_agent_status(agent.id, "waiting", Some(&truncate(&text, 120)))
+                        .await?;
+                    return Ok(Some(updated.id));
+                }
+            }
+        }
         let new_message = NewMessage {
             agent_id: agent.id,
             author_kind: "agent",
@@ -4195,11 +4553,7 @@ impl RunnerCoordinator {
             body: &text,
             session_id: Some(main.id),
             run_id: Some(run_id),
-            meta: if drafts.is_empty() {
-                json!({ "kind": "ask", "choices": choices.clone(), "clarify_request": clarify_request })
-            } else {
-                json!({ "kind": "ask", "choices": [], "drafts": drafts })
-            },
+            meta,
         };
         if clarification {
             let outcome = self
@@ -4339,7 +4693,7 @@ impl RunnerCoordinator {
         repo: Option<&str>,
         prompt: &str,
         skills: &[RunnerSkill],
-        instructions_sent: bool,
+        rules_included: bool,
     ) -> (usize, usize, usize) {
         let skills_bytes: usize = skills.iter().map(|s| s.name.len() + s.description.len() + 64).sum();
         if kind == "turn" {
@@ -4348,19 +4702,24 @@ impl RunnerCoordinator {
                 async { Ok::<_, anyhow::Error>(self.store.teams_of_agent(agent.id).await.unwrap_or_default()) },
                 self.store.agent_before_big_work(agent),
             ) else {
-                return (0, 0, if instructions_sent { skills_bytes } else { 0 });
+                return (0, 0, skills_bytes);
             };
             let team_ids: Vec<Uuid> = teams.iter().map(|t| t.team.id).collect();
             let team_names: Vec<&str> = teams.iter().map(|t| t.team.name.as_str()).collect();
             let domains = loka_shared::world::active_rule_domains(&agent.tags, &agent.slug, &team_names, None);
-            let main_rules = loka_shared::world::rules_for_main(rules, agent.id, &team_ids);
-            let (rules, other_domains) = loka_shared::world::split_domain_rules(main_rules, &domains);
-            let care = loka_shared::care::level(&loka_shared::world::without_repo_rules(&rules)).before_big_work(before_big_work);
-            let (shared_bd, targeted_bd) = prompts::split_main_rules_with_domains(&rules, &other_domains, &self.owner_name);
-            let rules_bytes = shared_bd.rules_bytes
-                + if instructions_sent { targeted_bd.rules_bytes + prompts::before_big_work(care).len() } else { 0 };
-            let approvals_bytes = shared_bd.approvals_bytes + if instructions_sent { targeted_bd.approvals_bytes } else { 0 };
-            let notes_skills = if instructions_sent { skills_bytes + prompts::teams(&teams, agent.id, "talk").len() } else { 0 };
+            let place = loka_shared::world::RulePlace {
+                agent: agent.id,
+                teams: &team_ids,
+                repo: None,
+                kind: Some("talk"),
+                domains: &domains,
+            };
+            let split = prompts::split_rules_for_place(rules, &place);
+            let care = loka_shared::care::level(&split.matching).before_big_work(before_big_work);
+            let (shared_bd, targeted_bd) = prompts::split_main_rules_with_domains(&split.matching, &split.other_domains, &self.owner_name);
+            let rules_bytes = shared_bd.rules_bytes + targeted_bd.rules_bytes + prompts::before_big_work(care).len();
+            let approvals_bytes = shared_bd.approvals_bytes + targeted_bd.approvals_bytes;
+            let notes_skills = skills_bytes + prompts::teams(&teams, agent.id, "talk").len();
             return (rules_bytes, approvals_bytes, notes_skills);
         }
         if !matches!(kind, "task" | "followup" | "review" | "quick" | "direct") {
@@ -4384,6 +4743,9 @@ impl RunnerCoordinator {
             let bd = prompts::rules_for_quick(&split.matching, &self.owner_name, Some(prompt));
             let index_bytes = prompts::domain_rules_index(&split.other_domains, "talk").len();
             return (bd.rules_bytes + index_bytes, bd.approvals_bytes, skills_bytes);
+        }
+        if !rules_included {
+            return (0, 0, skills_bytes);
         }
         let bd = prompts::rules_for_work_with_domains(&split.matching, &split.other_approvals, &split.other_domains, &self.owner_name, Some(prompt));
         let notes_skills = skills_bytes + prompts::teams(&teams, agent.id, "work").len();
@@ -5775,6 +6137,110 @@ mod tests {
         let mut coordinator = super::RunnerCoordinator::new(db, store.clone());
         coordinator.reviews_enabled = true;
         Ok(Some(Harness { pool, store, coordinator }))
+    }
+
+    #[tokio::test]
+    async fn stopping_a_reply_keeps_what_was_read_and_leaves_queued_messages_waiting() -> anyhow::Result<()> {
+        use uuid::Uuid;
+        let Some(harness) = harness().await? else {
+            return Ok(());
+        };
+        let (pool, store, coordinator) = (&harness.pool, &harness.store, &harness.coordinator);
+        let tag = Uuid::new_v4().simple().to_string();
+        let owner: Uuid = sqlx::query_scalar("INSERT INTO users (email, name) VALUES ($1, 'Sam') RETURNING id")
+            .bind(format!("stop-{tag}@example.test"))
+            .fetch_one(pool)
+            .await?;
+        let agent_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO agent_profiles (slug, name, cli, model, owner_user_id) VALUES ($1, 'Halt', 'claude', 'sonnet', $2) RETURNING id",
+        )
+        .bind(format!("stop-{tag}"))
+        .bind(owner)
+        .fetch_one(pool)
+        .await?;
+        let main_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO agent_sessions (agent_id, role, backend, model, cli_session_id, status) VALUES ($1, 'main', 'claude', 'sonnet', $2, 'active') RETURNING id",
+        )
+        .bind(agent_id)
+        .bind(format!("main-{tag}"))
+        .fetch_one(pool)
+        .await?;
+        let say = |body: &'static str, status: &'static str| async move {
+            let message: Uuid = sqlx::query_scalar(
+                "INSERT INTO agent_messages (agent_id, author_kind, author_user_id, body, session_id) VALUES ($1, 'user', $2, $3, $4) RETURNING id",
+            )
+            .bind(agent_id)
+            .bind(owner)
+            .bind(body)
+            .bind(main_id)
+            .fetch_one(pool)
+            .await?;
+            let inbox: i64 = sqlx::query_scalar(
+                "INSERT INTO agent_inbox (agent_id, kind, payload, status, attempts) VALUES ($1, 'message', $2, $3, 1) RETURNING id",
+            )
+            .bind(agent_id)
+            .bind(serde_json::json!({ "message_id": message, "author": "Sam", "author_kind": "user", "body": body }))
+            .bind(status)
+            .fetch_one(pool)
+            .await?;
+            anyhow::Ok((message, inbox))
+        };
+        let run = |status: &'static str, prompt: &'static str, inbox: Option<i64>| async move {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO session_runs (session_id, agent_id, kind, status, prompt) VALUES ($1, $2, 'turn', $3, $4) RETURNING id",
+            )
+            .bind(main_id)
+            .bind(agent_id)
+            .bind(status)
+            .bind(prompt)
+            .fetch_one(pool)
+            .await?;
+            if let Some(inbox) = inbox {
+                sqlx::query("INSERT INTO runner_run_inbox (run_id, inbox_id) VALUES ($1, $2)").bind(id).bind(inbox).execute(pool).await?;
+            }
+            anyhow::Ok(id)
+        };
+        let inbox_state = |id: i64| async move {
+            anyhow::Ok(sqlx::query_scalar::<_, String>("SELECT status FROM agent_inbox WHERE id = $1").bind(id).fetch_one(pool).await?)
+        };
+
+        let tidying = run("queued", super::prompts::COMPACT_PROMPT, None).await?;
+        let tidying_run = store.get_run(tidying).await?.expect("run");
+        assert!(coordinator.stop_reply(&tidying_run, "Sam").await?.is_none(), "memory tidying is never cut off");
+        sqlx::query("DELETE FROM session_runs WHERE id = $1").bind(tidying).execute(pool).await?;
+
+        let (_, asked) = say("the wrong question", "processing").await?;
+        let (queued_message, queued) = say("the right question", "pending").await?;
+        let first = run("queued", "turn", Some(asked)).await?;
+        assert_eq!(store.live_reply(main_id).await?, Some(first));
+        let first_run = store.get_run(first).await?.expect("run");
+        let note = coordinator.stop_reply(&first_run, "Sam").await?.expect("stopped");
+        assert_eq!(note.author_kind, "system", "nothing was shown, so nothing is put in the agent's mouth");
+        assert_eq!(note.meta["stopped"], true);
+        assert_eq!(inbox_state(asked).await?, "done", "a stopped message is not answered again");
+        assert_eq!(inbox_state(queued).await?, "pending", "a queued message still gets its turn");
+        assert_eq!(store.live_reply(main_id).await?, None);
+        assert!(coordinator.stop_reply(&first_run, "Sam").await?.is_none(), "a second press does nothing");
+
+        sqlx::query("UPDATE session_runs SET output = 'Half an answer' WHERE id = $1").bind(first).execute(pool).await?;
+        let agent = store.get_agent(agent_id).await?.expect("agent");
+        store.extend_stopped_reply(&agent, first, "Half an answer").await?;
+        let turns = store.recently_stopped_turns(main_id).await?;
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].shown.as_deref(), Some("Half an answer"));
+        let told = super::prompts::stopped_turns(&turns);
+        assert!(told.contains("Sam pressed Stop") && told.contains("the wrong question"), "{told}");
+
+        assert!(!store.withdraw_pending_message(agent_id, queued_message, Uuid::new_v4()).await?, "only its author can take it back");
+        assert_eq!(inbox_state(queued).await?, "pending");
+        assert!(store.withdraw_pending_message(agent_id, queued_message, owner).await?);
+        assert!(!store.withdraw_pending_message(agent_id, queued_message, owner).await?);
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_messages WHERE id = $1").bind(queued_message).fetch_one(pool).await?;
+        assert_eq!(left, 0);
+
+        sqlx::query("DELETE FROM agent_profiles WHERE id = $1").bind(agent_id).execute(pool).await?;
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(owner).execute(pool).await?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -7283,6 +7749,7 @@ mod tests {
             published_head: None,
             transcript_span: None,
             verify_result: None,
+            compaction: None,
         };
         coordinator.after_publish(&quest.agent, &session(&harness).await?, &published).await?;
         let (status, error, pr): (String, Option<String>, Option<String>) =
@@ -8298,6 +8765,7 @@ mod tests {
                     published_head: None,
                     transcript_span: None,
                     verify_result: None,
+                    compaction: None,
                 };
                 harness.coordinator.record_sent_context(&lease, &completion).await?;
                 harness.store.set_session_cli_id(main, &format!("cli-{tag}")).await?;
@@ -8307,9 +8775,9 @@ mod tests {
         let rule_text = format!("Sign every reply {tag}.");
 
         let fresh = turn(first_main.id).await?;
-        assert!(fresh.prompt.contains(&rule_text), "a fresh session gets the rules on its first turn: {}", fresh.prompt);
-        assert!(fresh.prompt.starts_with("[rules updated]"), "{}", fresh.prompt);
-        assert!(!fresh.prompt.contains("[instructions updated]"), "the persona is already the system prompt");
+        assert!(fresh.system_prompt.as_deref().is_some_and(|s| s.contains(&rule_text)), "a fresh session gets the rules in its system prompt");
+        assert_eq!(fresh.prompt, "hello", "turn 1 must not emit [rules updated]");
+        assert!(!fresh.prompt.contains("[rules updated]") && !fresh.prompt.contains("[instructions updated]"));
         assert_eq!(fresh.fresh_instructions, None);
         let stored = SentContext::from_value(store.get_session(first_main.id).await?.expect("main").context_sent.as_ref().expect("sent"));
         assert!(stored.hash(INSTRUCTIONS_BLOCK).is_some() && stored.hash(SKILLS_BLOCK).is_some());
@@ -8317,7 +8785,7 @@ mod tests {
         let resumed = turn(first_main.id).await?;
         assert!(!resumed.prompt.contains(&rule_text), "rules already in the session are not sent again");
         assert_eq!(resumed.prompt, "hello");
-        assert!(resumed.fresh_instructions.as_deref().is_some_and(|text| text.contains(&rule_text)), "kept for a runner that must start fresh");
+        assert!(resumed.system_prompt.as_deref().is_some_and(|s| s.contains(&rule_text)), "system prompt carries rules if the runner must start fresh");
         assert_eq!(resumed.context_sent.hash(SKILLS_BLOCK), stored.hash(SKILLS_BLOCK), "the runner learns which catalog it already sent");
 
         store.update_rule(rule.id, owner, loka_shared::orgs::DEFAULT_ORG, false, None, Some(&format!("Sign every reply {tag} with a wave.")), None).await?;
@@ -8326,12 +8794,13 @@ mod tests {
 
         store.forget_sent_context(first_main.id).await?;
         let compacted = turn(first_main.id).await?;
-        assert!(compacted.prompt.contains("with a wave"), "a compacted session gets the rules again");
+        assert!(compacted.prompt.contains("[instructions updated]") && compacted.prompt.contains("with a wave"), "a compacted session gets the rules again");
         assert_eq!(compacted.context_sent.hash(SKILLS_BLOCK), None, "and the skill catalog");
 
         let reset = store.restart_main_session(agent.id, "claude", "sonnet", "").await?;
         let after_reset = turn(reset.id).await?;
-        assert!(after_reset.prompt.contains("with a wave") && !after_reset.prompt.contains("[instructions updated]"), "{}", after_reset.prompt);
+        assert!(after_reset.system_prompt.as_deref().is_some_and(|s| s.contains("with a wave")), "reset session gets rules in system prompt");
+        assert_eq!(after_reset.prompt, "hello", "reset session must not emit [rules updated] or [instructions updated]");
 
         sqlx::query("DELETE FROM agent_profiles WHERE id = $1").bind(agent_id).execute(pool).await?;
         sqlx::query("DELETE FROM world_runners WHERE id = $1").bind(runner).execute(pool).await?;

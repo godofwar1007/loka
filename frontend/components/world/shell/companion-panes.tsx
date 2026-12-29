@@ -247,7 +247,7 @@ export const CompanionPanes = memo(function CompanionPanes({ panel }: { panel: R
               <span
                 key={`tab-hint:${paneHint.seq}`}
                 aria-hidden
-                className="pointer-events-none absolute inset-0 z-10 rounded-[inherit] bg-w-link/18 ring-2 ring-inset ring-w-link shadow-[inset_0_0_10px_rgb(var(--w-link)/0.24)] animate-w-pane-hint motion-reduce:animate-none"
+                className="pointer-events-none absolute inset-0 z-10 rounded-[inherit] bg-w-link/10 ring-1 ring-inset ring-w-link/45 animate-w-pane-hint motion-reduce:animate-none"
               />
             )}
             <span className="flex h-full min-w-0 flex-1 items-center overflow-hidden rounded-[inherit]">
@@ -688,7 +688,7 @@ export const CompanionPanes = memo(function CompanionPanes({ panel }: { panel: R
               key={`hint:${paneHint.seq}`}
               aria-hidden
               className={cn(
-                "pointer-events-none absolute bottom-0 right-0 top-0 z-30 border-[3px] border-w-link bg-w-link/[0.045] shadow-[inset_0_0_0_2px_rgb(var(--w-link)/0.38),inset_0_0_36px_rgb(var(--w-link)/0.22)] animate-w-pane-hint motion-reduce:animate-none max-md:inset-0",
+                "pointer-events-none absolute bottom-0 right-0 top-0 z-30 border-2 border-w-link/45 bg-w-link/[0.025] shadow-[inset_0_0_1.5rem_rgb(var(--w-link)/0.08)] animate-w-pane-hint motion-reduce:animate-none max-md:inset-0",
                 edges.left ? "left-0.5" : "left-0",
                 plain && edges.top && "top-0.5",
                 plain && edges.top && edges.left && "rounded-tl-[0.875rem] max-md:rounded-none",

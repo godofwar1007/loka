@@ -342,6 +342,8 @@ export interface CreateWorldAgent {
   tags?: string[];
   expertise?: string;
   reasoning_effort?: string | null;
+  powers?: string[];
+  revoked_powers?: string[];
 }
 
 
@@ -401,6 +403,7 @@ export interface RuleOfferMeta {
   target: "agent" | "all" | "org";
   agent_id: string;
   agent_name: string;
+  domain?: string | null;
   reason?: string | null;
 }
 
@@ -410,6 +413,7 @@ export interface RuleOfferAnswer {
   body?: string | null;
   scope?: string | null;
   target?: string | null;
+  domain?: string | null;
 }
 
 export interface OutcomeOfferMeta {
@@ -425,6 +429,38 @@ export interface OutcomeOfferAnswer {
   key: string;
 }
 
+export interface QuestCardHistoryEntry {
+  at?: string | null;
+  status?: string | null;
+  summary?: string | null;
+  verdict?: string | null;
+  pr_url?: string | null;
+  error?: string | null;
+}
+
+export type CardStatus = "waiting" | "running" | "failed" | "settled" | "dismissed";
+export type CardStepStatus = "pending" | "running" | "done" | "failed";
+export type CardRisk = "low" | "high";
+
+export interface CardStep {
+  id: string;
+  label: string;
+  service?: string | null;
+  detail?: string | null;
+  status: CardStepStatus;
+  error?: string | null;
+}
+
+export interface CardState {
+  status: CardStatus;
+  steps?: CardStep[];
+  approved_at?: string | null;
+  approved_choice?: string | null;
+  policy_note?: string | null;
+  risk: CardRisk;
+  decline_choice?: string | null;
+}
+
 export interface MessageMeta {
   quote?: { text: string; label?: string; source?: string };
   kind?: "ask" | "quest" | "voice" | "shell" | "reset" | "equip" | "ui" | "rule_offer" | "outcome_offer";
@@ -432,6 +468,9 @@ export interface MessageMeta {
   keys?: string[];
   voice_request?: boolean;
   partial?: boolean;
+  stopped?: boolean;
+  stopped_by?: string;
+  system?: boolean;
   spoken?: boolean;
   choices?: string[];
   clarify_request?: boolean | { request?: string; message_id?: string | number | null; task_id?: string | null };
@@ -453,6 +492,7 @@ export interface MessageMeta {
   session_id?: string;
   watching?: boolean;
   merged?: boolean;
+  history?: QuestCardHistoryEntry[];
   answers?: string;
   answers_question?: string;
   refs?: string[];
@@ -479,6 +519,8 @@ export interface MessageMeta {
   memory?: { line: string };
   memory_answered?: "kept" | "skipped";
   failed?: boolean;
+  failure?: string | null;
+  resets_at?: string | null;
   browser_help?: { task_id: string; session_id: string; site: string; url: string; title?: string };
   host_access?: { task_id: string; session_id: string; command: string; similar?: string | null; repo?: string | null; scopes?: string[] };
   t3_runtime_request?: {
@@ -495,6 +537,24 @@ export interface MessageMeta {
     question_ids?: string[];
     resolved?: boolean;
   };
+  card_state?: CardState | null;
+  reply_context?: string | null;
+  ask_prompt?: string | null;
+  draft_title?: string | null;
+  superseded_at?: string | null;
+  revision?: number | null;
+  apps?: { task_id: string; session_id: string } | null;
+  plan?: { task_id: string; session_id: string } | null;
+  quest_cap?: {
+    task_id: string;
+    kind?: string | null;
+    pace?: string | null;
+    next_step?: string | null;
+    wakes_used?: number | null;
+    max_wakes?: number | null;
+    spend_usd?: number | null;
+    max_spend_usd?: number | null;
+  } | null;
   rule_offer?: RuleOfferMeta;
   rule_offer_answered?: RuleOfferAnswer;
   outcome_offer?: OutcomeOfferMeta;
@@ -1960,6 +2020,18 @@ export const worldApi = {
     });
     if (!res.ok) throw new Error(res.status === 409 ? "That run already finished." : "Could not stop it. Try again.");
   },
+  stopReply: async (agentId: string, target: { run_id?: string; session_id?: string } = {}) => {
+    const res = await fetch(`/api/world/agents/${agentId}/stop`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(target),
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(body?.error ?? "Could not stop the reply. Try again.");
+    }
+    return res.json() as Promise<{ stopped: boolean; message?: AgentMessage | null }>;
+  },
   withdrawRun: async (id: string) => {
     const res = await fetch(`/api/world/runs/${id}/stop`, {
       method: "POST",
@@ -2365,6 +2437,7 @@ export const worldApi = {
     verify_command?: string | null;
   }) => {
     const persistent = Boolean(body.assigned_agent_id && body.persistent);
+    const verifyCommand = body.assigned_agent_id ? body.verify_command?.trim() || undefined : undefined;
     return fetch("/api/tasks", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -2376,11 +2449,11 @@ export const worldApi = {
         assigned_agent_id: body.assigned_agent_id ?? null,
         assignee_user_id: body.assigned_agent_id ? null : (body.assignee_user_id ?? null),
         handoff_note: body.handoff_note?.trim() || undefined,
+        ...(verifyCommand ? { verify_command: verifyCommand } : {}),
         ...(persistent
           ? {
               persistent: true,
               deadline_minutes: body.deadline_minutes ?? 360,
-              verify_command: body.verify_command?.trim() || undefined,
             }
           : {}),
       }),

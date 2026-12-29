@@ -13,7 +13,7 @@ import {
   Lightbulb,
   LockSimple,
   MapTrifold,
-  PaperPlaneRight,
+  ArrowUp,
   Star,
   Trophy,
   X,
@@ -226,7 +226,7 @@ export function NpcTalkSheet({
         >
           <input value={text} onChange={(e) => setText(e.target.value)} placeholder={`Say something to ${npc.name}`} className={INPUT} aria-label={`Message ${npc.name}`} maxLength={2000} />
           <button type="submit" disabled={!text.trim() || Boolean(waiting)} aria-label="Send" className={BTN_PRIMARY}>
-            <PaperPlaneRight size={17} weight="bold" />
+            <ArrowUp size={17} weight="bold" />
           </button>
         </form>
       </div>

@@ -1,6 +1,8 @@
 "use client";
 
 import { useCallback, useSyncExternalStore } from "react";
+import { formatDuration } from "./duration.ts";
+import type { ReplyFailure } from "./reply-outcome";
 import type { AgentMessage, LiveChatSurface, LiveKind, WorldEvent } from "./world";
 
 export type { LiveChatSurface, LiveKind };
@@ -37,6 +39,7 @@ export interface LiveChatDraft {
   thinking: LiveBlock | null;
   streaming: boolean;
   startedAt: string;
+  failure?: ReplyFailure;
 }
 
 export interface LiveChatDraftOptions {
@@ -47,11 +50,14 @@ export interface LiveChatDraftOptions {
 export const MAX_COMPLETED_RUNS = 16;
 const MAX_COMPLETED_THINKING_CHARS = 16_000;
 const MAX_STREAMED_IDS = 128;
+const MAX_THOUGHT_DURATIONS = 256;
 const COMPLETED_TTL_MS = 4000;
 const CONTROL_OPEN = /<!--\s*(?:actions|report|verdict|clarify)\b[\s\S]*?(?:-->|$)/gi;
 
 const runs = new Map<string, LiveRunState>();
 const streamedRunIds = new Set<string>();
+const thoughtDurations = new Map<string, number>();
+const failedReplies = new Map<string, LiveChatDraft>();
 const completedTimers = new Map<string, () => void>();
 const listeners = new Set<() => void>();
 const agentListeners = new Map<string, Set<() => void>>();
@@ -302,6 +308,7 @@ export function applyLiveEvent(ev: WorldEvent): void {
     completedAt: existing?.completedAt ?? null,
   };
 
+  if (nextState.chatSurface === "main" && failedReplies.get(ev.agent_id)?.runId !== ev.run_id) failedReplies.delete(ev.agent_id);
   const affectedAgents = new Set<string>([ev.agent_id]);
   const affectedRuns = new Set<string>([ev.run_id]);
   runs.delete(ev.run_id);
@@ -317,11 +324,27 @@ export function applyLiveEvent(ev: WorldEvent): void {
   emitScoped(affectedAgents, affectedRuns, done);
 }
 
+function rememberThoughtDuration(runId: string, blocks: readonly LiveBlock[]) {
+  const total = blocks.reduce((sum, b) => sum + (b.kind === "thinking" ? (b.durationMs ?? 0) : 0), 0);
+  if (total <= 0) return;
+  thoughtDurations.delete(runId);
+  thoughtDurations.set(runId, total);
+  if (thoughtDurations.size > MAX_THOUGHT_DURATIONS) {
+    const oldest = thoughtDurations.keys().next().value;
+    if (oldest) thoughtDurations.delete(oldest);
+  }
+}
+
+export function thoughtDurationOf(runId: string | null | undefined): number {
+  return runId ? (thoughtDurations.get(runId) ?? 0) : 0;
+}
+
 export function markRunCompleted(runId: string | null | undefined, now = Date.now()): void {
   if (!runId) return;
   const existing = runs.get(runId);
   if (!existing) return;
   if (existing.completedAt !== null) return;
+  rememberThoughtDuration(runId, existing.blocks);
   const nextBlocks = pruneCompletedBlocks(existing.blocks);
   runs.delete(runId);
   runs.set(runId, { ...existing, blocks: nextBlocks, completedAt: now });
@@ -402,11 +425,39 @@ export function clearLiveRun(runId: string | null | undefined): void {
   if (runs.delete(runId)) emitScoped(existing ? [existing.agentId] : [], [runId], true);
 }
 
+export function failLiveReply(agentId: string, runId: string, failure: ReplyFailure, runKind: unknown, now = Date.now()): boolean {
+  const live = runs.get(runId);
+  const main = live ? live.chatSurface === "main" : runKind === "turn";
+  clearLiveRun(runId);
+  if (!main) return false;
+  const shown = live ? draftOf(live) : null;
+  const ended = shown?.thinking && !shown.thinking.done ? { ...shown.thinking, done: true, durationMs: shown.thinking.startedAtMs > 0 ? Math.max(0, now - shown.thinking.startedAtMs) : null } : (shown?.thinking ?? null);
+  failedReplies.set(agentId, { runId, text: shown?.text ?? "", thinking: ended, streaming: false, startedAt: live?.startedAt ?? new Date(now).toISOString(), failure });
+  emitScoped([agentId], [runId], true);
+  return true;
+}
+
+export function clearFailedReply(agentId: string | null | undefined): void {
+  if (agentId && failedReplies.delete(agentId)) emitScoped([agentId], [], true);
+}
+
+export function getFailedReply(agentId: string): LiveChatDraft | null {
+  return failedReplies.get(agentId) ?? null;
+}
+
+export function useFailedReply(agentId: string): LiveChatDraft | null {
+  const subscribe = useCallback((listener: () => void) => (agentId ? subscribeLiveAgent(agentId, listener) : () => {}), [agentId]);
+  const getSnapshot = useCallback(() => getFailedReply(agentId), [agentId]);
+  return useSyncExternalStore(subscribe, getSnapshot, () => null);
+}
+
 export function resetLiveStore(): void {
   for (const cancel of completedTimers.values()) cancel();
   completedTimers.clear();
   runs.clear();
   streamedRunIds.clear();
+  thoughtDurations.clear();
+  failedReplies.clear();
   emitAll();
 }
 export function wasRunStreamed(runId: string | null | undefined): boolean {
@@ -447,7 +498,10 @@ export function getLiveChatDraft(
     }
     if (!picked || state.updatedAt >= picked.updatedAt) picked = state;
   }
-  if (!picked) return null;
+  return picked ? draftOf(picked) : null;
+}
+
+function draftOf(picked: LiveRunState): LiveChatDraft | null {
   const textParts = picked.blocks
     .filter((b) => b.kind === "text")
     .map((b) => stripControlBlocks(b.text))
@@ -473,8 +527,7 @@ export function stableMessageKey(
 
 export function formatThoughtDuration(block: Pick<LiveBlock, "durationMs">): string {
   if (block.durationMs === null || block.durationMs < 1000) return "Thought for a moment";
-  const seconds = Math.max(1, Math.round(block.durationMs / 1000));
-  return `Thought for ${seconds}s`;
+  return `Thought for ${formatDuration(Math.round(block.durationMs / 1000))}`;
 }
 
 export function useLiveRun(runId: string | null | undefined): LiveRunState | null {

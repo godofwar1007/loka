@@ -174,7 +174,6 @@ export function useSurfaceRenderers() {
     callAboutWorkspace,
     openTabHere,
     closeCompanionTab,
-    closeCompanionTabs,
     openChatBeside,
     openTerminalTab,
     openWebBeside,
@@ -221,7 +220,7 @@ export function useSurfaceRenderers() {
     pushToast,
   } = data;
 
-  const { companion, companionRef, changeCompanion, setCenterHosted, savedSplits, writeSplits, tabLibrary, webStarts, setWebStarts, webUrlsRef, patchPresentations, titleReporter, canCloseTab, canCloseAllTabs, tabShellsFor, animateTabsOut } = companionStore;
+  const { companion, companionRef, changeCompanion, setCenterHosted, savedSplits, writeSplits, tabLibrary, webStarts, setWebStarts, webUrlsRef, patchPresentations, titleReporter, canCloseTab, canCloseAllTabs, closeTabSet, tabShellsFor, animateTabsOut } = companionStore;
   const paneSelections = useRef(new Map<string, { id: string; collection: "reports" }>());
   const paneSelection = (id: string) => {
     const known = paneSelections.current.get(id);
@@ -317,7 +316,7 @@ export function useSurfaceRenderers() {
         nav.closeWindow(companionHost);
         return;
       }
-      animateTabsOut(tabShellsFor(keys), () => closeCompanionTabs(keys));
+      closeTabSet(keys);
     };
     if (keys.length === 1) return shut();
     companionStore.setConfirmRequest({
@@ -1132,6 +1131,7 @@ export function useSurfaceRenderers() {
           agents={agents.filter((a) => a.owner_user_id === me?.id)}
           visible={tabShown(companion, "browser") && !nav.paletteOpen && !nav.benchOver && !companionStore.dockMenu && !companionStore.newTabAt && !companionStore.draggingTab && !companionStore.sourceMenu && !companionStore.tabList}
           startUrl={nav.browserUrl}
+          onStartConsumed={() => nav.setBrowserUrl(null)}
           onSplit={openWebBeside}
           onWatch={watchAgentBrowser}
           onClose={() => closeCompanionTab(tab.key)}

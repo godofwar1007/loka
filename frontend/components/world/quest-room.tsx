@@ -72,6 +72,7 @@ import {
   type QuestSendSnapshot,
 } from "@/lib/quest-room-state";
 import { questAwaitsPlan, questEventTaskId, questNeedsYou, sessionAwaitsPlan } from "@/lib/quest-status";
+import { withTaskVerifyCommand } from "@/lib/report-checks";
 import { confirmAction } from "./confirm-dialog";
 import { ReasoningInspector, ReasoningModelSwitch, ReasoningSummaryControl } from "./reasoning-inspector";
 import { useTabTitle } from "./tab-title";
@@ -122,7 +123,7 @@ function TaskSpendSummary({
             setOpen(true);
           }}
           onMouseLeave={scheduleClose}
-          className="inline-flex max-w-full items-center gap-1.5 rounded-lg border-2 border-w-sky/45 bg-w-sky/10 px-2 py-1 font-mono text-w-xs tabular-nums text-w-text shadow-[0_1px_0_rgb(var(--w-ink)/0.14)] hover:border-w-sky/70 hover:bg-w-sky/15 hover:text-w-strong active:translate-y-px active:shadow-none"
+          className="inline-flex max-w-full items-center gap-1.5 rounded-lg border-2 border-w-sky/45 bg-w-sky/10 px-2 py-1 text-w-xs tabular-nums text-w-text shadow-[0_1px_0_rgb(var(--w-ink)/0.14)] hover:border-w-sky/70 hover:bg-w-sky/15 hover:text-w-strong active:translate-y-px active:shadow-none"
         >
           {costLabel && <span className="font-semibold text-w-strong">{costLabel}</span>}
           {costLabel && tokenLabel && <span aria-hidden className="text-w-faint">·</span>}
@@ -149,25 +150,25 @@ function TaskSpendSummary({
             {costLabel && (
               <div className="flex items-center justify-between gap-2">
                 <dt className="text-w-muted">Cost so far</dt>
-                <dd className="font-mono font-semibold tabular-nums text-w-strong">{costLabel}</dd>
+                <dd className="font-semibold tabular-nums text-w-strong">{costLabel}</dd>
               </div>
             )}
             {tokens > 0 && (
               <div className="flex items-center justify-between gap-2">
                 <dt className="text-w-muted">Total tokens</dt>
-                <dd className="font-mono tabular-nums text-w-text">{compactNumber(tokens)}</dd>
+                <dd className="tabular-nums text-w-text">{compactNumber(tokens)}</dd>
               </div>
             )}
             {cachePct !== null && (
               <div className="flex items-center justify-between gap-2">
                 <dt className="text-w-muted">Cache hit</dt>
-                <dd className="font-mono tabular-nums text-w-ok">{cachePct}%</dd>
+                <dd className="tabular-nums text-w-ok">{cachePct}%</dd>
               </div>
             )}
             {runCount > 0 && (
               <div className="flex items-center justify-between gap-2">
                 <dt className="text-w-muted">Runs</dt>
-                <dd className="font-mono tabular-nums text-w-text">{runCount}</dd>
+                <dd className="tabular-nums text-w-text">{runCount}</dd>
               </div>
             )}
           </dl>
@@ -540,7 +541,8 @@ function deliveredCompletionEvents(messages: AgentMessage[], events: WorldEvent[
       const report = payload.report as Record<string, unknown>;
       const eventSessionId = event.session_id || str(payload.session_id);
       if (message.meta?.session_id !== eventSessionId || message.body !== plainDashes(str(report.summary))) return [];
-      return [{ messageId: message.id, eventSeq: event.seq, distance: Math.abs(Date.parse(message.created_at) - Date.parse(event.created_at)) }];
+      const messageAt = message.edited_at && message.edited_at > message.created_at ? message.edited_at : message.created_at;
+      return [{ messageId: message.id, eventSeq: event.seq, distance: Math.abs(Date.parse(messageAt) - Date.parse(event.created_at)) }];
     }),
   ).sort((a, b) => a.distance - b.distance || a.eventSeq - b.eventSeq || a.messageId.localeCompare(b.messageId));
   const matchedMessages = new Set<string>();
@@ -568,8 +570,8 @@ function eventCards(e: WorldEvent, deliveredSummary = false): { kind: string; da
 function span(from: number, to: number): string {
   const secs = Math.max(0, Math.round((to - from) / 1000));
   if (secs < 60) return `${secs}s`;
-  if (secs < 3600) return `${Math.round(secs / 60)}m`;
-  return `${Math.floor(secs / 3600)}h ${Math.round((secs % 3600) / 60)}m`;
+  if (secs < 3600) return `${Math.floor(secs / 60)}m`;
+  return `${Math.floor(secs / 3600)}h ${Math.floor((secs % 3600) / 60)}m`;
 }
 
 function duration(run: SessionRun): string {
@@ -844,7 +846,7 @@ function RunCard({
                 <span>{live ? <Shimmer>{statusText}</Shimmer> : statusText}</span>
               </span>
               {(runDurationText || usage) && (
-                <span className="inline-flex items-center gap-1.5 rounded-[0.3125rem] border border-w-line/80 bg-w-field/70 px-1.5 py-0.5 font-mono text-w-2xs tabular-nums text-w-muted">
+                <span className="inline-flex items-center gap-1.5 rounded-[0.3125rem] border border-w-line/80 bg-w-field/70 px-1.5 py-0.5 text-w-2xs tabular-nums text-w-muted">
                   {runDurationText && (
                     <span className="inline-flex items-center gap-1">
                       <Clock size={10} weight="bold" aria-hidden className="text-w-faint" />
@@ -2104,7 +2106,7 @@ export function QuestRoom({
       current = false;
     };
   }, [taskId]);
-  const outputCards = useMemo(() => events.flatMap((event) => eventCards(event).map((card, index) => ({ ...card, key: `${event.seq}:${index}` }))), [events]);
+  const outputCards = useMemo(() => events.flatMap((event) => eventCards(event).map((card, index) => ({ ...withTaskVerifyCommand(card, task?.verify_command), key: `${event.seq}:${index}` }))), [events, task?.verify_command]);
   const hasReportSummary = outputCards.some((card) => card.kind === "report" && str(card.data?.summary));
   const showResultFallback = Boolean(task?.result_content && !hasReportSummary);
   const changeEvents = useMemo(() => events.filter((event) => isGithubEvent(event.type) || event.type === "task.merged" || event.type === "task.ci_failed" || event.type === "task.review_feedback"), [events]);
@@ -2201,7 +2203,7 @@ export function QuestRoom({
           const e = entry.event;
           const eventAgent = e.agent_id ? byId.get(e.agent_id) : undefined;
           const who = eventAgent?.name || "Someone";
-          const cards = eventCards(e, entry.deliveredSummary);
+          const cards = eventCards(e, entry.deliveredSummary).map((card) => withTaskVerifyCommand(card, task?.verify_command));
           const pendingCard = timelineDecisionCard(e);
           const pendingThread = pendingCard ? board.all.find((t) => t.card?.id === pendingCard.id) ?? null : null;
           const canAnswerEvent = Boolean(
@@ -2513,6 +2515,16 @@ export function QuestRoom({
               <dd className="text-w-text">{paceLabel(task.pace)}</dd>
             </div>
           )}
+          {task.verify_command?.trim() && (
+            <div className="flex items-center justify-between gap-3">
+              <dt className="shrink-0 text-w-muted">Verify</dt>
+              <dd className="min-w-0">
+                <code className="block truncate rounded-md bg-w-field/70 px-1.5 py-0.5 font-mono text-w-2xs text-w-strong" title={task.verify_command}>
+                  {task.verify_command}
+                </code>
+              </dd>
+            </div>
+          )}
           {main && (
             <div className="flex items-center justify-between gap-3 pt-0.5">
               <dt className="shrink-0 text-w-muted">Context</dt>
@@ -2706,7 +2718,7 @@ export function QuestRoom({
         >
           <view.icon size={13} weight="duotone" className={view.tone} />
           <span className={roomView === view.value && narrowTab === "room" ? undefined : "sr-only @md/room:not-sr-only"}>{view.label}</span>
-          {!!view.count && <span className="font-mono text-w-3xs tabular-nums text-w-faint">{view.count}</span>}
+          {!!view.count && <span className="text-w-3xs tabular-nums text-w-faint">{view.count}</span>}
         </button>
       ))}
     </div>

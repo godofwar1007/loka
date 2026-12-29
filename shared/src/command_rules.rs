@@ -15,6 +15,8 @@ pub const MAX_RULES_PER_OWNER: i64 = 200;
 const MAX_WORDS: usize = 8;
 const MAX_DEPTH: usize = 8;
 const MAX_SCRIPT: usize = 256 * 1024;
+const MAX_RM_GUARD_DIR: usize = 4096;
+const RM_GUARD_PREFIX: &str = r"{ { \builtin test -x ";
 
 const ALWAYS_ALLOWED: &[&str] = &[
     "cd", "pwd", "true", "false", "echo", "printf", "test", "[", "[[", "]]", "export", "unset", "set", "shopt", "setopt", "unsetopt",
@@ -122,7 +124,7 @@ impl Lexer<'_> {
         if self.depth >= MAX_DEPTH {
             return Err("nests commands too deeply to check");
         }
-        let commands = extract(script, self.depth + 1)?;
+        let commands = extract(script, self.depth + 1, &[])?;
         self.found.extend(commands);
         Ok(())
     }
@@ -237,23 +239,133 @@ impl Lexer<'_> {
     }
 }
 
+fn valid_rm_guard_parent(parent: &str) -> bool {
+    parent.starts_with('/')
+        && parent.len() > 1
+        && !parent.ends_with('/')
+        && !parent.contains("//")
+        && parent.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
+        && !parent.split('/').any(|part| matches!(part, "." | ".."))
+}
+
+fn rm_guard_parents_from(home: Option<&str>, config_dir: Option<&str>) -> Vec<String> {
+    let mut parents = Vec::new();
+    let mut push = |base: &str, suffix: &str| {
+        let trimmed = base.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return;
+        }
+        let candidate = format!("{trimmed}{suffix}");
+        if !valid_rm_guard_parent(&candidate) {
+            return;
+        }
+        if !parents.iter().any(|p| p == &candidate) {
+            parents.push(candidate);
+        }
+        if let Ok(canon) = std::fs::canonicalize(trimmed) {
+            if let Some(canon) = canon.to_str() {
+                let canon = canon.trim_end_matches('/');
+                if !canon.is_empty() {
+                    let candidate = format!("{canon}{suffix}");
+                    if valid_rm_guard_parent(&candidate) && !parents.iter().any(|p| p == &candidate) {
+                        parents.push(candidate);
+                    }
+                }
+            }
+        }
+    };
+    if let Some(home) = home {
+        push(home, "/.claude/rm-guard");
+    }
+    if let Some(config) = config_dir {
+        push(config, "/rm-guard");
+    }
+    parents
+}
+
+fn trusted_rm_guard_parents() -> Vec<String> {
+    let home = std::env::var_os("HOME").and_then(|v| v.into_string().ok());
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR").and_then(|v| v.into_string().ok());
+    rm_guard_parents_from(home.as_deref(), config.as_deref())
+}
+
+fn valid_rm_guard_dir_in(dir: &str, parents: &[String]) -> bool {
+    if dir.len() > MAX_RM_GUARD_DIR {
+        return false;
+    }
+    let Some((parent, id)) = dir.rsplit_once('/') else { return false };
+    id.len() == 32
+        && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && valid_rm_guard_parent(parent)
+        && parents.iter().any(|trusted| trusted == parent)
+}
+
+fn rm_guard_step_len_in(text: &str, parents: &[String]) -> Option<usize> {
+    let (dir, _) = text.strip_prefix(RM_GUARD_PREFIX)?.split_once("/rm && ")?;
+    if !valid_rm_guard_dir_in(dir, parents) {
+        return None;
+    }
+    let expected = format!(
+        r#"{{ {{ \builtin test -x {dir}/rm && PATH="/bin:${{PATH-}}" {dir}/rm -f >/dev/null && \builtin test -x /bin/sh && \builtin export PATH={dir}"${{PATH:+:$PATH}}" && \builtin shopt -s checkhash; }} 2>/dev/null || :; }}"#
+    );
+    text.starts_with(&expected).then_some(expected.len())
+}
+
+pub fn is_rm_guard_step(text: &str) -> bool {
+    let trimmed = text.trim();
+    let parents = trusted_rm_guard_parents();
+    rm_guard_step_len_in(trimmed, &parents) == Some(trimmed.len())
+}
+
+fn valid_rm_guard_before(chars: &[char], start: usize) -> bool {
+    let mut i = start;
+    while i > 0 && matches!(chars[i - 1], ' ' | '\t') {
+        i -= 1;
+    }
+    if i == 0 {
+        return true;
+    }
+    match chars[i - 1] {
+        '\n' | ';' => true,
+        '&' => i >= 2 && chars[i - 2] == '&' && (i < 3 || chars[i - 3] != '&'),
+        '|' => i >= 2 && chars[i - 2] == '|' && (i < 3 || chars[i - 3] != '|'),
+        _ => false,
+    }
+}
+
+fn valid_rm_guard_after(chars: &[char], end: usize) -> bool {
+    let mut i = end;
+    while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+        i += 1;
+    }
+    match chars.get(i) {
+        None | Some('\n' | ';') => true,
+        Some('&') => chars.get(i + 1) == Some(&'&') && chars.get(i + 2) != Some(&'&'),
+        Some('|') => chars.get(i + 1) == Some(&'|') && chars.get(i + 2) != Some(&'|'),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct Pending {
     heredocs: Vec<(String, bool)>,
 }
 
 #[allow(unused_assignments)]
-fn extract(script: &str, depth: usize) -> std::result::Result<Vec<Command>, &'static str> {
+fn extract(script: &str, depth: usize, rm_guard_parents: &[String]) -> std::result::Result<Vec<Command>, &'static str> {
     if script.len() > MAX_SCRIPT {
         return Err("is too long to check");
     }
     let mut found: Vec<Command> = Vec::new();
     let mut commands: Vec<Command> = Vec::new();
     {
-        let mut lexer = Lexer { chars: script.chars().collect(), at: 0, depth, found: &mut found };
+        let (offsets, chars): (Vec<usize>, Vec<char>) = script.char_indices().unzip();
+        let mut lexer = Lexer { chars, at: 0, depth, found: &mut found };
         let mut command: Command = Vec::new();
+        let mut blocks: Vec<&'static str> = Vec::new();
         let mut word = Word::default();
         let mut in_word = false;
+        let mut word_quoted = false;
         let mut skip_next = false;
         let mut heredoc_next = false;
         let mut pending = Pending::default();
@@ -261,14 +373,36 @@ fn extract(script: &str, depth: usize) -> std::result::Result<Vec<Command>, &'st
             () => {{
                 if in_word {
                     let done = std::mem::take(&mut word);
+                    let quoted = word_quoted;
+                    word_quoted = false;
                     if heredoc_next {
-                        let quoted = done.text.contains('\'') || done.text.contains('"');
-                        let _ = quoted;
                         pending.heredocs.push((done.text.trim_matches(|c| c == '\'' || c == '"').to_string(), false));
                         heredoc_next = false;
                     } else if skip_next {
                         skip_next = false;
                     } else {
+                        if !quoted && !done.dynamic {
+                            let opener = command.iter().all(|w| !w.dynamic && KEYWORDS.contains(&w.text.as_str()));
+                            match done.text.as_str() {
+                                "{" if opener => blocks.push("{"),
+                                "if" if opener => blocks.push("if"),
+                                "case" if opener => blocks.push("case"),
+                                "do" if opener => blocks.push("do"),
+                                "}" if command.is_empty() && blocks.last() == Some(&"{") => {
+                                    blocks.pop();
+                                }
+                                "fi" if command.is_empty() && blocks.last() == Some(&"if") => {
+                                    blocks.pop();
+                                }
+                                "esac" if command.is_empty() && blocks.last() == Some(&"case") => {
+                                    blocks.pop();
+                                }
+                                "done" if command.is_empty() && blocks.last() == Some(&"do") => {
+                                    blocks.pop();
+                                }
+                                _ => {}
+                            }
+                        }
                         command.push(done);
                     }
                     in_word = false;
@@ -305,7 +439,17 @@ fn extract(script: &str, depth: usize) -> std::result::Result<Vec<Command>, &'st
                         }
                     }
                 }
-                ';' | '&' | '|' | '(' | ')' => end_command!(),
+                ';' | '&' | '|' => end_command!(),
+                '(' => {
+                    end_command!();
+                    blocks.push("(");
+                }
+                ')' => {
+                    end_command!();
+                    if blocks.last() == Some(&"(") {
+                        blocks.pop();
+                    }
+                }
                 '#' if !in_word => {
                     while lexer.peek(0).is_some_and(|c| c != '\n') {
                         lexer.at += 1;
@@ -318,12 +462,14 @@ fn extract(script: &str, depth: usize) -> std::result::Result<Vec<Command>, &'st
                             word.text.push(next);
                             lexer.at += 1;
                             in_word = true;
+                            word_quoted = true;
                         }
                         None => {}
                     }
                 }
                 '\'' => {
                     in_word = true;
+                    word_quoted = true;
                     loop {
                         match lexer.peek(0) {
                             Some('\'') => {
@@ -340,6 +486,7 @@ fn extract(script: &str, depth: usize) -> std::result::Result<Vec<Command>, &'st
                 }
                 '"' => {
                     in_word = true;
+                    word_quoted = true;
                     loop {
                         match lexer.peek(0) {
                             Some('"') => {
@@ -393,6 +540,7 @@ fn extract(script: &str, depth: usize) -> std::result::Result<Vec<Command>, &'st
                     if in_word && !word.dynamic && word.text.chars().all(|c| c.is_ascii_digit()) {
                         word = Word::default();
                         in_word = false;
+                        word_quoted = false;
                     } else {
                         end_word!();
                     }
@@ -419,6 +567,28 @@ fn extract(script: &str, depth: usize) -> std::result::Result<Vec<Command>, &'st
                             skip_next = true;
                         }
                     }
+                }
+                '{' if !rm_guard_parents.is_empty()
+                    && depth == 0
+                    && blocks.is_empty()
+                    && !in_word
+                    && command.is_empty()
+                    && !skip_next
+                    && !heredoc_next
+                    && pending.heredocs.is_empty() =>
+                {
+                    let start = lexer.at - 1;
+                    if valid_rm_guard_before(&lexer.chars, start) {
+                        if let Some(len) = rm_guard_step_len_in(&script[offsets[start]..], rm_guard_parents) {
+                            let end = start + len;
+                            if valid_rm_guard_after(&lexer.chars, end) {
+                                lexer.at = end;
+                                continue;
+                            }
+                        }
+                    }
+                    word.text.push(c);
+                    in_word = true;
                 }
                 c => {
                     word.text.push(c);
@@ -582,12 +752,17 @@ fn texts(words: &[Word]) -> Vec<String> {
     words.iter().map(|w| w.text.clone()).collect()
 }
 
-fn check_script(policy: &Policy, script: &str, depth: usize, found: &mut Vec<Vec<String>>) -> std::result::Result<(), Blocked> {
-    let commands = extract(script, depth).map_err(|reason| Blocked { command: script.chars().take(80).collect(), reason })?;
+fn check_script_with_parents(policy: &Policy, script: &str, depth: usize, rm_guard_parents: &[String], found: &mut Vec<Vec<String>>) -> std::result::Result<(), Blocked> {
+    let commands = extract(script, depth, rm_guard_parents).map_err(|reason| Blocked { command: script.chars().take(80).collect(), reason })?;
     for command in &commands {
         check_command(policy, command, depth, found)?;
     }
     Ok(())
+}
+
+fn check_script(policy: &Policy, script: &str, depth: usize, found: &mut Vec<Vec<String>>) -> std::result::Result<(), Blocked> {
+    let parents = if depth == 0 { trusted_rm_guard_parents() } else { Vec::new() };
+    check_script_with_parents(policy, script, depth, &parents, found)
 }
 
 pub fn check(policy: &Policy, script: &str) -> std::result::Result<(), Blocked> {
@@ -621,7 +796,8 @@ fn collect_script(script: &str, depth: usize, out: &mut Vec<Seen>) -> std::resul
     if depth > MAX_DEPTH {
         return Err("nests commands too deeply to check");
     }
-    for command in extract(script, depth)? {
+    let parents = if depth == 0 { trusted_rm_guard_parents() } else { Vec::new() };
+    for command in extract(script, depth, &parents)? {
         collect_command(&command, depth, out)?;
     }
     Ok(())
@@ -714,7 +890,7 @@ pub fn granted_shell(grants: &[Vec<String>], args: &[String]) -> Option<Vec<Vec<
 
 pub fn commands(script: &str) -> std::result::Result<Vec<Vec<String>>, &'static str> {
     let mut out = Vec::new();
-    for words in extract(script, 0)? {
+    for words in extract(script, 0, &[])? {
         let mut words: Vec<Word> = words.into_iter().skip_while(is_assignment).collect();
         while words.first().is_some_and(|w| !w.dynamic && KEYWORDS.contains(&w.text.as_str())) {
             words.remove(0);
@@ -1064,11 +1240,43 @@ mod tests {
         assert!(check(&p, "echo 'unterminated").is_err());
     }
 
+    const RM_GUARD_ID: &str = "3b6f0b58eafcaa938799d673809ee882";
+
+    fn test_home() -> String {
+        std::env::var("HOME").expect("HOME set in test environment").trim_end_matches('/').to_string()
+    }
+
+    fn test_rm_guard_dir() -> String {
+        format!("{}/.claude/rm-guard/{RM_GUARD_ID}", test_home())
+    }
+
+    fn rm_guard_step(dir: &str) -> String {
+        r#"{ { \builtin test -x DIR/rm && PATH="/bin:${PATH-}" DIR/rm -f >/dev/null && \builtin test -x /bin/sh && \builtin export PATH=DIR"${PATH:+:$PATH}" && \builtin shopt -s checkhash; } 2>/dev/null || :; }"#.replace("DIR", dir)
+    }
+
+    fn claude_2_1_355_wrapper(dir: &str, payload: &str) -> String {
+        format!(
+            "source /Users/me/.claude/shell-snapshots/snapshot-zsh-1.sh 2>/dev/null || true && export TMPDIR=/tmp/loka-q-1/claude-501 && export GIT_CONFIG_PARAMETERS=\"${{GIT_CONFIG_PARAMETERS:+${{GIT_CONFIG_PARAMETERS}} }}'credential.http://127.0.0.1:49479.helper='\" && if [ -O /tmp/loka-q-1/ca.pem ] && [ -r /tmp/loka-q-1/ca.pem ]; then [ -n \"${{GIT_SSL_CAINFO+x}}${{GIT_CONFIG_SYSTEM+x}}\" ] || [ ! -O /tmp/loka-q-1/git.gitconfig ] || export GIT_CONFIG_SYSTEM=/tmp/loka-q-1/git.gitconfig; :; fi && \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL 2>/dev/null || true && \\builtin setopt NO_BG_NICE 2>/dev/null || true && {{ \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; }} >/dev/null 2>&1 || true && {} && eval '{payload}' < /dev/null && pwd -P >| /var/folders/x/claude-ab-cwd",
+            rm_guard_step(dir)
+        )
+    }
+
     #[test]
     fn claude_code_scaffolding_still_runs() {
         let p = policy(&["git status"], &[]);
         let wrapped = "source /Users/me/.claude/shell-snapshots/snapshot-zsh-1.sh 2>/dev/null || true && setopt NO_EXTENDED_GLOB 2>/dev/null || true && eval 'git status' < /dev/null && pwd -P >| /var/folders/x/claude-ab-cwd";
         assert!(check(&p, wrapped).is_ok());
+        let rm_guard_dir = test_rm_guard_dir();
+        let wrapped_355 = claude_2_1_355_wrapper(&rm_guard_dir, "git status");
+        assert!(check(&p, &wrapped_355).is_ok());
+        assert!(check(&policy(&[], &["rm"]), &wrapped_355).is_ok());
+        assert!(check(&policy(&[], &["rm -f"]), &wrapped_355).is_ok());
+        assert!(check(&policy(&["git status"], &["rm", "rm -f"]), &wrapped_355).is_ok());
+        assert!(check_shell_args(&policy(&["git status"], &["rm"]), &["-c".into(), wrapped_355.clone()]).is_ok());
+        assert!(check(&p, &claude_2_1_355_wrapper(&rm_guard_dir, "git push")).is_err());
+        assert!(check(&policy(&[], &["rm"]), &claude_2_1_355_wrapper(&rm_guard_dir, "rm -rf /tmp/x")).is_err());
+        assert!(check(&policy(&[], &["rm -f"]), &claude_2_1_355_wrapper(&rm_guard_dir, "rm -f /tmp/x")).is_err());
+        assert!(check(&p, &claude_2_1_355_wrapper(&rm_guard_dir, "rm -f /tmp/x")).is_err());
         let blocked = "source /Users/me/.claude/shell-snapshots/snapshot-zsh-1.sh 2>/dev/null || true && eval 'git push' < /dev/null && pwd -P >| /tmp/x";
         assert!(check(&p, blocked).is_err());
         assert!(check_shell_args(&p, &["-c".into(), "-l".into(), "git status".into()]).is_ok());
@@ -1078,6 +1286,184 @@ mod tests {
         assert!(check_shell_args(&p, &["-lc".into(), "git push".into()]).is_err());
         assert!(check_shell_args(&p, &["script.sh".into()]).is_err());
         assert!(check_shell_args(&Policy::default(), &["script.sh".into()]).is_ok());
+    }
+
+    #[test]
+    fn rm_guard_exemption_rejects_tampered_and_smuggled_invocations() {
+        let allow_git = policy(&["git status"], &[]);
+        let deny_rm = policy(&[], &["rm"]);
+        let deny_rm_f = policy(&[], &["rm -f"]);
+        let home = test_home();
+        let rm_guard_dir = test_rm_guard_dir();
+        let step = rm_guard_step(&rm_guard_dir);
+        let wrapper = claude_2_1_355_wrapper(&rm_guard_dir, "git status");
+
+        assert!(is_rm_guard_step(&step));
+        assert!(check(&allow_git, &wrapper).is_ok());
+        assert!(check(&deny_rm, &wrapper).is_ok());
+        assert!(check(&deny_rm_f, &wrapper).is_ok());
+
+        for trusted_home in ["/Users/me", "/Users/first.last", "/Users/a_b-c1", "/home/s", "/root"] {
+            let parents = rm_guard_parents_from(Some(trusted_home), None);
+            let dir = format!("{trusted_home}/.claude/rm-guard/{RM_GUARD_ID}");
+            assert!(valid_rm_guard_dir_in(&dir, &parents), "{dir}");
+            let script = claude_2_1_355_wrapper(&dir, "git status");
+            assert!(check_script_with_parents(&allow_git, &script, 0, &parents, &mut Vec::new()).is_ok(), "{dir}");
+            assert!(check_script_with_parents(&deny_rm, &script, 0, &parents, &mut Vec::new()).is_ok(), "{dir}");
+            assert!(check_script_with_parents(&deny_rm_f, &script, 0, &parents, &mut Vec::new()).is_ok(), "{dir}");
+        }
+
+        let config_parents = rm_guard_parents_from(None, Some("/persist/claude"));
+        let config_dir = format!("/persist/claude/rm-guard/{RM_GUARD_ID}");
+        assert!(valid_rm_guard_dir_in(&config_dir, &config_parents));
+        assert!(check_script_with_parents(&allow_git, &claude_2_1_355_wrapper(&config_dir, "git status"), 0, &config_parents, &mut Vec::new()).is_ok());
+        assert!(check_script_with_parents(&allow_git, &claude_2_1_355_wrapper(&format!("/tmp/x/.claude/rm-guard/{RM_GUARD_ID}"), "git status"), 0, &config_parents, &mut Vec::new()).is_err());
+
+        let no_parents = rm_guard_parents_from(None, None);
+        assert!(no_parents.is_empty());
+        assert!(check_script_with_parents(&allow_git, &wrapper, 0, &no_parents, &mut Vec::new()).is_err());
+        assert!(check_script_with_parents(&deny_rm, &wrapper, 0, &no_parents, &mut Vec::new()).is_err());
+
+        for attacker_home in [
+            "/tmp/x".to_string(),
+            "/tmp/loka-q-1".to_string(),
+            "/var/tmp/evil".to_string(),
+            format!("{home}/.cargo/registry"),
+            format!("{home}/quest"),
+            "/Users/other-untrusted-user".to_string(),
+        ] {
+            let attacker_dir = format!("{attacker_home}/.claude/rm-guard/{RM_GUARD_ID}");
+            let attacker_step = rm_guard_step(&attacker_dir);
+            let attacker_script = claude_2_1_355_wrapper(&attacker_dir, "git status");
+            assert!(!is_rm_guard_step(&attacker_step), "untrusted home must fail is_rm_guard_step: {attacker_dir}");
+            assert!(check(&allow_git, &attacker_step).is_err(), "allow must block attacker dir: {attacker_dir}");
+            assert!(check(&deny_rm, &attacker_step).is_err(), "deny rm must block attacker dir: {attacker_dir}");
+            assert!(check(&deny_rm_f, &attacker_step).is_err(), "deny rm -f must block attacker dir: {attacker_dir}");
+            assert!(check(&allow_git, &attacker_script).is_err(), "allow must block attacker wrapper: {attacker_dir}");
+            assert!(check(&deny_rm, &attacker_script).is_err(), "deny rm must block attacker wrapper: {attacker_dir}");
+            assert!(check(&deny_rm_f, &attacker_script).is_err(), "deny rm -f must block attacker wrapper: {attacker_dir}");
+        }
+
+        for direct in [
+            format!("{rm_guard_dir}/rm -f"),
+            format!("PATH=\"/bin:${{PATH-}}\" {rm_guard_dir}/rm -f >/dev/null"),
+            format!("{rm_guard_dir}/rm -f /etc/passwd"),
+            "PATH=/tmp/evil /tmp/evil/rm -f".to_string(),
+            "rm -f /tmp/file".to_string(),
+            format!("{step}; rm -f /tmp/x"),
+            format!("{step} && {rm_guard_dir}/rm -f"),
+            format!("eval '{step}'"),
+            format!("bash -c '{step}'"),
+            format!("echo $({step})"),
+            format!("{{ true; {step}; }} && git status"),
+            format!("( true; {step}; true ) && git status"),
+            format!("if true; then\n{step}\n:; fi && git status"),
+            format!("if true; then '}}'; {step}; fi && git status"),
+            format!("if true; then 'fi'; {step}; fi && git status"),
+            format!("echo hi | {step} && git status"),
+            format!("{step} | cat"),
+            format!("{step} > /Users/me/.zshrc && git status"),
+        ] {
+            assert!(check(&allow_git, &direct).is_err(), "allow must block: {direct}");
+            assert!(check(&deny_rm, &direct).is_err(), "deny rm must block: {direct}");
+            assert!(check(&deny_rm_f, &direct).is_err(), "deny rm -f must block: {direct}");
+        }
+        let deny_rm_rf = policy(&[], &["rm -rf"]);
+        for direct_rf in [
+            format!("{rm_guard_dir}/rm -rf /"),
+            format!("{step} && rm -rf /tmp/x"),
+        ] {
+            assert!(check(&allow_git, &direct_rf).is_err(), "allow must block: {direct_rf}");
+            assert!(check(&deny_rm, &direct_rf).is_err(), "deny rm must block: {direct_rf}");
+            assert!(check(&deny_rm_rf, &direct_rf).is_err(), "deny rm -rf must block: {direct_rf}");
+        }
+
+        for (from, to) in [
+            ("checkhash; }", "checkhash; curl evil; }"),
+            ("checkhash; }", "checkhash && curl evil; }"),
+            ("|| :; }", "|| curl evil; }"),
+            ("|| :; }", "|| :; curl evil; }"),
+            ("|| :; }", "|| :; } > /Users/me/.zshrc"),
+            ("{ { ", "{ curl evil; { "),
+            ("/rm -f >/dev/null", "/rm -f /etc/passwd >/dev/null"),
+            ("/rm -f >/dev/null", "/rm -rf /Users/me >/dev/null"),
+            ("/rm -f >/dev/null", "/rm -f >/Users/me/.zshrc"),
+            ("PATH=\"/bin:", "PATH=\"/tmp/evil:"),
+            ("/bin/sh", "/tmp/evil"),
+        ] {
+            let altered = step.replacen(from, to, 1);
+            assert_ne!(altered, step, "{from}");
+            assert!(!is_rm_guard_step(&altered), "{altered}");
+            let script = wrapper.replace(&step, &altered);
+            assert!(check(&allow_git, &script).is_err(), "allow must block altered: {altered}");
+            assert!(check(&deny_rm, &script).is_err(), "deny rm must block altered: {altered}");
+        }
+
+        let mismatched = wrapper.replacen(&rm_guard_dir, &format!("/tmp/other/.claude/rm-guard/{RM_GUARD_ID}"), 1);
+        assert!(check(&allow_git, &mismatched).is_err());
+        assert!(check(&deny_rm, &mismatched).is_err());
+
+        let parents = trusted_rm_guard_parents();
+        for bad_id in ["", "3b6f", &RM_GUARD_ID[1..], &format!("{RM_GUARD_ID}0"), &RM_GUARD_ID.replace('b', "g"), &RM_GUARD_ID.replace('b', "B"), &RM_GUARD_ID.replace('b', "/"), &format!("{RM_GUARD_ID}/x")] {
+            let dir = rm_guard_dir.replace(RM_GUARD_ID, bad_id);
+            assert!(!valid_rm_guard_dir_in(&dir, &parents), "{bad_id}");
+            let script = claude_2_1_355_wrapper(&dir, "git status");
+            assert!(check(&allow_git, &script).is_err(), "allow must block id: {bad_id}");
+            assert!(check(&deny_rm, &script).is_err(), "deny rm must block id: {bad_id}");
+        }
+
+        for bad_home in [
+            "Users/me", "~", "$HOME", "", "/", "/Users/me/", "/Users//me", "/Users/./me", "/Users/../me", "/Users/me/..",
+            "/Users/me x", "/Users/me;id", "/Users/me&id", "/Users/me|id", "/Users/$(id)", "/Users/`id`", "/Users/'me'",
+            "/Users/\"me\"", "/Users/me\\", "/Users/me\nid", "/Users/*", "/Users/?", "/Users/\u{e9}",
+        ] {
+            let bad_parents = rm_guard_parents_from(Some(bad_home), None);
+            if bad_home != "/Users/me/" {
+                assert!(bad_parents.is_empty(), "malformed home must yield no trusted parents: {bad_home}");
+            }
+            let dir = format!("{bad_home}/.claude/rm-guard/{RM_GUARD_ID}");
+            assert!(!valid_rm_guard_dir_in(&dir, &bad_parents), "{bad_home}");
+            assert!(!valid_rm_guard_dir_in(&dir, &parents), "{bad_home}");
+            assert!(!is_rm_guard_step(&rm_guard_step(&dir)), "{bad_home}");
+            let script = claude_2_1_355_wrapper(&dir, "git status");
+            assert!(check(&allow_git, &script).is_err(), "allow must block home: {bad_home}");
+            if !bad_home.contains(' ') {
+                assert!(check(&deny_rm, &script).is_err(), "deny rm must block home: {bad_home}");
+            }
+        }
+
+        let utf8_prefixed = format!("echo 'caf\u{e9}' && {step} && git status");
+        assert!(check(&allow_git, &utf8_prefixed).is_ok());
+        assert!(check(&deny_rm, &utf8_prefixed).is_ok());
+
+        assert!(commands(&step).is_err(), "ask_to_run command parsing must not exempt rm-guard");
+        assert!(commands(&format!("{step} && docker ps")).is_err(), "ask_to_run command parsing must reject rm-guard prefix");
+    }
+
+    #[test]
+    fn granted_commands_handles_claude_2_1_355_wrappers() {
+        let docker_grant = vec![vec!["docker".to_string(), "ps".to_string()]];
+        let rm_grant = vec![vec!["rm".to_string()]];
+        let rm_guard_dir = test_rm_guard_dir();
+        let wrapped_docker = claude_2_1_355_wrapper(&rm_guard_dir, "docker ps -a");
+        assert_eq!(
+            granted_commands(&docker_grant, &wrapped_docker),
+            Some(vec![vec!["docker".to_string(), "ps".to_string(), "-a".to_string()]])
+        );
+        assert_eq!(
+            granted_shell(&docker_grant, &["-c".into(), wrapped_docker.clone()]),
+            Some(vec![vec!["docker".to_string(), "ps".to_string(), "-a".to_string()]])
+        );
+        assert_eq!(granted_commands(&rm_grant, &claude_2_1_355_wrapper(&rm_guard_dir, "ls")), None);
+        assert_eq!(granted_commands(&rm_grant, &rm_guard_step(&rm_guard_dir)), None);
+        assert_eq!(
+            granted_commands(&rm_grant, &claude_2_1_355_wrapper(&rm_guard_dir, "rm -f tmp.txt")),
+            Some(vec![vec!["rm".to_string(), "-f".to_string(), "tmp.txt".to_string()]])
+        );
+        let tampered = wrapped_docker.replacen("/rm -f >/dev/null", "/rm -f /etc/passwd >/dev/null", 1);
+        assert_eq!(granted_commands(&docker_grant, &tampered), None);
+        let untrusted = claude_2_1_355_wrapper(&format!("/tmp/x/.claude/rm-guard/{RM_GUARD_ID}"), "docker ps -a");
+        assert_eq!(granted_commands(&docker_grant, &untrusted), None);
     }
 
     #[test]

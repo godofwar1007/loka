@@ -733,7 +733,8 @@ export function TerminalPanel({
             closeAll: () => closeAll(homeInventory),
             ask: (plan) => {
               askCount.current += 1;
-              setAsking({ id: askCount.current, plan });
+              const id = askCount.current;
+              setAsking((open) => open ?? { id, plan });
             },
           },
         );

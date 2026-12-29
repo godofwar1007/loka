@@ -397,6 +397,25 @@ pub fn checks_on_record(checks: &[Value]) -> Checks {
     }
 }
 
+pub fn apply_verify_check(checks: Checks, verify_required: bool, verify_passed: Option<bool>) -> Checks {
+    let verify_failed = verify_passed == Some(false) || (verify_required && verify_passed != Some(true));
+    if verify_failed {
+        return match checks {
+            Checks::Failed(mut names) => {
+                if !names.iter().any(|name| name == "verify_command") {
+                    names.push("verify_command".to_string());
+                }
+                Checks::Failed(names)
+            }
+            Checks::Passed | Checks::Missing => Checks::Failed(vec!["verify_command".to_string()]),
+        };
+    }
+    if verify_passed == Some(true) && matches!(checks, Checks::Missing) {
+        return Checks::Passed;
+    }
+    checks
+}
+
 pub fn review_from_verdict(verdict: Option<&str>) -> Review {
     match verdict.map(str::trim) {
         Some("approve") | Some("approved") => Review::Approved,
@@ -415,6 +434,8 @@ pub struct QuestRecord {
     pub published_head: Option<String>,
     pub review_output: Option<Option<String>>,
     pub report_output: Option<String>,
+    pub verify_required: bool,
+    pub verify_passed: Option<bool>,
 }
 
 pub struct NewAction<'a> {
@@ -451,13 +472,13 @@ impl WorldStore {
     }
 
     pub async fn quest_record(&self, task_id: Uuid) -> Result<Option<QuestRecord>> {
-        let row = sqlx::query_as::<_, (Option<String>, Option<String>, Option<i32>, Option<String>, String, Option<String>, Option<DateTime<Utc>>)>(
-            "SELECT repo, pr_url, pr_number, branch, status, published_head, published_head_at FROM agent_tasks WHERE id = $1",
+        let row = sqlx::query_as::<_, (Option<String>, Option<String>, Option<i32>, Option<String>, String, Option<String>, Option<DateTime<Utc>>, Option<String>)>(
+            "SELECT repo, pr_url, pr_number, branch, status, published_head, published_head_at, verify_command FROM agent_tasks WHERE id = $1",
         )
         .bind(task_id)
         .fetch_optional(self.pool())
         .await?;
-        let Some((repo, pr_url, pr_number, branch, status, published_head, published_at)) = row else {
+        let Some((repo, pr_url, pr_number, branch, status, published_head, published_at, verify_command)) = row else {
             return Ok(None);
         };
         let tracked = pr_url
@@ -495,6 +516,23 @@ impl WorldStore {
         .fetch_optional(self.pool())
         .await?
         .flatten();
+        let verify_required = verify_command
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let verify_passed = sqlx::query_scalar::<_, Option<Value>>(
+            "SELECT constraints_status FROM quest_reasoning_state WHERE task_id = $1",
+        )
+        .bind(task_id)
+        .fetch_optional(self.pool())
+        .await?
+        .flatten()
+        .and_then(|val| {
+            crate::persistent_reasoning::parse_constraints(&val)
+                .into_iter()
+                .find(|check| check.name == "verify_command")
+                .map(|check| check.is_pass())
+        });
         Ok(Some(QuestRecord {
             repo,
             pr_number,
@@ -503,6 +541,8 @@ impl WorldStore {
             published_head: published_head.filter(|_| published_at.is_some_and(|at| last_change.is_none_or(|change| at > change))),
             review_output,
             report_output,
+            verify_required,
+            verify_passed,
         }))
     }
 
@@ -1361,5 +1401,33 @@ mod tests {
             .await?;
         assert_eq!(fail_wakes, 1, "quiet_on_success must still wake on failure");
         Ok(())
+    }
+
+    #[test]
+    fn apply_verify_check_fails_closed_when_required_or_failed() {
+        assert_eq!(apply_verify_check(Checks::Passed, false, None), Checks::Passed);
+        assert_eq!(apply_verify_check(Checks::Missing, false, None), Checks::Missing);
+        assert_eq!(
+            apply_verify_check(Checks::Passed, true, None),
+            Checks::Failed(vec!["verify_command".into()])
+        );
+        assert_eq!(
+            apply_verify_check(Checks::Passed, true, Some(false)),
+            Checks::Failed(vec!["verify_command".into()])
+        );
+        assert_eq!(
+            apply_verify_check(Checks::Passed, false, Some(false)),
+            Checks::Failed(vec!["verify_command".into()])
+        );
+        assert_eq!(
+            apply_verify_check(Checks::Failed(vec!["unit tests".into()]), true, Some(false)),
+            Checks::Failed(vec!["unit tests".into(), "verify_command".into()])
+        );
+        assert_eq!(apply_verify_check(Checks::Passed, true, Some(true)), Checks::Passed);
+        assert_eq!(apply_verify_check(Checks::Missing, true, Some(true)), Checks::Passed);
+        assert_eq!(
+            apply_verify_check(Checks::Failed(vec!["unit tests".into()]), true, Some(true)),
+            Checks::Failed(vec!["unit tests".into()])
+        );
     }
 }

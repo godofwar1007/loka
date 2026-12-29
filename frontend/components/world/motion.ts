@@ -122,6 +122,12 @@ export const POPOVER_MOTION = {
   exit: { opacity: 0, transform: "scale(0.97)", transition: POP_OUT },
 };
 
+export const SLOT_ICON_MOTION = {
+  initial: { opacity: 0, transform: "scale(0.5)" },
+  animate: { opacity: 1, transform: "scale(1)", transition: POP_IN },
+  exit: { opacity: 0, transform: "scale(0.5)", transition: POP_OUT },
+};
+
 export const SUBMENU_MOTION = {
   initial: { opacity: 0, transform: "translateX(-4px) scale(0.97)" },
   animate: { opacity: 1, transform: "translateX(0px) scale(1)", transition: POP_IN },
@@ -143,5 +149,4 @@ export const STEP_ENTER: Transition = { duration: 0.3, ease: [0.25, 0.1, 0.35, 1
 export const STEP_EXIT: Transition = { duration: 0.15, ease: [0, 0, 0.58, 1] };
 export const STEP_HEIGHT: Transition = { duration: 0.45, ease: [0.4, 0, 0.1, 1] };
 export const STEP_FADE: Transition = { duration: 0.2, ease: EASE_SNAP };
-export const COUNT_SPRING: Transition = { type: "spring", stiffness: 300, damping: 35 };
 export const PRESS_SPRING: Transition = { type: "spring", stiffness: 550, damping: 30 };

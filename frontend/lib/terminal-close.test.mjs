@@ -19,6 +19,7 @@ import {
   shouldCloseStaleNative,
   nextPresence,
   presenceMounted,
+  terminalOnScreen,
 } from "./terminal-close.ts";
 import { clearClosedShellIds, runningTerminals, savedSummaries } from "./terminal-layout.ts";
 
@@ -239,6 +240,27 @@ test("the game moves the terminal only through the presence reducer and the pane
   assert.match(navStore, /closeTerminal: \(\) => moveTerminal\("cover"\)/);
   assert.doesNotMatch(combined, /terminalDocked|terminalPlace|DockFrame/);
   assert.match(navStore, /terminalFront\) terminalCloser\.current\?\.\("outside"\)/);
+});
+
+test("chats offer the terminal only while it is on screen", () => {
+  assert.equal(terminalOnScreen({ inPane: true, tabsShown: true, front: false }), true);
+  assert.equal(terminalOnScreen({ inPane: false, tabsShown: true, front: true }), false);
+  assert.equal(terminalOnScreen({ inPane: false, tabsShown: false, front: true }), true);
+  assert.equal(terminalOnScreen({ inPane: false, tabsShown: false, front: false }), false);
+  const provider = readFileSync(new URL("../components/world/shell/world-shell-provider.tsx", import.meta.url), "utf8");
+  assert.match(provider, /const terminalVisible = terminalOnScreen\(/);
+});
+
+test("closing the terminal's app tab asks through the panel's closer on every path", () => {
+  const read = (name) => readFileSync(new URL(`../components/world/shell/${name}`, import.meta.url), "utf8");
+  const store = read("companion-store.ts");
+  assert.match(read("world-shell-provider.tsx"), /onRequestTerminalClose: \(\) => \{\s+const request = nav\.terminalCloser\.current;/);
+  assert.match(store, /if \(key === "terminal" && callbacksRef\.current\.onRequestTerminalClose\(\)\) return;/);
+  assert.match(store, /keys\.includes\("terminal"\) && callbacksRef\.current\.onRequestTerminalClose\(\)/);
+  for (const name of ["companion-store.ts", "surface-renderers.tsx", "shell-overlays.tsx"]) {
+    assert.match(read(name), /closeTabSet\(keys\)/);
+    assert.doesNotMatch(read(name), /closeCompanionTabs\(keys\)/);
+  }
 });
 
 test("after a reload the saved layout and the Mac's live shells give the running count", () => {

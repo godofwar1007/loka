@@ -23,10 +23,6 @@ export function approachOptions(approach: string, crew?: { size: number; variant
   return {};
 }
 
-export function elapsed(secs: number): string {
-  return secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${String(secs % 60).padStart(2, "0")}s`;
-}
-
 export function bellWorthy(ev: WorldEvent, me: string | undefined): boolean {
   const p = ev.payload;
   if (p.quiet === true || p.quiet === "true") return false;
@@ -36,6 +32,7 @@ export function bellWorthy(ev: WorldEvent, me: string | undefined): boolean {
     case "message.created":
       return p.author_kind === "agent" && p.author_agent_id == null && p.ask !== true;
     case "channel.message":
+    case "channel.edited":
       return !!me && Array.isArray(p.mentions_users) && (p.mentions_users as unknown[]).includes(me);
     case "todo.nudge":
     case "timer.done":

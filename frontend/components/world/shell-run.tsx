@@ -2,17 +2,13 @@
 
 import { useEffect, useState } from "react";
 import { Check, PaperPlaneTilt, Terminal, X } from "@phosphor-icons/react";
+import { formatDurationMs } from "@/lib/duration";
 import { cn } from "@/lib/utils";
 import { worldApi, type MessageMeta, type ShellRun } from "@/lib/world";
 import { BTN, BTN_SECONDARY_SM, BTN_SM } from "./styles";
 import { Shimmer } from "./work-ui";
 import { ThoughtMatrix } from "./thought-matrix";
 import { CodeCopy, CornerCopy } from "./chat-kit";
-
-function fmtDuration(ms: number): string {
-  if (ms < 1000) return `${ms}ms`;
-  return `${(ms / 1000).toFixed(1)}s`;
-}
 
 function StatusBadge({ meta, run }: { meta: MessageMeta; run: ShellRun | null }) {
   const status = run?.status ?? meta.status;
@@ -38,7 +34,7 @@ function StatusBadge({ meta, run }: { meta: MessageMeta; run: ShellRun | null })
   return (
     <span className={cn("text-w-xs font-semibold", code === 0 ? "text-w-ok" : "text-w-danger")}>
       exit {code}
-      {ms != null ? ` · ${fmtDuration(ms)}` : ""}
+      {ms != null ? ` · ${formatDurationMs(ms)}` : ""}
     </span>
   );
 }

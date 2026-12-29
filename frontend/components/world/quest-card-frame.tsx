@@ -98,7 +98,7 @@ export function QuestCardFrame({
             )}
           </span>
           {progress && (
-            <span className="shrink-0 rounded-[0.3125rem] border border-w-line bg-w-paper/85 px-1.5 py-0.5 font-mono text-w-2xs font-semibold tabular-nums text-w-text2">
+            <span className="shrink-0 rounded-[0.3125rem] border border-w-line bg-w-paper/85 px-1.5 py-0.5 text-w-2xs font-semibold tabular-nums text-w-text2">
               {progress.label}
             </span>
           )}

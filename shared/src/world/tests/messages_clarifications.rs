@@ -1333,3 +1333,428 @@ async fn legacy_delete_settles_clarifications_before_cascading() -> anyhow::Resu
     assert_eq!(store.get_agent(agent).await?.expect("agent").status, "idle");
     Ok(())
 }
+
+#[tokio::test]
+async fn upsert_quest_card_keeps_one_canonical_row_caps_history_and_emits_quiet_edit() -> anyhow::Result<()> {
+    let Some(url) = crate::test_db::url().await? else {
+        return Ok(());
+    };
+    let _db = steer_db().read().await;
+    let pool = PgPoolOptions::new().max_connections(test_connections()).connect(&url).await?;
+    let store = WorldStore::new(pool.clone());
+    let tag = Uuid::new_v4().simple().to_string();
+    let owner: Uuid = sqlx::query_scalar("INSERT INTO users (email) VALUES ($1) RETURNING id")
+        .bind(format!("quest-card-{tag}@example.test"))
+        .fetch_one(&pool)
+        .await?;
+    let agent: Uuid = sqlx::query_scalar(
+        "INSERT INTO agent_profiles (slug, name, cli, model, owner_user_id) VALUES ($1, $2, 'claude', 'sonnet', $3) RETURNING id",
+    )
+    .bind(format!("qc-{tag}"))
+    .bind("QuestCardTester")
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    let main_session: Uuid = sqlx::query_scalar(
+        "INSERT INTO agent_sessions (agent_id, role, backend, model, status) VALUES ($1, 'main', 'claude', 'sonnet', 'active') RETURNING id",
+    )
+    .bind(agent)
+    .fetch_one(&pool)
+    .await?;
+    let task_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO agent_tasks (user_id, title, status, assigned_agent_id, pr_url) VALUES ($1, 'Fix main chat', 'review', $2, 'https://github.com/acme/castle/pull/427') RETURNING id",
+    )
+    .bind(owner)
+    .bind(agent)
+    .fetch_one(&pool)
+    .await?;
+    let task_session: Uuid = sqlx::query_scalar(
+        "INSERT INTO agent_sessions (agent_id, role, backend, model, status, task_id) VALUES ($1, 'task', 'claude', 'sonnet', 'active', $2) RETURNING id",
+    )
+    .bind(agent)
+    .bind(task_id)
+    .fetch_one(&pool)
+    .await?;
+
+    store
+        .post_quest_started(agent, task_id, task_session, "Fix main chat", Some("Initial brief"))
+        .await?;
+    store
+        .post_quest_started(agent, task_id, task_session, "Fix main chat", Some("Resumed brief"))
+        .await?;
+    let first_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM agent_messages WHERE agent_id = $1 AND meta->>'kind' = 'quest' AND meta->>'task_id' = $2",
+    )
+    .bind(agent)
+    .bind(task_id.to_string())
+    .fetch_one(&pool)
+    .await?;
+
+    let mut latest = None;
+    for round in 1..=(crate::world::QUEST_CARD_HISTORY_CAP + 3) {
+        let summary = format!("Round {round} done");
+        let updated = store
+            .upsert_quest_card(crate::world::QuestCardPatch {
+                agent_id: agent,
+                task_id,
+                main_session_id: Some(main_session),
+                body: &summary,
+                meta: serde_json::json!({
+                    "kind": "quest",
+                    "task_id": task_id,
+                    "session_id": task_session,
+                    "title": "Fix main chat",
+                    "status": "done",
+                    "verdict": "approve",
+                    "pr_url": "https://github.com/acme/castle/pull/427",
+                }),
+                record_history: true,
+            })
+            .await?;
+        assert_eq!(updated.id, first_id);
+        assert_eq!(updated.session_role.as_deref(), Some("main"));
+        latest = Some(updated);
+    }
+    let latest = latest.expect("updated quest card");
+
+    let row_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_messages WHERE agent_id = $1 AND meta->>'kind' = 'quest' AND meta->>'task_id' = $2",
+    )
+    .bind(agent)
+    .bind(task_id.to_string())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(row_count, 1);
+    assert!(latest.edited_at.is_some());
+    let history = latest.meta["history"].as_array().expect("history array");
+    assert_eq!(history.len(), crate::world::QUEST_CARD_HISTORY_CAP);
+    assert_eq!(
+        history.last().unwrap()["summary"],
+        format!("Round {} done", crate::world::QUEST_CARD_HISTORY_CAP + 3)
+    );
+
+    let latest_edit: (serde_json::Value,) = sqlx::query_as(
+        "SELECT payload FROM world_events WHERE agent_id = $1 AND type = 'message.edited' ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(agent)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(latest_edit.0["quiet"], serde_json::json!(true));
+    assert_eq!(latest_edit.0["message_id"], serde_json::json!(first_id.to_string()));
+    assert_eq!(
+        latest_edit.0["body"],
+        serde_json::json!(format!("Round {} done", crate::world::QUEST_CARD_HISTORY_CAP + 3))
+    );
+    assert!(latest_edit.0["edited_at"].as_str().is_some());
+    assert_eq!(latest_edit.0["meta"]["status"], serde_json::json!("done"));
+
+    let bell_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM world_notifications WHERE user_id = $1 AND (agent_id = $2 OR message_id = $3 OR ref = $4)",
+    )
+    .bind(owner)
+    .bind(agent)
+    .bind(first_id)
+    .bind(task_id.to_string())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(bell_count, 0);
+
+    let index_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE tablename = 'agent_messages' AND indexname = 'idx_agent_messages_quest_card')",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(index_exists);
+
+    let settled = store
+        .settle_pr(task_id, "https://github.com/acme/castle/pull/427", true)
+        .await?;
+    assert!(settled);
+    let after_merge_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_messages WHERE agent_id = $1 AND meta->>'kind' = 'quest' AND meta->>'task_id' = $2",
+    )
+    .bind(agent)
+    .bind(task_id.to_string())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(after_merge_count, 1);
+    let merged_row: (Uuid, serde_json::Value) = sqlx::query_as(
+        "SELECT id, meta FROM agent_messages WHERE agent_id = $1 AND meta->>'kind' = 'quest' AND meta->>'task_id' = $2",
+    )
+    .bind(agent)
+    .bind(task_id.to_string())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(merged_row.0, first_id);
+    assert_eq!(merged_row.1["merged"], serde_json::json!(true));
+    assert_eq!(merged_row.1["status"], serde_json::json!("done"));
+    assert_eq!(
+        merged_row.1["history"].as_array().expect("history").len(),
+        crate::world::QUEST_CARD_HISTORY_CAP
+    );
+    Ok(())
+}
+
+#[test]
+fn card_state_transitions_and_ref_parsing() {
+    let mut drafts_state = crate::world::CardState::for_drafts(&[
+        (Some("dave@bellwether.io"), Some("Renewal quote"), None, None),
+        (Some("#sales"), None, None, None),
+    ]);
+    assert_eq!(drafts_state.status, crate::world::CardStatus::Waiting);
+    assert_eq!(drafts_state.risk, crate::world::CardRisk::High);
+    assert_eq!(drafts_state.steps.len(), 2);
+    assert_eq!(drafts_state.steps[0].service.as_deref(), Some("email"));
+    assert_eq!(drafts_state.steps[1].service.as_deref(), Some("slack"));
+
+    let now = chrono::Utc::now();
+    drafts_state.apply_settlement("Send all 2 drafts", false, Some("SMTP timeout"), now);
+    assert_eq!(drafts_state.status, crate::world::CardStatus::Failed);
+    assert_eq!(drafts_state.steps[0].status, crate::world::CardStepStatus::Failed);
+    assert_eq!(drafts_state.steps[0].error.as_deref(), Some("SMTP timeout"));
+
+    drafts_state.apply_settlement("Send all 2 drafts", false, None, now);
+    assert_eq!(drafts_state.status, crate::world::CardStatus::Settled);
+    assert!(drafts_state.approved_at.is_some());
+    assert!(drafts_state.steps.iter().all(|s| s.status == crate::world::CardStepStatus::Done && s.error.is_none()));
+
+    let mut ask_state = crate::world::CardState::for_ask(&["Ship now".into(), "Not now".into()], false);
+    assert_eq!(ask_state.risk, crate::world::CardRisk::Low);
+    assert_eq!(ask_state.decline_choice.as_deref(), Some("Not now"));
+    let declined = crate::world::is_decline_choice_for("Not now", Some(&ask_state), None);
+    ask_state.apply_settlement("Not now", declined, None, now);
+    assert_eq!(ask_state.status, crate::world::CardStatus::Dismissed);
+
+    let host_state = crate::world::CardState::for_host_access("rm -rf build", None);
+    assert_eq!(host_state.decline_choice.as_deref(), Some("Deny"));
+    assert!(crate::world::is_decline_choice_for("Deny", Some(&host_state), None));
+    assert!(!crate::world::is_decline_choice_for("Allow once", Some(&host_state), None));
+    assert!(!crate::world::is_decline_choice_for("No problem, allow it", Some(&host_state), None));
+
+    let plan_state = crate::world::CardState::for_plan("Ship Phase 3");
+    assert!(crate::world::is_decline_choice_for("Redirect", Some(&plan_state), None));
+    assert!(!crate::world::is_decline_choice_for("Approve", Some(&plan_state), None));
+
+    let cap_state = crate::world::CardState::for_quest_cap("Ship Phase 3", "limit reached");
+    assert!(crate::world::is_decline_choice_for("Wrap up as is", Some(&cap_state), None));
+    assert!(!crate::world::is_decline_choice_for("Raise cap", Some(&cap_state), None));
+
+    let drafts_meta = serde_json::json!({ "drafts": [{ "to": "dave@bellwether.io", "body": "Hi" }] });
+    assert!(crate::world::is_decline_choice_for(
+        "My decisions on your drafts:\n- Draft 1: skip it, do not send.",
+        Some(&drafts_state),
+        Some(&drafts_meta)
+    ));
+    assert!(!crate::world::is_decline_choice_for(
+        "My decisions on your drafts:\n- Draft 1: approved, send it as written.",
+        Some(&drafts_state),
+        Some(&drafts_meta)
+    ));
+    assert!(!crate::world::is_decline_choice("No problem, ship it"));
+    assert!(crate::world::is_decline_choice("Not now"));
+    assert!(crate::world::is_decline_choice("Skip all"));
+    assert!(!crate::world::is_decline_choice("Allow once"));
+
+    let id = Uuid::new_v4();
+    assert_eq!(crate::world::parse_message_ref(&format!("msg:{id}")), Some(crate::world::MessageRefTarget::Exact(id)));
+    assert_eq!(crate::world::parse_message_ref(&id.to_string()), Some(crate::world::MessageRefTarget::Exact(id)));
+    assert_eq!(
+        crate::world::parse_message_ref("msg:ABCDEF12"),
+        Some(crate::world::MessageRefTarget::Prefix("abcdef12".into()))
+    );
+    assert_eq!(crate::world::parse_message_ref("msg:abc"), None);
+}
+
+#[tokio::test]
+async fn card_state_and_supersede_action_message_db_lifecycle() -> Result<()> {
+    let Some(pool) = crate::test_db::connect().await? else {
+        return Ok(());
+    };
+    let store = WorldStore::new(pool.clone());
+    let owner: Uuid = sqlx::query_scalar("INSERT INTO users (email, name) VALUES ($1, 'Owner') RETURNING id")
+        .bind(format!("card-owner-{}@test", Uuid::new_v4()))
+        .fetch_one(&pool)
+        .await?;
+    let other_user: Uuid = sqlx::query_scalar("INSERT INTO users (email, name) VALUES ($1, 'Other') RETURNING id")
+        .bind(format!("card-other-{}@test", Uuid::new_v4()))
+        .fetch_one(&pool)
+        .await?;
+    let agent: Uuid = sqlx::query_scalar(
+        "INSERT INTO agent_profiles (slug, name, cli, model, owner_user_id) VALUES ($1, 'Abhi', 'claude', 'sonnet', $2) RETURNING id",
+    )
+    .bind(format!("card-agent-{}", &Uuid::new_v4().to_string()[..8]))
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+    let other_agent: Uuid = sqlx::query_scalar(
+        "INSERT INTO agent_profiles (slug, name, cli, model, owner_user_id) VALUES ($1, 'Other', 'claude', 'sonnet', $2) RETURNING id",
+    )
+    .bind(format!("card-other-agent-{}", &Uuid::new_v4().to_string()[..8]))
+    .bind(owner)
+    .fetch_one(&pool)
+    .await?;
+
+    let initial_state = crate::world::CardState::for_drafts(&[(Some("dave@bellwether.io"), Some("Quote v1"), None, None)]);
+    let original = store
+        .insert_message(NewMessage {
+            agent_id: agent,
+            author_kind: "agent",
+            author_user_id: None,
+            author_agent_id: Some(agent),
+            body: "Quote v1",
+            session_id: None,
+            run_id: None,
+            meta: serde_json::json!({
+                "kind": "ask",
+                "choices": [],
+                "drafts": [{ "to": "dave@bellwether.io", "subject": "Quote v1", "body": "Old text" }],
+                "card_state": initial_state,
+            }),
+        })
+        .await?;
+
+    let prefix_ref = format!("msg:{}", &original.id.to_string()[..8]);
+    let wrong_agent = store
+        .supersede_action_message(
+            other_agent,
+            &prefix_ref,
+            None,
+            "Hijack",
+            serde_json::json!({ "kind": "ask", "choices": ["Yes"] }),
+        )
+        .await?;
+    assert!(wrong_agent.is_none());
+
+    let wrong_thread = store
+        .supersede_action_message(
+            agent,
+            &prefix_ref,
+            Some(other_user),
+            "Wrong thread",
+            serde_json::json!({ "kind": "ask", "choices": ["Yes"] }),
+        )
+        .await?;
+    assert!(wrong_thread.is_none());
+
+    let revised_state = crate::world::CardState::for_drafts(&[(Some("dave@bellwether.io"), Some("Quote v2"), None, None)]);
+    let superseded = store
+        .supersede_action_message(
+            agent,
+            &prefix_ref,
+            None,
+            "Quote v2",
+            serde_json::json!({
+                "kind": "ask",
+                "choices": [],
+                "drafts": [{ "to": "dave@bellwether.io", "subject": "Quote v2", "body": "Updated text" }],
+                "card_state": revised_state,
+            }),
+        )
+        .await?
+        .expect("supersede open card");
+    assert_eq!(superseded.id, original.id);
+    assert_eq!(superseded.body, "Quote v2");
+    assert_eq!(superseded.meta["revision"], serde_json::json!(2));
+    assert!(superseded.meta["superseded_at"].as_str().is_some());
+    assert!(superseded.edited_at.is_some());
+
+    let failed = store
+        .settle_card_state(agent, original.id, "Send draft 1", Some(owner), Some(false), Some("Device offline"))
+        .await?
+        .expect("failed card state");
+    assert_eq!(failed.meta["card_state"]["status"], serde_json::json!("failed"));
+    assert_eq!(failed.meta["card_state"]["steps"][0]["status"], serde_json::json!("failed"));
+    assert_eq!(failed.meta["card_state"]["steps"][0]["error"], serde_json::json!("Device offline"));
+
+    let settled = store
+        .settle_card_state(agent, original.id, "Send draft 1", Some(owner), None, None)
+        .await?
+        .expect("settled card state");
+    assert_eq!(settled.meta["card_state"]["status"], serde_json::json!("settled"));
+    assert_eq!(settled.meta["card_state"]["approved_choice"], serde_json::json!("Send draft 1"));
+    assert_eq!(settled.meta["card_state"]["steps"][0]["status"], serde_json::json!("done"));
+
+    let after_settled = store
+        .supersede_action_message(
+            agent,
+            &prefix_ref,
+            None,
+            "Too late",
+            serde_json::json!({ "kind": "ask", "choices": [] }),
+        )
+        .await?;
+    assert!(after_settled.is_none());
+
+    let edit_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM world_events WHERE agent_id = $1 AND type = 'message.edited' AND payload->>'message_id' = $2",
+    )
+    .bind(agent)
+    .bind(original.id.to_string())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(edit_events, 3);
+
+    let clarify_origin = serde_json::json!({ "task_id": Uuid::new_v4(), "kind": "task.assigned" });
+    let clarify_card = store
+        .insert_message(NewMessage {
+            agent_id: agent,
+            author_kind: "agent",
+            author_user_id: None,
+            author_agent_id: Some(agent),
+            body: "Which database engine?",
+            session_id: None,
+            run_id: None,
+            meta: serde_json::json!({
+                "kind": "ask",
+                "choices": ["Postgres", "SQLite"],
+                "clarify_request": clarify_origin,
+                "clarify_source": "quest:1234",
+                "card_state": crate::world::CardState::for_ask(&["Postgres".into(), "SQLite".into()], true),
+            }),
+        })
+        .await?;
+
+    let preserved = store
+        .supersede_action_message(
+            agent,
+            &format!("msg:{}", clarify_card.id),
+            None,
+            "Which database engine and region?",
+            serde_json::json!({
+                "kind": "ask",
+                "choices": ["Postgres (us-east)", "SQLite"],
+                "card_state": crate::world::CardState::for_ask(&["Postgres (us-east)".into(), "SQLite".into()], true),
+            }),
+        )
+        .await?
+        .expect("supersede clarification card preserving metadata");
+    assert_eq!(preserved.meta["clarify_request"], clarify_origin);
+    assert_eq!(preserved.meta["clarify_source"], serde_json::json!("quest:1234"));
+
+    let cleared = store
+        .supersede_action_message(
+            agent,
+            &format!("msg:{}", clarify_card.id),
+            None,
+            "Standalone decision",
+            serde_json::json!({
+                "kind": "ask",
+                "choices": ["Yes", "Not now"],
+                "clarify_request": Value::Null,
+                "clarify_source": Value::Null,
+                "card_state": crate::world::CardState::for_ask(&["Yes".into(), "Not now".into()], false),
+            }),
+        )
+        .await?
+        .expect("supersede clarification card clearing metadata");
+    assert!(cleared.meta.get("clarify_request").is_none());
+    assert!(cleared.meta.get("clarify_source").is_none());
+
+    let dismissed_card = store
+        .settle_card_state(agent, clarify_card.id, "Not now", Some(owner), None, None)
+        .await?
+        .expect("dismissed via explicit decline_choice");
+    assert_eq!(dismissed_card.meta["card_state"]["status"], serde_json::json!("dismissed"));
+    Ok(())
+}
+

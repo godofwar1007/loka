@@ -3156,6 +3156,7 @@ mod tests {
                 visibility: "public",
                 owner_user_id: Some(author),
                 org_id: Some(author_org),
+                revoked_powers: None,
             })
             .await?;
         sqlx::query("UPDATE agent_profiles SET approval_mode = 'auto', revoked_powers = '{}', daily_budget_usd = 50.0 WHERE id = $1")

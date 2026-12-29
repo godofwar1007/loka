@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildThoughtProfile, extractSourceChips, formatElapsedCompact, parseThoughtSteps } from "./thought-steps.ts";
+import { formatDuration } from "./duration.ts";
+import { buildThoughtProfile, extractSourceChips, parseThoughtSteps } from "./thought-steps.ts";
 
 test("parseThoughtSteps splits bold and markdown headings into structured steps", () => {
   const raw = [
@@ -38,8 +39,8 @@ test("buildThoughtProfile is deterministic and stays in normalized range", () =>
   }
 });
 
-test("formatElapsedCompact formats seconds and minutes cleanly", () => {
-  assert.equal(formatElapsedCompact(0), "0s");
-  assert.equal(formatElapsedCompact(42), "42s");
-  assert.equal(formatElapsedCompact(65), "1m 05s");
+test("formatDuration formats seconds and minutes cleanly", () => {
+  assert.equal(formatDuration(0), "0s");
+  assert.equal(formatDuration(42), "42s");
+  assert.equal(formatDuration(65), "1m 05s");
 });

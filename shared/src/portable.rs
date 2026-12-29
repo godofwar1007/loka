@@ -1440,6 +1440,7 @@ mod tests {
                 visibility: "private",
                 owner_user_id: Some(owner),
                 org_id: Some(home),
+                revoked_powers: Some(Vec::new()),
             })
             .await?;
         sqlx::query("INSERT INTO agent_messages (agent_id, author_kind, author_user_id, body) VALUES ($1, 'user', $2, 'Remember the blue door')")

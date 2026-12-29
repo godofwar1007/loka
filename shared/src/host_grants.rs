@@ -433,6 +433,7 @@ impl WorldStore {
             choices.push(SIMILAR);
         }
         choices.push(DENY);
+        let card_state = crate::world::CardState::for_host_access(command, similar.as_deref());
         let card = json!({
             "task_id": task_id,
             "session_id": session_id,
@@ -442,7 +443,7 @@ impl WorldStore {
             "teams": teams,
             "scopes": scope_options(repo.as_deref(), &teams),
         });
-        self.post_quest_ask(agent, task_id, session_id, &text, &choices, KEY, card).await?;
+        self.post_quest_ask(agent, task_id, session_id, &text, &choices, KEY, card, card_state).await?;
         Ok(ASKED.into())
     }
 
@@ -580,11 +581,11 @@ mod tests {
     fn a_grant_reaches_only_its_scope_and_lives_until_used_or_expired() {
         let (agent, team, quest) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         let mut g = grant();
-        g.github_repos = vec!["fal-ai/fleet".into()];
+        g.github_repos = vec!["acme/fleet".into()];
         g.team_ids = vec![team];
-        assert!(g.reaches(&RulePlace { agent, teams: &[team], repo: Some("FAL-AI/fleet"), kind: None, domains: &[] }, None));
-        assert!(!g.reaches(&RulePlace { agent, teams: &[team], repo: Some("fal-ai/web"), kind: None, domains: &[] }, None));
-        assert!(!g.reaches(&RulePlace { agent, teams: &[], repo: Some("fal-ai/fleet"), kind: None, domains: &[] }, None));
+        assert!(g.reaches(&RulePlace { agent, teams: &[team], repo: Some("ACME/fleet"), kind: None, domains: &[] }, None));
+        assert!(!g.reaches(&RulePlace { agent, teams: &[team], repo: Some("acme/web"), kind: None, domains: &[] }, None));
+        assert!(!g.reaches(&RulePlace { agent, teams: &[], repo: Some("acme/fleet"), kind: None, domains: &[] }, None));
         let mut once = grant();
         once.task_id = Some(quest);
         once.uses_left = Some(1);
@@ -597,8 +598,8 @@ mod tests {
         old.expires_at = Some(Utc::now() - Duration::minutes(1));
         assert!(!old.live(Utc::now()));
         let mut org_wide = grant();
-        org_wide.github_repos = vec!["fal-ai/*".into()];
-        assert!(org_wide.reaches(&RulePlace { agent: Uuid::new_v4(), teams: &[], repo: Some("fal-ai/infra"), kind: Some("task"), domains: &[] }, None));
+        org_wide.github_repos = vec!["acme/*".into()];
+        assert!(org_wide.reaches(&RulePlace { agent: Uuid::new_v4(), teams: &[], repo: Some("acme/infra"), kind: Some("task"), domains: &[] }, None));
         assert!(!org_wide.reaches(&RulePlace { agent: Uuid::new_v4(), teams: &[], repo: Some("other/infra"), kind: Some("task"), domains: &[] }, None));
     }
     #[test]

@@ -43,7 +43,7 @@ import {
 import { useFeature } from "../setup-hint";
 import { OPEN_WORKSPACE } from "@/lib/workspace-layout";
 import { channelLabel, channelSide, sideTarget, tabQuoteTarget } from "@/lib/side-target";
-import { presenceMounted } from "@/lib/terminal-close";
+import { presenceMounted, terminalOnScreen } from "@/lib/terminal-close";
 import { deviceChoices } from "@/lib/terminal-layout";
 import { isViewTab, OPEN_VIEW_EVENT, type ViewTab } from "@/lib/view-tabs";
 import { residentFor, worldApi, type WorldAgent } from "@/lib/world";
@@ -176,6 +176,12 @@ function useWorldShellValue({
     canWrite,
     cancelPendingNavigation: nav.cancelPendingNavigation,
     onStartTerminalTab: (device) => nav.startTerminalTab(device),
+    onRequestTerminalClose: () => {
+      const request = nav.terminalCloser.current;
+      if (!request) return false;
+      request("window");
+      return true;
+    },
     onMessageJump: (link, tabKey, request) => {
       if (link.agent_id) nav.setAgentMessageFocus({ agentId: link.agent_id, nonce: request.request, surface: "agent" });
       nav.setMessageJump({ link, current: request.current, tabKey });
@@ -1186,7 +1192,7 @@ function useWorldShellValue({
     () => ({ documentVisible, top: conversationTop, wide }),
     [documentVisible, conversationTop, wide],
   );
-  const terminalVisible = nav.terminalOpen || terminalInPane;
+  const terminalVisible = terminalOnScreen({ inPane: terminalInPane, tabsShown: companionHost, front: nav.terminalFront });
   const activeTerminalAttach = useMemo(
     () =>
       terminalVisible

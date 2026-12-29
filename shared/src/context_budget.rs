@@ -1,4 +1,5 @@
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -17,6 +18,14 @@ pub const RECOVERY_CAUSES: [&str; 2] = [RECOVERY_CAUSE, FRESH_RETRY_CAUSE];
 pub const RESUMED_KINDS: [&str; 4] = ["followup", "review", "quick", "direct"];
 pub const RECOVERED_KINDS: [&str; 6] = ["task", "followup", "review", "quick", "direct", "aside"];
 pub const HANDOFF_MAX_CHARS: usize = 24_000;
+pub const BLOATED_SUMMARY_TOKENS: u64 = 20_000;
+pub const BLOATED_SUMMARY_PERCENT: u64 = 25;
+pub const BLOATED_CONTEXT_PERCENT: u64 = 50;
+pub const BLOATED_STREAK_LIMIT: u32 = 2;
+pub const SLOW_COMPACTION_MS: u64 = 120_000;
+const COMPACTION_SECONDS: [f64; 11] = [5.0, 10.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0, 300.0, 600.0];
+const COMPACTION_TOKENS: [f64; 13] = [1_000.0, 2_000.0, 4_000.0, 6_000.0, 10_000.0, 15_000.0, 20_000.0, 30_000.0, 50_000.0, 100_000.0, 150_000.0, 250_000.0, 1_000_000.0];
+const COMPACTION_RATIO: [f64; 8] = [0.02, 0.05, 0.1, 0.15, 0.25, 0.5, 0.75, 1.0];
 const INTRO_MAX_CHARS: usize = 10_000;
 const SECTION_MAX_CHARS: usize = 4_000;
 const TURN_MAX_CHARS: usize = 1_500;
@@ -98,6 +107,75 @@ pub fn auto_compaction_active_with(backend: &str, fixed: Option<i64>) -> bool {
 
 pub fn auto_compaction_active(backend: &str) -> bool {
     auto_compaction_active_with(backend, fixed_limit())
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompactionStats {
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary_tokens: Option<u64>,
+    pub failed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompactionVerdict {
+    pub bloated: bool,
+    pub streak: u32,
+    pub reset: bool,
+}
+
+impl CompactionStats {
+    pub fn bloated(&self, window: Option<i64>) -> bool {
+        let window = window.filter(|tokens| *tokens > 0).unwrap_or(FORK_LIMIT_FALLBACK).unsigned_abs();
+        let summary_limit = BLOATED_SUMMARY_TOKENS.min(window * BLOATED_SUMMARY_PERCENT / 100);
+        self.summary_tokens.is_some_and(|tokens| tokens >= summary_limit)
+            || self.post_tokens.is_some_and(|tokens| tokens >= window * BLOATED_CONTEXT_PERCENT / 100)
+    }
+
+    pub fn judge(&self, window: Option<i64>, previous_streak: u32) -> CompactionVerdict {
+        if self.failed {
+            return CompactionVerdict { streak: previous_streak, ..Default::default() };
+        }
+        let bloated = self.bloated(window);
+        let streak = if bloated { previous_streak.saturating_add(1) } else { 0 };
+        let reset = streak >= BLOATED_STREAK_LIMIT || bloated && self.duration_ms >= SLOW_COMPACTION_MS;
+        CompactionVerdict { bloated, streak, reset }
+    }
+
+    pub fn outcome(&self, verdict: &CompactionVerdict) -> &'static str {
+        if self.failed {
+            "failed"
+        } else if verdict.reset {
+            "triggered_reset"
+        } else {
+            "ok"
+        }
+    }
+
+    pub fn kept_ratio(&self) -> Option<f64> {
+        let pre = self.pre_tokens.filter(|tokens| *tokens > 0)?;
+        Some(self.post_tokens? as f64 / pre as f64)
+    }
+
+    fn observe(&self, cli: &str, verdict: &CompactionVerdict) {
+        use crate::telemetry::observe_in;
+        let outcome = self.outcome(verdict);
+        observe_in("compaction_seconds", &[("cli", cli), ("outcome", outcome)], self.duration_ms as f64 / 1000.0, &COMPACTION_SECONDS);
+        for (stage, tokens) in [("pre", self.pre_tokens), ("post", self.post_tokens), ("summary", self.summary_tokens)] {
+            if let Some(tokens) = tokens {
+                observe_in("compaction_tokens", &[("cli", cli), ("stage", stage)], tokens as f64, &COMPACTION_TOKENS);
+            }
+        }
+        if let Some(ratio) = self.kept_ratio() {
+            observe_in("compaction_kept_ratio", &[("cli", cli)], ratio, &COMPACTION_RATIO);
+        }
+    }
 }
 
 pub fn need(used: i64, incoming_bytes: i64) -> i64 {
@@ -513,6 +591,7 @@ pub struct Measured {
     pub used: i64,
     pub reported: bool,
     pub compacted_last: bool,
+    pub bloated: bool,
 }
 
 impl WorldStore {
@@ -548,7 +627,67 @@ impl WorldStore {
         .bind(before_run)
         .fetch_one(self.pool())
         .await?;
-        Ok(Measured { used, reported: session.context_tokens > 0, compacted_last })
+        let bloated = self.last_compaction(session.id, before_run).await?.reset;
+        Ok(Measured { used, reported: session.context_tokens > 0, compacted_last, bloated })
+    }
+
+    async fn last_compaction(&self, session_id: Uuid, before_run: Uuid) -> Result<CompactionVerdict> {
+        let note = sqlx::query_scalar::<_, Value>(
+            "SELECT r.context_note->'compaction' FROM session_runs r JOIN agent_sessions s ON s.id = r.session_id
+             WHERE r.session_id = $1 AND r.id <> $2 AND r.context_note ? 'compaction'
+               AND (s.last_handoff_at IS NULL OR COALESCE(r.finished_at, r.created_at) > s.last_handoff_at)
+             ORDER BY r.created_at DESC, r.id DESC LIMIT 1",
+        )
+        .bind(session_id)
+        .bind(before_run)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(note.map(serde_json::from_value).transpose()?.unwrap_or_default())
+    }
+
+    pub async fn record_compaction(&self, session: &AgentSession, run_id: Uuid, mut stats: CompactionStats) -> Result<CompactionVerdict> {
+        if stats.duration_ms == 0 {
+            let elapsed: Option<i64> = sqlx::query_scalar(
+                "SELECT (EXTRACT(EPOCH FROM COALESCE(finished_at, NOW()) - started_at) * 1000)::bigint FROM session_runs WHERE id = $1",
+            )
+            .bind(run_id)
+            .fetch_optional(self.pool())
+            .await?
+            .flatten();
+            stats.duration_ms = elapsed.and_then(|ms| u64::try_from(ms).ok()).unwrap_or(0);
+        }
+        stats.pre_tokens = stats.pre_tokens.or(u64::try_from(session.context_tokens).ok().filter(|tokens| *tokens > 0));
+        let previous = self.last_compaction(session.id, run_id).await?;
+        let verdict = stats.judge(window(&session.backend, &session.model), previous.streak);
+        if !stats.failed {
+            let mut note = serde_json::to_value(stats)?;
+            note["bloated"] = json!(verdict.bloated);
+            note["streak"] = json!(verdict.streak);
+            note["reset"] = json!(verdict.reset);
+            sqlx::query("UPDATE session_runs SET context_note = COALESCE(context_note, '{}'::jsonb) || jsonb_build_object('compaction', $2::jsonb) WHERE id = $1")
+                .bind(run_id)
+                .bind(note)
+                .execute(self.pool())
+                .await?;
+        }
+        stats.observe(&session.backend, &verdict);
+        tracing::info!(
+            run = %run_id,
+            session = %session.id,
+            role = %session.role,
+            cli = %session.backend,
+            model = %session.model,
+            outcome = stats.outcome(&verdict),
+            duration_ms = stats.duration_ms,
+            pre_tokens = ?stats.pre_tokens,
+            post_tokens = ?stats.post_tokens,
+            summary_tokens = ?stats.summary_tokens,
+            kept_ratio = ?stats.kept_ratio(),
+            bloated = verdict.bloated,
+            streak = verdict.streak,
+            "Session compaction"
+        );
+        Ok(verdict)
     }
 
     async fn budget_handoff_trigger(
@@ -636,7 +775,7 @@ impl WorldStore {
                 need,
                 budget,
                 native,
-                measured.compacted_last,
+                measured.compacted_last || measured.bloated,
                 trigger.as_ref(),
             )
         };
@@ -647,6 +786,7 @@ impl WorldStore {
             "used": measured.used,
             "reported": measured.reported,
             "compacted_last": measured.compacted_last,
+            "compaction_bloated": measured.bloated,
         });
         if let Some(reason) = handoff_reason {
             match reason {
@@ -1292,6 +1432,86 @@ mod tests {
         assert_eq!(budget_for_with("omp", Some(1_048_576), Some(400_000), Some(OMP_LARGE_WINDOW_COMPACT_TOKENS)), 400_000);
     }
 
+    fn compacted(seconds: u64, summary: u64) -> CompactionStats {
+        CompactionStats { duration_ms: seconds * 1000, pre_tokens: Some(145_000), post_tokens: Some(summary), summary_tokens: Some(summary), failed: false }
+    }
+
+    fn judged(window: Option<i64>, compactions: &[CompactionStats]) -> CompactionVerdict {
+        compactions.iter().fold(CompactionVerdict::default(), |last, stats| stats.judge(window, last.streak))
+    }
+
+    #[test]
+    fn only_repeated_or_slow_bloated_compactions_reset_a_session() {
+        let verdict = |bloated: bool, streak: u32, reset: bool| CompactionVerdict { bloated, streak, reset };
+        let failed = CompactionStats { duration_ms: 600_000, failed: true, ..Default::default() };
+        let unmeasured = CompactionStats { duration_ms: 219_000, ..Default::default() };
+        let (lean, bloated, slow, slow_lean) = (compacted(31, 5_700), compacted(100, 24_000), compacted(120, 20_000), compacted(196, 5_000));
+        for (name, compactions, expected) in [
+            ("normal", vec![lean], verdict(false, 0, false)),
+            ("one bloated", vec![bloated], verdict(true, 1, false)),
+            ("bloated, normal, bloated", vec![bloated, lean, bloated], verdict(true, 1, false)),
+            ("two bloated in a row", vec![lean, bloated, bloated], verdict(true, 2, true)),
+            ("still bloated after an aborted reset", vec![bloated, bloated, bloated], verdict(true, 3, true)),
+            ("slow and bloated", vec![slow], verdict(true, 1, true)),
+            ("slow with a small summary", vec![slow_lean], verdict(false, 0, false)),
+            ("slow without token counts", vec![unmeasured], verdict(false, 0, false)),
+            ("bloated, unmeasured, bloated", vec![bloated, unmeasured, bloated], verdict(true, 1, false)),
+            ("a failure keeps the streak", vec![bloated, failed], verdict(false, 1, false)),
+            ("bloated, failed, bloated", vec![bloated, failed, bloated], verdict(true, 2, true)),
+        ] {
+            assert_eq!(judged(Some(200_000), &compactions), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_whole_context_is_judged_against_the_window_and_a_summary_on_its_own() {
+        let context = |tokens: u64| CompactionStats { post_tokens: Some(tokens), ..Default::default() };
+        let codex = window("codex", "gpt-5");
+        assert!(!context(93_662).bloated(codex), "codex always keeps recent messages and its instructions, which is not a growing summary");
+        assert!(context(136_000).bloated(codex));
+        let omp = CompactionStats { post_tokens: Some(45_000), summary_tokens: Some(5_000), ..Default::default() };
+        assert!(!omp.bloated(Some(200_000)), "omp keeps 20 thousand recent tokens next to a short summary");
+        assert!(CompactionStats { summary_tokens: Some(21_000), ..omp }.bloated(Some(200_000)));
+        assert!(!compacted(30, 19_999).bloated(Some(1_000_000)));
+        assert!(compacted(30, 20_000).bloated(Some(1_000_000)));
+        assert!(compacted(30, 16_000).bloated(Some(64_000)), "a quarter of a small window is already bloated");
+        assert!(compacted(30, 20_000).bloated(None) && !compacted(30, 19_000).bloated(None));
+        assert!(!context(60_000).bloated(None) && context(70_000).bloated(Some(0)));
+    }
+
+    #[test]
+    fn compaction_metrics_carry_cli_outcome_sizes_and_ratio() {
+        crate::telemetry::METRICS_ON.store(true, std::sync::atomic::Ordering::SeqCst);
+        let calm = CompactionVerdict::default();
+        compacted(31, 5_800).observe("test-claude", &calm);
+        CompactionStats { duration_ms: 16_000, pre_tokens: Some(247_000), post_tokens: Some(83_000), ..Default::default() }.observe("test-codex", &calm);
+        compacted(196, 24_000).observe("test-omp", &CompactionVerdict { bloated: true, streak: 1, reset: true });
+        CompactionStats { duration_ms: 600_000, failed: true, ..Default::default() }.observe("test-failed", &calm);
+        let text = crate::telemetry::render();
+        for line in [
+            "compaction_seconds_count{cli=\"test-claude\",outcome=\"ok\"} 1",
+            "compaction_seconds_sum{cli=\"test-claude\",outcome=\"ok\"} 31",
+            "compaction_seconds_count{cli=\"test-codex\",outcome=\"ok\"} 1",
+            "compaction_seconds_count{cli=\"test-omp\",outcome=\"triggered_reset\"} 1",
+            "compaction_seconds_count{cli=\"test-failed\",outcome=\"failed\"} 1",
+            "compaction_tokens_sum{cli=\"test-claude\",stage=\"pre\"} 145000",
+            "compaction_tokens_sum{cli=\"test-claude\",stage=\"summary\"} 5800",
+            "compaction_tokens_sum{cli=\"test-codex\",stage=\"post\"} 83000",
+            "compaction_kept_ratio_bucket{cli=\"test-claude\",le=\"0.05\"} 1",
+        ] {
+            assert!(text.contains(line), "{line} missing in {text}");
+        }
+        assert!(!text.contains("compaction_tokens_sum{cli=\"test-codex\",stage=\"summary\"}"), "an unmeasured size is left out, never zero");
+        assert!(!text.contains("compaction_kept_ratio_count{cli=\"test-failed\"}"));
+    }
+
+    #[test]
+    fn compaction_stats_from_an_older_runner_still_parse() {
+        assert_eq!(serde_json::from_value::<CompactionStats>(json!({})).unwrap(), CompactionStats::default());
+        let stats = compacted(31, 5_700);
+        assert_eq!(serde_json::from_value::<CompactionStats>(serde_json::to_value(stats).unwrap()).unwrap(), stats);
+    }
+
     #[test]
     fn need_is_the_session_size_plus_what_is_about_to_be_sent() {
         assert_eq!(need(150_000, 8_000), 150_000 + 2_000);
@@ -1607,6 +1827,67 @@ mod tests {
             "a CLI that cannot compact and reports no size is measured from the stored transcript and checkpoints"
         );
         assert_eq!(f.path_of(cursor_run).await?.0.as_deref(), Some("checkpoint"));
+        f.cleanup().await
+    }
+
+    #[tokio::test]
+    async fn a_quest_whose_compactions_stay_bloated_hands_off_only_at_its_next_over_budget_request() -> anyhow::Result<()> {
+        let Some(url) = crate::test_db::url().await? else {
+            return Ok(());
+        };
+        let _db = crate::world::tests::steer_db().read().await;
+        let f = Fixture::new(&url, "claude", "sonnet").await?;
+        let quest = f.quest("in_progress").await?;
+        let session = f.session("task", "claude", Some(quest), 190_000, None).await?;
+        let held = f.store.get_session(session).await?.expect("session");
+        let compacted_run = |seconds: u64, summary: u64| {
+            let (f, held) = (&f, &held);
+            async move {
+                let run = f.run(session, Some(quest), "followup", "completed", "Keep going.", Some("ok")).await?;
+                let verdict = f.store.record_compaction(held, run, compacted(seconds, summary)).await?;
+                anyhow::Ok((run, verdict))
+            }
+        };
+        let next = || f.run(session, Some(quest), "followup", "queued", "And the next step.", None);
+
+        let (first, verdict) = compacted_run(100, 24_000).await?;
+        assert_eq!(verdict, CompactionVerdict { bloated: true, streak: 1, reset: false });
+        let note = f.path_of(first).await?.1.expect("note")["compaction"].clone();
+        assert_eq!((&note["duration_ms"], &note["summary_tokens"], &note["streak"]), (&json!(100_000), &json!(24_000), &json!(1)));
+        assert_eq!(f.store.prepare_request(next().await?).await?, Prepared::Compact, "one bloated compaction still compacts again");
+
+        let (_, verdict) = compacted_run(100, 24_000).await?;
+        assert!(verdict.reset, "the streak is read back from the session's runs");
+        f.set_context(session, 30_000).await?;
+        assert_eq!(f.store.prepare_request(next().await?).await?, Prepared::Send, "a quest with room left keeps working in its session");
+        f.set_context(session, 190_000).await?;
+        let over = next().await?;
+        assert!(matches!(f.store.prepare_request(over).await?, Prepared::Checkpoint { prompt } if prompt.contains("Ship the blue widget") && prompt.ends_with("And the next step.")));
+        assert_eq!(f.path_of(over).await?.1.expect("note")["compaction_bloated"], json!(true));
+        assert_eq!(f.cli_of(session).await?, (None, 0));
+
+        sqlx::query("UPDATE session_runs SET finished_at = NOW() - INTERVAL '1 second' WHERE session_id = $1").bind(session).execute(&f.pool).await?;
+        let fresh = next().await?;
+        assert_eq!(f.store.last_compaction(session, fresh).await?, CompactionVerdict::default(), "the fresh session starts a new count");
+        f.cleanup().await
+    }
+
+    #[tokio::test]
+    async fn a_compaction_without_measurements_falls_back_to_the_run_clock_and_the_session_size() -> anyhow::Result<()> {
+        let Some(url) = crate::test_db::url().await? else {
+            return Ok(());
+        };
+        let _db = crate::world::tests::steer_db().read().await;
+        let f = Fixture::new(&url, "codex", "gpt-5").await?;
+        let main = f.store.get_session(f.main).await?.expect("main");
+        let run = f.run(f.main, None, "turn", "completed", COMPACT_PROMPT, Some("compacted")).await?;
+        assert_eq!(f.store.record_compaction(&main, run, CompactionStats::default()).await?, CompactionVerdict::default());
+        let note = f.path_of(run).await?.1.expect("note")["compaction"].clone();
+        assert_eq!((&note["duration_ms"], &note["pre_tokens"]), (&json!(30_000), &json!(20_000)));
+        assert_eq!(note.get("post_tokens"), None);
+        let failed = f.run(f.main, None, "turn", "failed", COMPACT_PROMPT, None).await?;
+        f.store.record_compaction(&main, failed, CompactionStats { failed: true, ..Default::default() }).await?;
+        assert_eq!(f.path_of(failed).await?.1, None, "a failed compaction left the session as it was");
         f.cleanup().await
     }
 

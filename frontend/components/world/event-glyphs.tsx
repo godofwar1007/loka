@@ -89,6 +89,7 @@ export function eventGlyph(type: string, error = false): EventGlyph {
       return { icon: Handshake, tone: "quiet", label: "Handed over" };
     case "message.created":
     case "channel.message":
+    case "channel.edited":
     case "aside.answered":
       return { icon: ChatTeardropDots, tone: "info", label: "Message" };
     case "changelog":

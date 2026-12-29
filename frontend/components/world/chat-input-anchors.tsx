@@ -216,11 +216,11 @@ export const ChatAnchorMinimap = memo(function ChatAnchorMinimap({
           >
             <div className="flex items-baseline justify-between gap-2">
               {hoveredTag ? (
-                <span className={cn("font-mono text-w-2xs font-medium", hoveredTone.text)}>
+                <span className={cn("text-w-2xs font-medium", hoveredTone.text)}>
                   {hoveredTag.label}
                 </span>
               ) : (
-                <span className="font-mono text-w-2xs font-medium text-w-warn">Needs you</span>
+                <span className="text-w-2xs font-medium text-w-warn">Needs you</span>
               )}
               <span className="shrink-0 text-w-2xs text-w-muted">
                 {anchorRelativeTime(hoveredTick.anchor.created_at)}

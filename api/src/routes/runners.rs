@@ -2619,6 +2619,7 @@ mod runner_lease_route_tests {
             published_head: None,
             transcript_span: None,
             verify_result: None,
+            compaction: None,
         }
     }
 
@@ -2988,6 +2989,7 @@ mod runner_lease_route_tests {
             published_head: None,
             transcript_span: None,
             verify_result: None,
+            compaction: None,
         };
         let first_done = client
             .post(format!("{base}/runners/leases/{}/complete", job.lease_id))
@@ -3213,6 +3215,7 @@ mod runner_lease_route_tests {
                 published_head: None,
                 transcript_span: None,
             verify_result: None,
+            compaction: None,
             };
             let done = client
                 .post(format!("{base}/runners/leases/{}/complete", job.lease_id))
@@ -3725,6 +3728,7 @@ mod runner_lease_route_tests {
                 published_head: None,
                 transcript_span: None,
                 verify_result: None,
+                compaction: None,
             })
             .send()
             .await?;
@@ -4246,6 +4250,7 @@ mod runner_lease_route_tests {
                 published_head: None,
                 transcript_span: None,
                 verify_result: None,
+                compaction: None,
             })
             .send()
             .await?;

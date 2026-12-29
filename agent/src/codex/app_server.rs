@@ -167,6 +167,7 @@ impl AppServer {
         let started = Instant::now();
         let compact_request = self.start_request("thread/compact/start", json!({ "threadId": thread_id })).await?;
         let mut usage = Usage::default();
+        let mut post_tokens = None;
         let mut last_error: Option<String> = None;
         loop {
             let message = self.read().await?;
@@ -188,6 +189,7 @@ impl AppServer {
                 "thread/tokenUsage/updated" => {
                     if let Some(total) = thread_usage(&params, thread_id) {
                         usage = total;
+                        post_tokens = compacted_context(&params);
                     }
                 }
                 "error" => {
@@ -209,6 +211,7 @@ impl AppServer {
                         bail!("Codex compaction {status}: {error}");
                     }
                     info!(thread = thread_id, ms = started.elapsed().as_millis() as u64, "Compacted Codex thread");
+                    crate::cli::note_compaction(|stats| stats.post_tokens = post_tokens);
                     usage.context_tokens = 0;
                     return Ok(CliResult {
                         output: "compacted".to_string(),
@@ -1123,6 +1126,14 @@ fn from_other_thread(params: &Value, thread_id: &str) -> bool {
     params.get("threadId").and_then(Value::as_str).is_some_and(|id| id != thread_id)
 }
 
+fn compacted_context(params: &Value) -> Option<u64> {
+    let last = params.pointer("/tokenUsage/last")?;
+    if last.get("inputTokens").and_then(Value::as_u64).unwrap_or(0) > 0 {
+        return None;
+    }
+    Some(super::context_of(last)).filter(|tokens| *tokens > 0)
+}
+
 fn thread_usage(params: &Value, thread_id: &str) -> Option<Usage> {
     if from_other_thread(params, thread_id) {
         return None;
@@ -1325,6 +1336,25 @@ mod tests {
         let opts = options(&dir, "model", "question", None);
         let (result, _) = server.ask(&opts, std::time::Instant::now()).await.unwrap();
         assert_eq!(result.output, "parent answer");
+    }
+
+    #[tokio::test]
+    async fn a_codex_compaction_reports_the_reestimated_context_not_the_compaction_call() {
+        let usage = |input: u64, total: u64| json!({ "method": "thread/tokenUsage/updated", "params": { "threadId": "parent", "tokenUsage": {
+            "total": { "totalTokens": 900_000, "inputTokens": 890_000, "cachedInputTokens": 800_000, "outputTokens": 10_000 },
+            "last": { "totalTokens": total, "inputTokens": input, "cachedInputTokens": 0, "outputTokens": 0 },
+        } } });
+        for (updates, expected) in [(vec![usage(242_958, 243_216), usage(0, 42_581)], Some(42_581)), (vec![usage(242_958, 243_216)], None), (vec![], None)] {
+            let notifications = updates.into_iter().chain([turn_done("parent", "completed")]).collect::<Vec<_>>();
+            let mut server = fake_server(true, &notifications);
+            let dir = std::env::temp_dir();
+            let opts = options(&dir, "model", crate::cli::COMPACT_PROMPT, Some("parent"));
+            let sink = crate::cli::CompactionSink::default();
+            let result = crate::cli::collect_compaction(sink.clone(), crate::cli::timed_compaction(server.compact(&opts, "parent"))).await.unwrap();
+            assert_eq!(result.session_id.as_deref(), Some("parent"));
+            let stats = sink.lock().unwrap().expect("measured");
+            assert_eq!((stats.post_tokens, stats.summary_tokens, stats.failed), (expected, None, false));
+        }
     }
 
     #[test]

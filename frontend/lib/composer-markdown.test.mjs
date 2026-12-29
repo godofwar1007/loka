@@ -4,6 +4,8 @@ import {
   closingCodeFence,
   codeFenceCommand,
   findMentionMarks,
+  mentionChipLabel,
+  mentionCompleted,
   mentionQuery,
   mentionTriggerAction,
   normalizeComposerMarkdown,
@@ -84,4 +86,32 @@ test("mentionTriggerAction inserts cleanly and toggles off an open empty @ query
   assert.deepEqual(mentionTriggerAction("@"), { kind: "remove", count: 1 });
   assert.deepEqual(mentionTriggerAction("hi @pr"), { kind: "focus" });
   assert.deepEqual(mentionTriggerAction("see #"), { kind: "insert", text: " @" });
+});
+
+test("findMentionMarks matches compact hyphenated handles and resolves display labels", () => {
+  const people = new Set(["anaclaralopes", "designlead"]);
+  const channels = new Set(["bugs"]);
+  const labels = new Map([
+    ["anaclaralopes", "Ana Lopes"],
+    ["designlead", "Design Lead"],
+  ]);
+  const text = "Ping @anaclaralopes and @design-lead in #bugs";
+  assert.deepEqual(findMentionMarks(text, people, channels), [
+    { start: 5, end: 19, kind: "mention" },
+    { start: 24, end: 36, kind: "mention" },
+    { start: 40, end: 45, kind: "channel" },
+  ]);
+  assert.equal(mentionChipLabel("anaclaralopes", "mention", labels), "Ana Lopes");
+  assert.equal(mentionChipLabel("design-lead", "mention", labels), "Design Lead");
+  assert.equal(mentionChipLabel("here", "broadcast", labels), "here");
+  assert.equal(mentionChipLabel("bugs", "channel", labels), "bugs");
+});
+
+test("mentionCompleted waits until the caret leaves a mention being typed unless hydrating", () => {
+  assert.equal(mentionCompleted(4, 8, 8, false), false);
+  assert.equal(mentionCompleted(4, 8, 6, false), false);
+  assert.equal(mentionCompleted(4, 8, 9, false), true);
+  assert.equal(mentionCompleted(4, 8, 4, false), true);
+  assert.equal(mentionCompleted(4, 8, 8, true), true);
+  assert.equal(mentionCompleted(4, 8, null, false), true);
 });

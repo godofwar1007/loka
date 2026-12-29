@@ -5,23 +5,23 @@ import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, use
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { AnimatePresence, motion, useAnimate, useReducedMotion } from "motion/react";
-import { chipMotion, COLLAPSIBLE_CLOSE, COLLAPSIBLE_OPEN, EASE_SNAP, MODAL_MOTION, SCRIM_MOTION } from "./motion";
+import { chipMotion, COLLAPSIBLE_CLOSE, COLLAPSIBLE_OPEN, EASE_SNAP, MODAL_MOTION, SCRIM_MOTION, SLOT_ICON_MOTION, SWAP_MOTION } from "./motion";
 import { createPortal } from "react-dom";
-import { ArrowClockwise, ArrowCounterClockwise, ArrowDown, ArrowUDownLeft, ArrowUp, ArrowUpRight, ArrowsOut, CaretDown, Check, Copy, File as FileIcon, FileArrowUp, GitPullRequest, ImageSquare, PaperPlaneRight, PencilSimple, Play, Plus, Scroll, Terminal, TerminalWindow, Trash, UploadSimple, X } from "@phosphor-icons/react";
+import { ArrowClockwise, ArrowCounterClockwise, ArrowDown, ArrowUDownLeft, ArrowUp, ArrowUpRight, ArrowsOut, CaretDown, CaretRight, Check, Copy, File as FileIcon, FileArrowUp, GitPullRequest, ImageSquare, ListPlus, PencilSimple, Play, Plus, Scroll, Stop, Terminal, TerminalWindow, Trash, UploadSimple, X } from "@phosphor-icons/react";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
 import { Keycap } from "./keycap";
 import { codeLabel, codeLanguage, highlightCode, type CodeSegment } from "./code-highlight";
+import { formatDuration } from "@/lib/duration";
 import { cn, safeDecode } from "@/lib/utils";
 import { EMBED_ARROW_CLASS } from "./report-embed-content";
 import { useCopy } from "@/lib/copy";
-import { SCROLL_JUMP, glideScroll, isGliding } from "@/lib/scroll";
+import { SCROLL_JUMP, glideScroll, isGliding, scrollWithin } from "@/lib/scroll";
 import { useNow } from "@/lib/clock";
-import { formatElapsedCompact } from "@/lib/thought-steps";
 import { codeLocalPaths, LocalPathContext, parseLocalPath, PathLink } from "./local-path";
-import { causeLabel, dayLabel, draftDecision, formatDateTime, messageStamp, sameDay, worldApi, WorldApiError, type Attachment, type Draft, type MessageMeta, type PersistentSummary, type Person, type TurnOptions, type WorldAgent } from "@/lib/world";
+import { causeLabel, dayLabel, draftDecision, formatDateTime, messageStamp, sameDay, worldApi, WorldApiError, type Attachment, type CardState, type Draft, type MessageMeta, type PersistentSummary, type Person, type TurnOptions, type WorldAgent } from "@/lib/world";
 import { ChoiceList, ChoiceRow } from "./choice-row";
 import { BTN_PRIMARY, BTN_PRIMARY_SM, BTN_SECONDARY_SM, CHUNKY, FIELD, FIELD_FOCUS_WITHIN, FOCUS, MODAL, SCRIM, INPUT } from "./styles";
-import { MENU, ProgressBar, WSelect, TextArea } from "./controls";
+import { CollapsibleContent, MENU, ProgressBar, WSelect, TextArea } from "./controls";
 import { CliPicker, EffortControl, FastToggle, ModelPicker, ResetOverridesButton, cliModelsFor, useAgentEfforts, useBackendCatalog, useOmpAgentModels } from "./runtime-controls";
 import { ExternalLink } from "./external-link";
 import { GitHubMark } from "../brand-marks";
@@ -37,14 +37,17 @@ import { RunCommandContext, TerminalTargetContext, openInTerminal, terminalShown
 import { defaultDevice, devicePickerShown, devicesLoading, runnableFence, type RunnableCommand } from "@/lib/run-device";
 import { Shimmer } from "./shimmer";
 import { useLiveQuests } from "./live-quests";
+import { buildQuestStageRail, cardReceiptSummary, deriveCardState, isHighRiskChoice, questReceiptLabel, shouldCollapseQuestCard } from "@/lib/agent-chat";
+import { HoldConfirmButton, LiveActionCard, QuestStageRail } from "./live-action-card";
 import { QUEST_STAGE_LABEL, questStage } from "@/lib/quest-status";
 import { persistentSummaryText } from "@/lib/persistent-reasoning";
 import { summaryText } from "@/lib/quest-board";
-import { StatusBadge } from "./quest-ui";
+import { StatusBadge, StatusIcon } from "./quest-ui";
 import { milestoneProgress } from "./milestones-ui";
 import { companionSourceProps, companionWebSource } from "./companion-source";
 import { AuthorProfilePopover } from "./profile-card";
-import { ComposerEditor } from "./composer-editor";
+import { ComposerEditor, type ComposerDictationHandle } from "./composer-editor";
+import { useMentionPicker, type MentionCandidate } from "./mention-picker";
 
 function handleOf(name: string): string {
   return name.replace(/[^A-Za-z0-9]/g, "").toLowerCase();
@@ -103,7 +106,10 @@ function linkMentions(text: string, handles: Map<string, WorldAgent>, channels: 
               const key = handleOf(name);
               if (key === "here" || key === "channel") return `${lead}[@${key}](#everyone)`;
               const agent = handles.get(key);
-              if (agent) return `${lead}[@${name}](#agent-${agent.id})`;
+              if (agent) {
+                const agentLabel = (agent.name || name).replace(/[\\[\]]/g, "");
+                return `${lead}[@${agentLabel}](#agent-${agent.id})`;
+              }
               const person = people?.get(handleOf(name));
               const label = (person?.name || person?.email?.split("@")[0] || name).replace(/[\\[\]]/g, "");
               return person ? `${lead}[@${label}](#person-${person.id})` : whole;
@@ -378,19 +384,6 @@ function matchesQuestId(id: string, ref: string): boolean {
   return a === b || a.startsWith(b) || b.startsWith(a);
 }
 
-function stripSuppressedQuestLines(text: string, ids?: readonly string[]): string {
-  if (!ids?.length) return text;
-  const lines = text.split("\n");
-  const kept = lines.filter((line) => {
-    const trimmed = line.trim();
-    const bare = trimmed.match(/^quest:([0-9a-fA-F][0-9a-fA-F-]{5,35})$/i);
-    if (bare && ids.some((id) => matchesQuestId(id, bare[1]))) return false;
-    const linked = trimmed.match(/^\[[^\]]*\]\(quest:([0-9a-fA-F][0-9a-fA-F-]{5,35})(?:\s+"[^"]*")?\)$/i);
-    if (linked && ids.some((id) => matchesQuestId(id, linked[1]))) return false;
-    return true;
-  });
-  return kept.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd();
-}
 function sameStringList(a?: readonly string[], b?: readonly string[]): boolean {
   if (a === b) return true;
   if (!a || !b || a.length !== b.length) return false;
@@ -455,8 +448,7 @@ function RichTextInner({
   const suppressKey = suppressQuestIds?.join(",") ?? "";
   const suppressRef = useRef(suppressQuestIds);
   suppressRef.current = suppressQuestIds;
-  const cleaned = useMemo(() => stripSuppressedQuestLines(text, suppressRef.current), [text, suppressKey]);
-  const markdown = useMemo(() => linkMentions(cleaned, handles, channels, people, prose, hasPaths), [cleaned, handles, channels, people, prose, hasPaths]);
+  const markdown = useMemo(() => linkMentions(text, handles, channels, people, prose, hasPaths), [text, handles, channels, people, prose, hasPaths]);
   const markdownRef = useRef(markdown);
   markdownRef.current = markdown;
   const components: Components = useMemo(
@@ -468,12 +460,13 @@ function RichTextInner({
       a: ({ href, title, children }) => {
         const embed = embedFromHref(href);
         if (embed) {
-          if (embed.kind === "quest" && title === "card" && suppressRef.current?.some((id) => matchesQuestId(id, embed.ref))) {
-            return null;
-          }
+          const demoteQuestCard =
+            embed.kind === "quest" &&
+            title === "card" &&
+            Boolean(suppressRef.current?.some((id) => matchesQuestId(id, embed.ref)));
           const label = textOf(children).trim();
           const bare = !label || label === href || /^(msg|todo|quest|report|practice):/i.test(label) || /^https?:\/\//i.test(label);
-          return <EmbedView embed={embed} label={bare ? undefined : label} card={title === "card"} />;
+          return <EmbedView embed={embed} label={bare ? undefined : label} card={title === "card" && !demoteQuestCard} />;
         }
         const pathOwner = pathRef.current;
         const pathTarget = pathOwner && href ? parseLocalPath(safeDecode(href)) : null;
@@ -611,7 +604,7 @@ function RichTextInner({
         ),
       hr: () => <hr className="my-3 border-w-line" />,
     }),
-    [prose],
+    [prose, suppressKey],
   );
   const rendered = useMemo(
     () => (
@@ -1574,20 +1567,40 @@ export function RewindButton({ onClick }: { onClick: () => void }) {
   );
 }
 
+const NO_MENTIONS: MentionCandidate[] = [];
+
 export function MessageEditor({
   initial,
   onSave,
   onCancel,
   rewind = false,
+  candidates = NO_MENTIONS,
 }: {
   initial: string;
   onSave: (text: string) => Promise<void>;
   onCancel: () => void;
   rewind?: boolean;
+  candidates?: MentionCandidate[];
 }) {
   const [text, setText] = useState(initial);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLElement | null>(null);
+  const editorHandle = useRef<ComposerDictationHandle | null>(null);
+  useEffect(() => {
+    const id = window.setTimeout(() => scrollWithin(rootRef.current, { block: "nearest" }), 180);
+    return () => window.clearTimeout(id);
+  }, []);
+  const picker = useMentionPicker({
+    value: text,
+    onChange: setText,
+    inputRef,
+    candidates,
+    portal: true,
+    anchorRef: boxRef,
+  });
   const save = async () => {
     const next = text.trim();
     if (!next || saving) return;
@@ -1602,11 +1615,17 @@ export function MessageEditor({
     }
   };
   return (
-    <div className="min-w-0 max-w-full space-y-1.5" onKeyDown={(e) => e.stopPropagation()}>
-      <div className={cn("@container/composer", FIELD, FIELD_FOCUS_WITHIN)}>
+    <div ref={rootRef} className="min-w-0 max-w-full space-y-1.5" onKeyDown={(e) => e.stopPropagation()}>
+      <div ref={boxRef} className={cn("@container/composer relative", FIELD, FIELD_FOCUS_WITHIN)}>
+        {picker.popover}
         <ComposerEditor
+          ref={editorHandle}
           value={text}
           onChange={setText}
+          inputRef={inputRef}
+          onKey={picker.onKey}
+          mentionSets={picker.sets}
+          onMentionQuery={picker.onQuery}
           onSubmit={() => void save()}
           onEscape={onCancel}
           autoFocus
@@ -1618,7 +1637,30 @@ export function MessageEditor({
         <p className="text-w-xs text-w-muted">Saving rewinds the chat to here: everything after this message is removed and the agent forgets it.</p>
       )}
       <div className="flex flex-wrap items-center justify-end gap-2 text-w-xs">
-        {failed && <span role="alert" className="mr-auto text-w-danger">{failed}</span>}
+        {candidates.length > 0 && (
+          <button
+            type="button"
+            disabled={saving}
+            aria-label="Mention someone"
+            aria-pressed={picker.open}
+            title={picker.open ? "Close mentions" : "Mention agent or teammate (@)"}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => editorHandle.current?.triggerMention("@")}
+            className={cn(
+              "mr-auto grid size-7 shrink-0 place-items-center rounded-lg outline-hidden transition-colors duration-150 disabled:pointer-events-none disabled:opacity-45",
+              picker.open
+                ? "bg-w-sand text-w-strong shadow-[inset_0_0_0_1px_rgb(var(--w-line2))]"
+                : "text-w-text2 hover:bg-w-sand hover:text-w-strong",
+              FOCUS,
+            )}
+          >
+            <svg viewBox="0 0 16 16" width={15} height={15} fill="none" stroke="currentColor" strokeWidth={1.65} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+              <circle cx="8" cy="8" r="2.65" />
+              <path d="M10.65 5.35V8.3a1.75 1.75 0 0 0 3.5 0V8a6.15 6.15 0 1 0-2.65 5.05" />
+            </svg>
+          </button>
+        )}
+        {failed && <span role="alert" className={cn(candidates.length === 0 && "mr-auto", "text-w-danger")}>{failed}</span>}
         <button type="button" onClick={onCancel} className="rounded-md px-2 py-0.5 hover:bg-w-sand">
           Cancel
         </button>
@@ -1875,15 +1917,47 @@ function draftLong(body: string): boolean {
   return body.length > 420 || body.split("\n").length > 7;
 }
 
-export function DraftQueue({ drafts, answered, onAnswer }: { drafts: Draft[]; answered: boolean; onAnswer: (text: string) => Promise<boolean> }) {
+export function DraftQueue({
+  drafts,
+  answered,
+  onAnswer,
+  cardState,
+  title,
+  timestamp,
+  superseded = false,
+  highlighted = false,
+  stacked = false,
+  answerText,
+  canAct = true,
+}: {
+  drafts: Draft[];
+  answered: boolean;
+  onAnswer: (text: string) => Promise<boolean>;
+  cardState?: CardState | null;
+  title?: string | null;
+  timestamp?: string | null;
+  superseded?: boolean;
+  highlighted?: boolean;
+  stacked?: boolean;
+  answerText?: string | null;
+  canAct?: boolean;
+}) {
   const [picks, setPicks] = useState(() => drafts.map((d) => ({ approved: true, body: d.body })));
   const [editing, setEditing] = useState<number | null>(null);
   const [sending, setSending] = useState(false);
   const [sent, setSent] = useState(false);
   const [failed, setFailed] = useState(false);
   const [unfolded, setUnfolded] = useState<number[]>([]);
+  const draftsKey = JSON.stringify(drafts.map((d) => [d.to ?? "", d.subject ?? "", d.path ?? "", d.body]));
+
+  useEffect(() => {
+    if (answered || sent) return;
+    setPicks(drafts.map((d) => ({ approved: true, body: d.body })));
+    setEditing(null);
+  }, [draftsKey, answered, sent]);
+
   if (!drafts.length) return null;
-  const locked = answered || sent;
+  const locked = answered || sent || !canAct;
   const review = drafts.some((d) => d.path);
   const verb = review ? "Post" : "Send";
   const submit = async () => {
@@ -1891,6 +1965,17 @@ export function DraftQueue({ drafts, answered, onAnswer }: { drafts: Draft[]; an
     setFailed(false);
     setEditing(null);
     const ok = await onAnswer(draftDecision(drafts, picks));
+    setSending(false);
+    if (ok) setSent(true);
+    else setFailed(true);
+  };
+  const skipAll = async () => {
+    const skippedPicks = picks.map((p) => ({ ...p, approved: false }));
+    setPicks(skippedPicks);
+    setSending(true);
+    setFailed(false);
+    setEditing(null);
+    const ok = await onAnswer(draftDecision(drafts, skippedPicks));
     setSending(false);
     if (ok) setSent(true);
     else setFailed(true);
@@ -1903,10 +1988,43 @@ export function DraftQueue({ drafts, answered, onAnswer }: { drafts: Draft[]; an
     FOCUS,
     "focus-visible:ring-offset-0",
   );
-  return (
-    <div className="mt-2.5 overflow-hidden rounded-lg border border-w-line2 bg-w-field">
+
+  const syntheticMessage = {
+    body: title?.trim() ?? "",
+    meta: { kind: "ask" as const, drafts, card_state: cardState ?? undefined, draft_title: title ?? undefined },
+  };
+  const derivedState =
+    deriveCardState(
+      syntheticMessage,
+      answered || sent,
+      answerText ?? (sent ? (approvedCount === 0 ? "Skip all" : `${review ? "Posted" : "Sent"} ${approvedCount}`) : null),
+    ) ?? { status: "waiting" as const, risk: "high" as const, steps: [] };
+  const liveState: CardState = {
+    ...derivedState,
+    status: sending ? "running" : failed ? "failed" : derivedState.status,
+  };
+  const cardTitle =
+    title?.trim() ||
+    (review
+      ? drafts.length === 1
+        ? "Post review comment"
+        : `Post ${drafts.length} review comments`
+      : drafts.length === 1
+        ? "Send draft"
+        : `Send ${drafts.length} drafts`);
+  const receiptTitle = cardReceiptSummary(syntheticMessage, liveState);
+  const holdActionLabel =
+    drafts.length === 1
+      ? `Hold to ${verb.toLowerCase()}`
+      : approvedCount === drafts.length
+        ? `Hold to ${verb.toLowerCase()} all ${drafts.length}`
+        : `Hold to ${verb.toLowerCase()} ${approvedCount}`;
+
+  const draftSections = (
+    <div className="mt-2 overflow-hidden rounded-lg border border-w-line2 bg-w-field">
       {drafts.map((d, i) => {
-        const skipped = !picks[i].approved;
+        const pick = picks[i] ?? { approved: true, body: d.body };
+        const skipped = !pick.approved;
         return (
           <section key={i} aria-label={d.path ? `Review comment ${i + 1}` : `Draft ${i + 1}`} className={cn(i > 0 && "border-t border-w-line2")}>
             <div className="flex min-h-8 min-w-0 items-center gap-1 border-b border-w-line2/70 bg-w-sand/55 py-1 pl-3 pr-1 text-w-xs">
@@ -1915,8 +2033,12 @@ export function DraftQueue({ drafts, answered, onAnswer }: { drafts: Draft[]; an
                 {d.to ? <> <span className="text-w-faint">to</span> {d.to}</> : null}
                 {d.subject ? <span className="hidden @md:inline"> · {d.subject}</span> : null}
               </span>
-              {sent && <span className={cn("shrink-0 px-1 text-w-2xs font-semibold", skipped ? "text-w-muted" : "text-w-ok")}>{skipped ? "Skipped" : review ? "Posted" : "Sent"}</span>}
-              <CopyButton text={picks[i].body} label={d.path ? "Copy comment" : "Copy draft"} className={cn(CODE_ICON, "p-0! opacity-100!")} />
+              {(sent || answered) && (
+                <span className={cn("shrink-0 px-1 text-w-2xs font-semibold", skipped ? "text-w-muted" : "text-w-ok")}>
+                  {skipped ? "Skipped" : review ? "Posted" : "Sent"}
+                </span>
+              )}
+              <CopyButton text={pick.body} label={d.path ? "Copy comment" : "Copy draft"} className={cn(CODE_ICON, "p-0! opacity-100!")} />
               {!locked && (
                 <>
                   <button
@@ -1953,16 +2075,16 @@ export function DraftQueue({ drafts, answered, onAnswer }: { drafts: Draft[]; an
               <div>
                 {d.path && <p className="mb-1 text-w-2xs font-semibold text-w-muted">Comment</p>}
                 <DraftText
-                  value={picks[i].body}
+                  value={pick.body}
                   label={d.path ? `Comment ${i + 1} text` : `Draft ${i + 1} text`}
                   editing={editing === i && !locked}
                   editable={!locked && !sending}
-                  clamped={draftLong(picks[i].body) && !unfolded.includes(i) && editing !== i}
+                  clamped={draftLong(pick.body) && !unfolded.includes(i) && editing !== i}
                   onChange={(body) => set(i, { body })}
                   onEdit={() => setEditing(i)}
                   onDone={() => setEditing((cur) => (cur === i ? null : cur))}
                 />
-                {draftLong(picks[i].body) && editing !== i && (
+                {draftLong(pick.body) && editing !== i && (
                   <button
                     type="button"
                     aria-expanded={unfolded.includes(i)}
@@ -1978,31 +2100,258 @@ export function DraftQueue({ drafts, answered, onAnswer }: { drafts: Draft[]; an
           </section>
         );
       })}
-      {(!locked || failed) && (
-        <div className="flex flex-wrap items-center gap-2 border-t border-w-line2 bg-w-card px-3 py-2">
-          <span className={cn("min-w-0 flex-1 text-w-2xs", failed ? "text-w-danger" : "text-w-muted")} role={failed ? "alert" : undefined}>
-            {failed
-              ? "That did not go through, so nothing was sent. Try again."
-              : drafts.length === 1
-                ? approvedCount
-                  ? "Ready to send"
-                  : "Skipped"
-                : `${approvedCount} of ${drafts.length} will be ${review ? "posted" : "sent"}`}
-          </span>
-          <button type="button" disabled={sending} onClick={() => void submit()} className={BTN_PRIMARY_SM}>
-            {sending
-              ? review ? "Posting..." : "Sending..."
-              : approvedCount === 0
-                ? "Skip all"
-                : drafts.length === 1
-                  ? verb
-                  : approvedCount === drafts.length
-                    ? `${verb} all ${drafts.length}`
-                    : `${verb} ${approvedCount}`}
-          </button>
+    </div>
+  );
+
+  return (
+    <LiveActionCard
+      state={liveState}
+      title={cardTitle}
+      runningTitle={review ? "Posting" : "Sending"}
+      receiptTitle={receiptTitle}
+      timestamp={timestamp}
+      superseded={superseded}
+      highlighted={highlighted}
+      stacked={stacked}
+      running={sending}
+      error={failed ? "That did not go through, so nothing was sent." : null}
+      onRetry={failed ? () => void submit() : undefined}
+      collapsedDetail={draftSections}
+      footer={
+        canAct && !answered && !sent ? (
+          <>
+            {approvedCount > 0 && (
+              <button type="button" disabled={sending} onClick={() => void skipAll()} className={BTN_SECONDARY_SM}>
+                Not now
+              </button>
+            )}
+            {approvedCount === 0 ? (
+              <button type="button" disabled={sending} onClick={() => void submit()} className={BTN_SECONDARY_SM}>
+                Skip all
+              </button>
+            ) : (
+              <HoldConfirmButton
+                label={holdActionLabel}
+                confirmLabel={`Click again to ${verb.toLowerCase()}`}
+                busyLabel={review ? "Posting" : "Sending"}
+                busy={sending}
+                disabled={sending}
+                onConfirm={() => void submit()}
+              />
+            )}
+          </>
+        ) : null
+      }
+    >
+      {draftSections}
+    </LiveActionCard>
+  );
+}
+
+function askCardTitle(meta: MessageMeta, body: string): string {
+  if (meta.ask_prompt?.trim()) return meta.ask_prompt.trim();
+  if (meta.host_access) return "Allow command";
+  if (meta.apps) return "Allow Mac apps";
+  if (meta.browser_help) return "Browser sign-in";
+  if (meta.plan) return "Approve plan";
+  if (meta.quest_cap) return "Raise task cap";
+  if (meta.t3_runtime_request) {
+    return meta.t3_runtime_request.kind === "user_input" ? "Answer device prompt" : "Approve device action";
+  }
+  const firstLine = body
+    .split("\n")
+    .map((line) => line.replace(/^[#>*\s-]+/, "").trim())
+    .find(Boolean);
+  if (!firstLine) return "Needs your answer";
+  return firstLine.length > 84 ? `${firstLine.slice(0, 81)}...` : firstLine;
+}
+
+export function LiveAskCard({
+  meta,
+  body,
+  answered,
+  answerText,
+  canAct,
+  timestamp,
+  superseded = false,
+  highlighted = false,
+  stacked = false,
+  allowReply = false,
+  scopes,
+  scoped,
+  recommended,
+  browserHelp,
+  promptBody,
+  onAnswer,
+}: {
+  meta: MessageMeta;
+  body: string;
+  answered: boolean;
+  answerText?: string | null;
+  canAct: boolean;
+  timestamp?: string | null;
+  superseded?: boolean;
+  highlighted?: boolean;
+  stacked?: boolean;
+  allowReply?: boolean;
+  scopes?: string[];
+  scoped?: string[];
+  recommended?: string | null;
+  browserHelp?: React.ReactNode;
+  promptBody?: React.ReactNode;
+  onAnswer: (choice: string) => Promise<boolean> | void;
+}) {
+  const [scope, setScope] = useState(scopes?.[0] ?? "");
+  const [replying, setReplying] = useState(false);
+  const [reply, setReply] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [lastChoice, setLastChoice] = useState<string | null>(null);
+
+  const choices = meta.choices ?? [];
+  const withScope = (choice: string) => (scoped?.includes(choice) && scope && scope !== scopes?.[0] ? `${choice} (${scope})` : choice);
+  const syntheticAsk = { meta, body };
+  const state = deriveCardState(syntheticAsk, answered, answerText) ?? { status: "waiting" as const, risk: "low" as const, steps: [] };
+  const title = askCardTitle(meta, body);
+  const bodySaysIt = !!promptBody && (meta.ask_prompt?.trim() === title || body.replace(/^[#>*\s-]+/, "").startsWith(title.replace(/\.\.\.$/, "")));
+  const receiptTitle = cardReceiptSummary(syntheticAsk, state);
+
+  const submitChoice = async (choice: string) => {
+    setLastChoice(choice);
+    setSubmitting(true);
+    setFailed(false);
+    try {
+      const result = await onAnswer(choice);
+      if (result === false) setFailed(true);
+    } catch {
+      setFailed(true);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const hasHighRisk = choices.some((choice) => isHighRiskChoice(choice, state, meta));
+  const retryChoice = lastChoice ?? state.approved_choice ?? choices[0] ?? null;
+  const serverFailed = state.status === "failed";
+
+  return (
+    <LiveActionCard
+      state={state}
+      title={bodySaysIt ? "" : title}
+      runningTitle="Applying"
+      receiptTitle={receiptTitle}
+      timestamp={timestamp}
+      superseded={superseded}
+      highlighted={highlighted}
+      stacked={stacked}
+      running={submitting}
+      error={failed ? "That did not go through. Try again." : null}
+      onRetry={(failed || serverFailed) && retryChoice ? () => void submitChoice(retryChoice) : undefined}
+      collapsedDetail={promptBody}
+      footer={
+        canAct && !answered && hasHighRisk && choices.length > 0 ? (
+          <>
+            {choices.map((choice) => {
+              const highRisk = isHighRiskChoice(choice, state, meta);
+              if (highRisk) {
+                return (
+                  <HoldConfirmButton
+                    key={choice}
+                    label={`Hold: ${choice}`}
+                    confirmLabel={`Click again: ${choice}`}
+                    busy={submitting && lastChoice === withScope(choice)}
+                    disabled={submitting}
+                    onConfirm={() => void submitChoice(withScope(choice))}
+                  />
+                );
+              }
+              return (
+                <button
+                  key={choice}
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void submitChoice(withScope(choice))}
+                  className={BTN_SECONDARY_SM}
+                >
+                  {choice}
+                </button>
+              );
+            })}
+            {allowReply && !replying && (
+              <button type="button" disabled={submitting} onClick={() => setReplying(true)} className={BTN_SECONDARY_SM}>
+                Write reply
+              </button>
+            )}
+          </>
+        ) : null
+      }
+    >
+      {promptBody && <div className={cn("text-w-sm text-w-text", !bodySaysIt && "mt-1.5")}>{promptBody}</div>}
+      {browserHelp && !answered && <div className="mt-2">{browserHelp}</div>}
+      {canAct && !answered && (
+        <div className="mt-2 min-w-0 space-y-2">
+          {scopes && scopes.length > 1 && (
+            <div className="flex flex-wrap items-center gap-2 text-w-xs text-w-muted">
+              <span>Always and similar apply</span>
+              <WSelect
+                size="sm"
+                className="w-52 max-w-full"
+                ariaLabel="Who it applies to"
+                value={scope}
+                onChange={setScope}
+                options={scopes.map((value) => ({ value, label: value.charAt(0).toUpperCase() + value.slice(1) }))}
+              />
+            </div>
+          )}
+          {!hasHighRisk && choices.length > 0 && (
+            <ChoiceList
+              choices={choices}
+              recommended={recommended}
+              onPick={(choice) => void submitChoice(withScope(choice))}
+            >
+              {allowReply && !replying && (
+                <ChoiceRow
+                  icon={<PencilSimple size={12} weight="bold" />}
+                  label={<span className="text-w-text2">Write my own answer</span>}
+                  onPick={() => setReplying(true)}
+                />
+              )}
+            </ChoiceList>
+          )}
+          <AnimatePresence initial={false}>
+            {allowReply && (replying || !choices.length) && (
+              <motion.form
+                key="live-reply-form"
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: "auto" }}
+                exit={{ opacity: 0, height: 0 }}
+                transition={{ duration: 0.18, ease: EASE_SNAP }}
+                className="flex items-end gap-2 overflow-hidden pt-0.5"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const text = reply.trim();
+                  if (text) void submitChoice(text);
+                }}
+              >
+                <TextArea
+                  minRows={2}
+                  maxRows={6}
+                  autoFocus={replying}
+                  value={reply}
+                  onChange={(event) => setReply(event.target.value)}
+                  placeholder="Write your reply..."
+                  aria-label="Your answer"
+                  className={cn(INPUT, "min-w-0")}
+                />
+                <button type="submit" disabled={!reply.trim() || submitting} className={BTN_PRIMARY_SM}>
+                  Send
+                </button>
+              </motion.form>
+            )}
+          </AnimatePresence>
         </div>
       )}
-    </div>
+    </LiveActionCard>
   );
 }
 
@@ -2096,6 +2445,10 @@ export function QuestCard({
   live,
   fullWidth = false,
   roomTaskId,
+  createdAt,
+  highlighted = false,
+  stacked = false,
+  hasLiveJob = false,
 }: {
   meta: MessageMeta;
   body: string;
@@ -2105,6 +2458,10 @@ export function QuestCard({
   live?: React.ReactNode;
   fullWidth?: boolean;
   roomTaskId?: string;
+  createdAt?: string;
+  highlighted?: boolean;
+  stacked?: boolean;
+  hasLiveJob?: boolean;
 }) {
   const quests = useLiveQuests();
   const taskId = typeof meta.task_id === "string" ? meta.task_id : null;
@@ -2117,12 +2474,13 @@ export function QuestCard({
   const prUrl = liveQuest?.pr_url ?? meta.pr_url;
   const outputs = (Array.isArray(meta.outputs) ? meta.outputs : []).filter((o): o is string => typeof o === "string" && o.trim() !== "");
   const results = questResults(outputs, prUrl);
+  const history = Array.isArray(meta.history) ? meta.history : [];
   const durationSecs = typeof meta.timing?.total_secs === "number" && meta.timing.total_secs >= 0
     ? meta.timing.total_secs
     : typeof meta.duration_ms === "number" && meta.duration_ms >= 0
       ? meta.duration_ms / 1000
       : null;
-  const duration = durationSecs === null ? null : formatElapsedCompact(Math.round(durationSecs));
+  const duration = durationSecs === null ? null : formatDuration(Math.round(durationSecs));
   const reviewable = !failed && Boolean(prUrl) && (liveQuest ? liveQuest.status === "review" : !started);
   const progressText = liveQuest ? milestoneProgress(liveQuest.milestones) : null;
   const counted = liveQuest?.milestones?.filter((m) => m.status !== "skipped") ?? [];
@@ -2162,11 +2520,37 @@ export function QuestCard({
           ? "review"
           : "done";
   const progressPct = progress ? Math.min(100, Math.round((progress.done / progress.total) * 100)) : null;
-  return (
-    <div className={cn("@container/task-card w-full overflow-hidden rounded-xl border border-w-line2 bg-w-card", fullWidth ? "max-w-[min(100%,40rem)]" : "max-w-[min(100%,32rem)]")}>
+  const collapsible = !roomTaskId || (taskId !== null && taskId !== roomTaskId);
+  const canAutoCollapse = shouldCollapseQuestCard(meta, liveQuest, Boolean(hasLiveJob || live), collapsible);
+  const [expanded, setExpanded] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState<string | null>(null);
+  const showReceipt = canAutoCollapse && !highlighted;
+  const receiptOpen = !showReceipt || expanded;
+  const titleText = liveQuest?.title ?? meta.title ?? "Task";
+  const receiptStatusLabel = questReceiptLabel(meta, liveQuest);
+  const showHistory = history.length > 1 || (history.length === 1 && Boolean(meta.merged) && history[0].summary && history[0].summary !== displayBody);
+  const stageSteps = buildQuestStageRail(meta, liveQuest, Boolean(hasLiveJob || live));
+  const canRetryQuest = Boolean(failed && taskId);
+  const retryQuest = async () => {
+    if (!taskId || retrying) return;
+    setRetrying(true);
+    setRetryError(null);
+    try {
+      await worldApi.resumeQuest(taskId);
+      window.dispatchEvent(new Event("world:notes-stale"));
+    } catch (err) {
+      setRetryError(err instanceof Error ? err.message : "Could not resume the task.");
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  const cardBody = (
+    <>
       <div className="px-3.5 py-2.5">
         <HeadTag
-          {...(taskId ? { type: "button" as const, onClick: openTask, "aria-label": `Open task room: ${liveQuest?.title ?? meta.title ?? "task"}` } : {})}
+          {...(taskId ? { type: "button" as const, onClick: openTask, "aria-label": `Open task room: ${titleText}` } : {})}
           className={cn("group/embed block w-full text-left", taskId && cn("-mx-1.5 -my-1 w-[calc(100%+0.75rem)] rounded-lg px-1.5 py-1 transition-colors duration-150 hover:bg-w-sand/40", FOCUS, "focus-visible:ring-offset-0"))}
         >
         <span className="flex min-w-0 items-center gap-2 text-w-xs">
@@ -2181,8 +2565,8 @@ export function QuestCard({
               </>
             )}
           </span>
-          {duration && <span className="shrink-0 font-mono text-w-2xs tabular-nums text-w-muted">{duration}</span>}
-          {progress && <span className="shrink-0 font-mono text-w-2xs font-semibold tabular-nums text-w-text2">{progress.label}</span>}
+          {duration && <span className="shrink-0 text-w-2xs tabular-nums text-w-muted">{duration}</span>}
+          {progress && <span className="shrink-0 text-w-2xs font-semibold tabular-nums text-w-text2">{progress.label}</span>}
           {taskId && <ArrowUpRight size={12} weight="bold" aria-hidden className={EMBED_ARROW_CLASS} />}
         </span>
         {(liveQuest?.title ?? meta.title) && <span className="mt-1.5 block text-w-sm font-semibold leading-snug text-w-strong group-hover/embed:text-w-link">{liveQuest?.title ?? meta.title}</span>}
@@ -2191,7 +2575,7 @@ export function QuestCard({
           <ProgressBar value={progress?.done ?? 0} max={progress?.total ?? 100} steps={progress?.total} size="sm" fill="bg-w-ok" label="Task progress" valueText={progress ? `${progress.done} of ${progress.total}` : undefined} className="mt-2" />
         )}
         </HeadTag>
-        {meta.verdict && <p className="mt-1 text-w-2xs font-semibold text-w-text2">Reviewer: {meta.verdict}</p>}
+        {stageSteps.length > 0 && <QuestStageRail steps={stageSteps} />}
         {started && !displayBody && !live && !progress && (
           <p className="mt-1 text-w-xs text-w-text2">
             Work started.
@@ -2217,11 +2601,36 @@ export function QuestCard({
             <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-[0.25rem] px-1 py-1 text-w-xs font-semibold text-w-muted transition-colors hover:bg-w-sand hover:text-w-strong [&::-webkit-details-marker]:hidden">
               <CaretDown size={12} weight="bold" className="transition-transform duration-150 group-open/results:rotate-180 motion-reduce:transition-none" />
               Results
-              <span className="font-mono text-w-2xs font-medium tabular-nums text-w-faint">{results.length}</span>
+              <span className="text-w-2xs font-medium tabular-nums text-w-faint">{results.length}</span>
             </summary>
             <div className="mt-0.5 grid gap-0.5">
               {results.map((result) => <QuestResult key={result.value} {...result} />)}
             </div>
+          </details>
+        )}
+        {showHistory && (
+          <details className="group/history mt-2 border-t border-w-line pt-1.5">
+            <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-[0.25rem] px-1 py-1 text-w-xs font-semibold text-w-muted transition-colors hover:bg-w-sand hover:text-w-strong [&::-webkit-details-marker]:hidden">
+              <CaretDown size={12} weight="bold" className="transition-transform duration-150 group-open/history:rotate-180 motion-reduce:transition-none" />
+              Rounds
+              <span className="text-w-2xs font-medium tabular-nums text-w-faint">{history.length}</span>
+            </summary>
+            <ol className="mt-1 space-y-1.5 pl-1">
+              {history.map((entry, idx) => (
+                <li key={`${entry.at ?? idx}-${idx}`} className="border-l-2 border-w-line2 pl-2.5 text-w-xs">
+                  <div className="flex flex-wrap items-center gap-1.5 text-w-2xs text-w-muted">
+                    <span className="font-semibold capitalize text-w-text2">{entry.status || "update"}</span>
+                    {entry.verdict && <span>· Reviewer: {entry.verdict}</span>}
+                    {entry.at && <span className="ml-auto tabular-nums text-w-faint">{messageStamp(entry.at)}</span>}
+                  </div>
+                  {entry.error ? (
+                    <p className="mt-0.5 text-w-danger">{entry.error}</p>
+                  ) : entry.summary ? (
+                    <p className="mt-0.5 text-w-text2">{previewText(entry.summary)}</p>
+                  ) : null}
+                </li>
+              ))}
+            </ol>
           </details>
         )}
         {taskId && <QuestDecisionSummary taskId={taskId} handles={handles} />}
@@ -2232,9 +2641,16 @@ export function QuestCard({
           </p>
         )}
         {meta.error && meta.error !== meta.reason && <p className="mt-1 text-w-xs text-w-danger">{meta.error}</p>}
+        {retryError && <p role="alert" className="mt-1 text-w-xs font-medium text-w-danger">{retryError}</p>}
       </div>
-      {hasActions && (
+      {(hasActions || canRetryQuest) && (
         <div className="flex flex-wrap items-center gap-1.5 border-t border-w-line bg-w-paper/45 px-3.5 py-2">
+          {canRetryQuest && (
+            <button type="button" disabled={retrying} onClick={() => void retryQuest()} className={BTN_PRIMARY_SM}>
+              <ArrowClockwise size={13} weight="bold" aria-hidden />
+              {retrying ? <Shimmer>Resuming</Shimmer> : "Retry"}
+            </button>
+          )}
           {prUrl && <PrChip url={prUrl} />}
           {showRoomLink && (
             <button type="button" onClick={openTask} className={BTN_SECONDARY_SM}>
@@ -2256,6 +2672,63 @@ export function QuestCard({
           )}
         </div>
       )}
+    </>
+  );
+
+  if (showReceipt) {
+    return (
+      <div
+        className={cn(
+          "@container/task-card w-full overflow-hidden transition-[border-color,background-color] duration-200 ease-w-out motion-reduce:transition-none",
+          stacked
+            ? receiptOpen
+              ? "bg-w-card"
+              : "bg-transparent hover:bg-w-sand/45"
+            : cn(
+                "rounded-lg border",
+                fullWidth ? "max-w-[min(100%,40rem)]" : "max-w-[min(100%,32rem)]",
+                receiptOpen ? "rounded-xl border-w-line2 bg-w-card" : "border-w-line/80 bg-w-card/55 hover:border-w-line2 hover:bg-w-sand/45",
+              ),
+        )}
+      >
+        <button
+          type="button"
+          onClick={() => setExpanded((open) => !open)}
+          aria-expanded={receiptOpen}
+          className={cn(
+            "group/receipt flex w-full min-w-0 items-center gap-2 px-2.5 py-1.5 text-left text-w-xs transition-colors",
+            FOCUS,
+            "focus-visible:ring-offset-0",
+          )}
+        >
+          <StatusIcon status={badgeStatus} size={13} />
+          <span className="min-w-0 flex-1 truncate font-medium text-w-strong group-hover/receipt:text-w-link">{titleText}</span>
+          <span className="shrink-0 text-w-2xs font-semibold text-w-muted">{receiptStatusLabel}</span>
+          {(duration || createdAt) && (
+            <span className="hidden shrink-0 text-w-2xs tabular-nums text-w-faint @sm/task-card:inline">
+              {duration ?? (createdAt ? messageStamp(createdAt) : "")}
+            </span>
+          )}
+          <CaretRight
+            size={11}
+            weight="bold"
+            aria-hidden
+            className={cn(
+              "shrink-0 text-w-faint transition-transform duration-200 ease-w-out group-hover/receipt:text-w-strong motion-reduce:transition-none",
+              receiptOpen && "rotate-90 text-w-text2",
+            )}
+          />
+        </button>
+        <CollapsibleContent open={receiptOpen} contentClassName="border-t border-w-line">
+          {cardBody}
+        </CollapsibleContent>
+      </div>
+    );
+  }
+
+  return (
+    <div className={cn("@container/task-card w-full overflow-hidden rounded-xl border border-w-line2 bg-w-card", fullWidth ? "max-w-[min(100%,40rem)]" : "max-w-[min(100%,32rem)]")}>
+      {cardBody}
     </div>
   );
 }
@@ -2472,19 +2945,61 @@ export function useAttachments() {
 
 const ATTACH_ROW = "relative z-1 flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left outline-hidden focus-visible:bg-w-sand";
 
-export function SendButton({ disabled, label = "Send", busy }: { disabled?: boolean; label?: string; busy?: boolean }) {
+const STOP_ARM_MS = 400;
+
+export function SendButton({
+  disabled,
+  label = "Send",
+  busy,
+  empty = false,
+  replying = false,
+  stopping = false,
+  onStop,
+}: {
+  disabled?: boolean;
+  label?: string;
+  busy?: boolean;
+  empty?: boolean;
+  replying?: boolean;
+  stopping?: boolean;
+  onStop?: () => void;
+}) {
+  const reduced = useReducedMotion();
+  const live = !!onStop && (replying || stopping);
+  const mode = live && (stopping || (empty && !busy)) ? "stop" : live ? "queue" : "send";
+  const armedAt = useRef(0);
+  useEffect(() => {
+    if (mode === "stop") armedAt.current = performance.now() + STOP_ARM_MS;
+  }, [mode]);
+  const stop = mode === "stop";
   const status = label === "Reply" ? "Replying" : label === "Answer" ? "Answering" : label === "Ask" ? "Asking" : "Sending";
+  const Icon = stop ? Stop : mode === "queue" ? ListPlus : ArrowUp;
   return (
     <button
-      type="submit"
-      disabled={disabled}
-      aria-label={busy ? status : label}
-      aria-busy={busy || undefined}
-      title={label}
-      className={cn(CHUNKY, "inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1.5 bg-w-action px-2 text-w-xs font-semibold text-w-onaction hover:bg-w-action-hover active:translate-y-0.5 @[22rem]/composer:min-w-17 @[22rem]/composer:px-2.5 @[22rem]/composer:text-w-sm touch:h-9 touch:min-w-9")}
+      type={stop ? "button" : "submit"}
+      disabled={stop ? stopping : disabled}
+      onClick={
+        stop
+          ? (e) => {
+              e.preventDefault();
+              if (performance.now() >= armedAt.current) onStop?.();
+            }
+          : undefined
+      }
+      aria-label={stop ? (stopping ? "Stopping the reply" : "Stop the reply") : busy ? status : mode === "queue" ? "Send after this reply" : label}
+      aria-busy={busy || stopping || undefined}
+      title={stop ? "Stop the reply (Esc)" : mode === "queue" ? "Send after this reply" : label}
+      className={cn(
+        CHUNKY,
+        "grid size-7 shrink-0 place-items-center overflow-hidden touch:size-9",
+        stop ? "bg-w-stop text-w-onstop hover:bg-w-stop-hover" : "bg-w-action text-w-onaction hover:bg-w-action-hover",
+      )}
     >
-      <PaperPlaneRight size={14} weight="bold" />
-      <span className="hidden @[22rem]/composer:inline">{busy ? <Shimmer>{status}</Shimmer> : label}</span>
+      <AnimatePresence initial={false}>
+        <motion.span key={mode} {...(reduced ? SWAP_MOTION : SLOT_ICON_MOTION)} className="[grid-area:1/1]">
+          <Icon size={stop ? 13 : 15} weight={stop ? "fill" : "bold"} />
+        </motion.span>
+      </AnimatePresence>
     </button>
   );
 }
@@ -2881,6 +3396,7 @@ export function TurnControls({
           menuWidth="menu"
           cli={agent.cli}
           ariaLabel="Model for this message"
+          mark={!onAgentUpdated}
           className={cn("h-7! w-auto whitespace-nowrap rounded-md! border-0! bg-transparent! px-2! shadow-none! hover:bg-w-sand!", compact ? "max-w-32 @[24rem]/composer:max-w-40 @[28rem]/composer:max-w-48" : "max-w-36 @[24rem]/composer:max-w-44 @2xl/composer:max-w-56")}
           value={options.model ?? ""}
           onChange={(v) => onChange({ model: v === agent.model ? "" : v })}
@@ -2899,7 +3415,6 @@ export function TurnControls({
         defaultEffort={agent.reasoning_effort}
         value={options.effort ?? ""}
         onChange={(v) => onChange({ effort: v })}
-        compact={compact}
         className="[&_button]:h-7! [&_button]:border-0! [&_button]:bg-transparent! [&_button]:shadow-none! [&_button]:hover:bg-w-sand!"
       />
       <AnimatePresence initial={false}>
@@ -2976,6 +3491,7 @@ export function AsideControls({ agent, choice, onChange }: { agent: WorldAgent; 
           menuWidth="menu"
           cli={cli}
           ariaLabel="Model for this aside"
+          mark={false}
           className="h-7! w-auto max-w-36 whitespace-nowrap rounded-md! border-0! bg-transparent! px-2! shadow-none! hover:bg-w-sand! @[24rem]/composer:max-w-44 @2xl/composer:max-w-56"
           value={choice.model ?? ""}
           onChange={(v) => onChange({ ...choice, model: own && v === agent.model ? undefined : v || undefined })}
@@ -2993,7 +3509,6 @@ export function AsideControls({ agent, choice, onChange }: { agent: WorldAgent; 
         defaultEffort={own ? agent.reasoning_effort : null}
         value={choice.effort ?? ""}
         onChange={(v) => onChange({ ...choice, effort: v || undefined })}
-        compact
         className="[&_button]:h-7! [&_button]:border-0! [&_button]:bg-transparent! [&_button]:shadow-none! [&_button]:hover:bg-w-sand!"
       />
       <span className="hidden @2xl/composer:inline">{own ? "Same memory, pick a smaller model for a quicker answer." : "Fresh mind with their notes, no full memory."}</span>

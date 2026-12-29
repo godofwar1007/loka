@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { CaretDown, Hammer, HandWaving, WarningCircle } from "@phosphor-icons/react";
+import { CaretDown, CheckCircle, Hammer, HandWaving, WarningCircle, XCircle } from "@phosphor-icons/react";
 import { CollapsibleContent } from "./controls";
 import { Shimmer } from "./shimmer";
 import { ThoughtMatrix } from "./thought-matrix";
@@ -95,7 +95,7 @@ export function JobList({
             )}
           </span>
         </span>
-        <span className={cn("shrink-0 font-mono text-w-2xs tabular-nums text-w-muted transition-opacity duration-150", open && "opacity-0")}>{elapsed(lead.started_at, now)}</span>
+        <span className={cn("shrink-0 text-w-2xs tabular-nums text-w-muted transition-opacity duration-150", open && "opacity-0")}>{elapsed(lead.started_at, now)}</span>
         <CaretDown size={13} weight="bold" className={cn("shrink-0 text-w-muted transition-transform duration-200", open && "rotate-180")} />
       </button>
       <CollapsibleContent open={open}>
@@ -114,7 +114,7 @@ export function JobList({
                   <span className="min-w-0 flex-1">
                     <span className="flex min-w-0 items-baseline gap-2">
                       <span className="min-w-0 flex-1 truncate font-semibold leading-snug text-w-strong">{job.title ?? "Untitled task"}</span>
-                      <span className="shrink-0 font-mono text-w-2xs tabular-nums text-w-muted">{elapsed(job.started_at, now)}</span>
+                      <span className="shrink-0 text-w-2xs tabular-nums text-w-muted">{elapsed(job.started_at, now)}</span>
                     </span>
                     <span key={job.activity ?? (queued ? "queued" : "starting")} className="mt-0.5 flex min-w-0 animate-fade-in items-center gap-1.5 overflow-hidden text-w-2xs">
                       <span className="shrink-0 rounded-[0.25rem] border border-w-line bg-w-sand/85 px-1.5 py-px text-w-3xs font-medium text-w-muted">
@@ -157,7 +157,7 @@ export function LiveJobLine({ job }: { job: AgentJob }) {
           <Shimmer className="block truncate">{job.activity ?? "Working on it"}</Shimmer>
         )}
       </span>
-      <span className="shrink-0 font-mono text-w-2xs tabular-nums text-w-muted">{elapsed(job.started_at, now)}</span>
+      <span className="shrink-0 text-w-2xs tabular-nums text-w-muted">{elapsed(job.started_at, now)}</span>
     </p>
   );
 }
@@ -188,6 +188,8 @@ export function AgentStatus({ agent, size = 12, detail = true }: { agent: WorldA
 
 export function StatusMark({ status, working = false, size = 13, className }: { status: string; working?: boolean; size?: number; className?: string }) {
   if (status === "thinking") return <Shimmer className={cn("shrink-0 text-w-3xs", className)}>thinking</Shimmer>;
+  if (status === "pass") return <CheckCircle size={size} weight="bold" aria-label="Passed" className={cn("shrink-0 text-w-ok", className)} />;
+  if (status === "fail") return <XCircle size={size} weight="bold" aria-label="Failed" className={cn("shrink-0 text-w-danger", className)} />;
   if (status === "error") return <WarningCircle size={size} weight="bold" aria-label="Something went wrong" className={cn("shrink-0 text-w-danger", className)} />;
   if (status === "waiting") return <HandWaving size={size} weight="bold" aria-label="Waiting on you" className={cn("shrink-0 text-w-alert", className)} />;
   if (working) return <Hammer size={size} weight="bold" aria-label="On a task" className={cn("shrink-0 text-w-link", className)} />;

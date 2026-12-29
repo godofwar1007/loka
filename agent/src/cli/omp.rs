@@ -83,6 +83,7 @@ impl CliRuntimeAdapter for OmpAdapter {
             let mut cmd = crate::model_catalog::command("omp")?;
             cmd.env_remove("OMP_PROFILE").env_remove("PI_PROFILE");
             cmd.env("PI_CODING_AGENT_DIR", run_dir.path());
+            let stencil = crate::omp::share_stencil(&mut cmd, false).await;
             cmd.args(["models", "--json"]);
             let listing: Value = serde_json::from_str(&crate::model_catalog::output(cmd).await?)?;
             let models_yml = tokio::fs::read_to_string(config.join("models.yml")).await.ok();
@@ -90,7 +91,7 @@ impl CliRuntimeAdapter for OmpAdapter {
                 listing.get("models").is_some_and(Value::is_array),
                 "omp returned no model list"
             );
-            Ok(crate::model_catalog::parse_omp(&listing, models_yml.as_deref()))
+            Ok(crate::model_catalog::parse_omp(&listing, models_yml.as_deref(), stencil.then_some(crate::key_proxy::STENCIL)))
         })
     }
 

@@ -1,19 +1,23 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { CaretRight, Check, Copy, WarningCircle } from "@phosphor-icons/react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Dispatch, type SetStateAction } from "react";
+import { CaretRight, Check, Copy, FileText } from "@phosphor-icons/react";
+import { formatDuration, formatDurationMs } from "@/lib/duration";
 import { cn } from "@/lib/utils";
 import { useCopy } from "@/lib/copy";
 import { ByteBudgetLru } from "@/lib/portrait-cache";
-import { formatThoughtDuration, getLiveRun, type LiveBlock } from "@/lib/live-stream";
-import { extractSourceChips, formatElapsedCompact, parseThoughtSteps, type ParsedThoughtStep } from "@/lib/thought-steps";
+import { formatThoughtDuration, getLiveRun, thoughtDurationOf, type LiveBlock } from "@/lib/live-stream";
+import { FINISHED, QUIET_AFTER_SECS, quietFor, type OutcomeTone, type ReplyOutcome } from "@/lib/reply-outcome";
+import { extractSourceChips, parseThoughtSteps, type ParsedThoughtStep } from "@/lib/thought-steps";
+import { useOnline } from "@/lib/use-online";
 import { worldApi, WorldApiError, type TranscriptBlock, type TranscriptState, type WorldAgent } from "@/lib/world";
 import { ConnectionMark } from "./connection-mark";
 import { CollapsibleContent } from "./controls";
-import { classifyToolKind, PhaseText, RaySpinner, ReasoningContent, RunActivitySummary, ToolKindTile, type ActivityToolKind } from "./agentic-ui";
+import { classifyToolKind, PhaseText, ReasoningContent, RunActivitySummary, ToolKindTile, type ActivityToolKind } from "./agentic-ui";
 import { AgentProfileAvatar } from "./profile-card";
 import { quoteProps } from "./quote";
-import { ThoughtMatrix, type RailBand } from "./thought-matrix";
+import { OutcomeLine } from "./stop-reply";
+import { ThoughtMatrix, type RailBand, type RailSegment } from "./thought-matrix";
 import { Shimmer } from "./work-ui";
 
 const PREF_KEY = "world.transcript.thinking";
@@ -30,11 +34,15 @@ function readPref(): boolean {
   }
 }
 
-export function setThinkingPref(open: boolean) {
+function rememberThinkingPref(open: boolean) {
   if (typeof window === "undefined") return;
   try {
     window.localStorage.setItem(PREF_KEY, open ? "open" : "closed");
   } catch {}
+}
+
+export function setThinkingPref(open: boolean) {
+  rememberThinkingPref(open);
   for (const listener of prefListeners) listener();
 }
 
@@ -53,6 +61,12 @@ function subscribePref(listener: () => void): () => void {
 export function useThinkingPref(): [boolean, (open: boolean) => void] {
   const expanded = useSyncExternalStore(subscribePref, readPref, () => false);
   return [expanded, setThinkingPref];
+}
+
+function useThoughtOpen(): [boolean, Dispatch<SetStateAction<boolean>>] {
+  const [open, setOpen] = useState<boolean>(readPref);
+  useEffect(() => subscribePref(() => setOpen(readPref())), []);
+  return [open, setOpen];
 }
 
 export function readChatThinkingPref(): boolean {
@@ -126,127 +140,227 @@ function formatToolDetail(input: unknown): string {
   }
 }
 
-function formatMs(ms: number): string {
-  if (ms < 1000) return `${ms}ms`;
-  if (ms < 10000) return `${(ms / 1000).toFixed(ms % 1000 ? 1 : 0)}s`;
-  const secs = Math.round(ms / 1000);
-  if (secs < 60) return `${secs}s`;
-  return `${Math.floor(secs / 60)}m ${secs % 60}s`;
-}
-
 function stepWeights(steps: readonly { length: number }[]): number[] | undefined {
   if (steps.length === 0) return undefined;
   const max = Math.max(1, ...steps.map((s) => s.length));
   return steps.map((s) => 0.25 + 0.7 * Math.min(1, s.length / max));
 }
 
-function ThoughtRailSteps({
+type StepState = OutcomeTone | "running";
+
+const STEP_WORD: Record<StepState, { text: string; tone: string }> = {
+  running: { text: "Running", tone: "sr-only" },
+  ok: { text: "Done", tone: "sr-only" },
+  quiet: { text: "Stopped", tone: "text-w-muted" },
+  warn: { text: "Interrupted", tone: "text-w-warn" },
+  danger: { text: "Failed", tone: "text-w-danger" },
+};
+
+function StepWord({ state, thought = false, className }: { state: StepState; thought?: boolean; className?: string }) {
+  const word = STEP_WORD[state];
+  return <span className={cn("shrink-0 font-medium motion-safe:animate-w-fade", className, word.tone)}>{thought && state === "danger" ? STEP_WORD.warn.text : word.text}</span>;
+}
+
+function endStep(outcome: ReplyOutcome): StepItem[] {
+  if (outcome.tone === "ok") return [];
+  return [{ kind: "thought", id: "end", state: outcome.tone, step: { id: "end", title: `${outcome.label.split(",")[0]} while answering`, detail: "", sources: [] } }];
+}
+
+function thoughtItems(steps: readonly ParsedThoughtStep[], last: StepState): StepItem[] {
+  return steps.map((step, index) => ({ kind: "thought", id: step.id, step, state: index === steps.length - 1 ? last : "ok" }));
+}
+
+type StepItem =
+  | { kind: "thought"; id: string; step: ParsedThoughtStep; state: StepState }
+  | { kind: "tool"; id: string; tool: ToolBlock; state: StepState };
+
+function ThoughtStep({ step, state, hot, onEnter }: { step: ParsedThoughtStep; state: StepState; hot: boolean; onEnter: () => void }) {
+  return (
+    <div
+      onMouseEnter={onEnter}
+      className={cn(
+        "min-w-0 rounded-lg px-2 py-1 transition-colors duration-150",
+        hot && "bg-w-sand/45",
+      )}
+    >
+      <p className="min-w-0 wrap-break-word text-w-xs leading-4.5">
+        <span className={cn("mr-2 font-semibold", step.id === "end" ? STEP_WORD[state].tone : "text-w-strong")}>{state === "running" ? <Shimmer>{step.title}</Shimmer> : step.title}</span>
+        {step.id !== "end" && <StepWord state={state} thought className="inline-block" />}
+      </p>
+      {step.detail && <ReasoningContent text={step.detail} className="mt-0.5 text-w-xs text-w-text2" />}
+    </div>
+  );
+}
+
+function StepRail({
   seed,
-  steps,
+  items,
   weights,
-  truncated,
+  note,
   quoteSource,
   quoteLabel,
 }: {
   seed: string;
-  steps: ParsedThoughtStep[];
+  items: readonly StepItem[];
   weights?: readonly number[];
-  truncated?: boolean;
+  note?: string | null;
   quoteSource?: string;
   quoteLabel?: string;
 }) {
   const listRef = useRef<HTMLDivElement | null>(null);
   const [hovered, setHovered] = useState<number | null>(null);
-  const [band, setBand] = useState<RailBand | null>(null);
-
-  const measureBand = useCallback((index: number | null) => {
-    setHovered(index);
-    if (index === null || !listRef.current) {
-      setBand(null);
-      return;
-    }
-    const target = listRef.current.children[index] as HTMLElement | undefined;
-    if (!target) {
-      setBand(null);
-      return;
-    }
-    const parentRect = listRef.current.getBoundingClientRect();
-    const targetRect = target.getBoundingClientRect();
-    setBand({ top: targetRect.top - parentRect.top, bottom: targetRect.bottom - parentRect.top });
+  const [bands, setBands] = useState<RailBand[]>([]);
+  const measure = useCallback(() => {
+    const list = listRef.current;
+    if (!list) return;
+    const top = list.getBoundingClientRect().top;
+    const next = [...list.querySelectorAll<HTMLElement>(":scope > [data-step]")].map((el) => {
+      const rect = el.getBoundingClientRect();
+      return { top: rect.top - top, bottom: rect.bottom - top };
+    });
+    setBands((was) => (was.length === next.length && was.every((band, i) => band.top === next[i].top && band.bottom === next[i].bottom) ? was : next));
   }, []);
 
-  const hoveredRef = useRef<number | null>(null);
-  hoveredRef.current = hovered;
-
   useEffect(() => {
-    const el = listRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => {
-      if (hoveredRef.current !== null) measureBand(hoveredRef.current);
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [measureBand]);
+    measure();
+    const list = listRef.current;
+    if (!list || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [measure, items.length]);
+
+  const states = items.map((item) => item.state).join();
+  const segments = useMemo<RailSegment[]>(
+    () => states.split(",").flatMap((state, i) => (bands[i] ? [{ ...bands[i], accent: state === "running" ? "teal" : (state as OutcomeTone) }] : [])),
+    [bands, states],
+  );
 
   return (
-    <div
-      {...(quoteSource ? quoteProps(quoteSource, quoteLabel ?? "Reasoning") : {})}
-      className="mt-2 max-h-72 select-text overflow-y-auto overflow-x-hidden pr-1 pt-0.5"
-    >
-      <div className="grid min-w-0 grid-cols-[1.125rem_minmax(0,1fr)] gap-2 @sm/think:grid-cols-[1.5rem_minmax(0,1fr)] @sm/think:gap-2.5">
-        <div className="self-stretch pt-0.5">
-          <ThoughtMatrix mode="rail" seed={seed} weights={weights} activeBand={band} className="h-full w-full" />
+    <div {...(quoteSource ? quoteProps(quoteSource, quoteLabel ?? "Reasoning") : {})} className="max-h-80 select-text overflow-y-auto overflow-x-hidden pr-1 pt-0.5">
+      <div className="grid min-w-0 grid-cols-[1.25rem_minmax(0,1fr)] gap-3">
+        <div className="relative self-stretch">
+          <ThoughtMatrix mode="rail" seed={seed} weights={weights} activeBand={hovered === null ? null : (bands[hovered] ?? null)} segments={segments} className="absolute inset-0 h-full w-full" />
         </div>
-        <div ref={listRef} className="relative min-w-0 space-y-1.5" onMouseLeave={() => measureBand(null)}>
-          {steps.map((step, index) => {
-            const hot = hovered === index;
-            return (
-              <div
-                key={step.id}
-                onMouseEnter={() => measureBand(index)}
-                className={cn(
-                  "min-w-0 rounded-lg border px-2 py-1.5 transition-[border-color,background-color] duration-150 @sm/think:px-2.5",
-                  hot ? "border-w-teal/40 bg-w-aqua/25" : "border-transparent hover:border-w-line/70 hover:bg-w-sand/35",
-                )}
-              >
-                <p className={cn("wrap-break-word text-w-xs font-semibold transition-colors", hot ? "text-w-link" : "text-w-strong")}>
-                  {step.title}
-                </p>
-                {step.detail && <ReasoningContent text={step.detail} className="mt-0.5 text-w-xs text-w-text2" />}
-                {step.sources.length > 0 && (
-                  <div className="mt-1.5 flex flex-wrap gap-1">
-                    {step.sources.map((src) => (
-                      <span
-                        key={src}
-                        className="max-w-full truncate rounded-[0.3125rem] border border-w-line bg-w-field px-1.5 py-px font-mono text-w-3xs text-w-muted"
-                      >
-                        {src}
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-          {truncated && (
-            <p className="px-2 pt-0.5 text-w-2xs text-w-faint @sm/think:px-2.5">Clipped to keep the page responsive.</p>
-          )}
+        <div ref={listRef} className="relative min-w-0" onMouseLeave={() => setHovered(null)}>
+          {items.map((item, index) => (
+            <div key={item.id} data-step className="motion-safe:animate-w-fade">
+              {item.kind === "tool" ? (
+                <SettledToolStep step={item.tool} state={item.state} hot={hovered === index} onEnter={() => setHovered(index)} />
+              ) : (
+                <ThoughtStep step={item.step} state={item.state} hot={hovered === index} onEnter={() => setHovered(index)} />
+              )}
+            </div>
+          ))}
+          {note && <p className="px-2 pt-0.5 text-w-2xs text-w-muted">{note}</p>}
         </div>
       </div>
     </div>
   );
 }
 
+function ThoughtCaret({ open }: { open: boolean }) {
+  return (
+    <CaretRight
+      aria-hidden
+      size={12}
+      weight="bold"
+      className={cn(
+        "h-[1lh] shrink-0 text-w-faint transition-transform ease-[cubic-bezier(0.215,0.61,0.355,1)] group-hover:text-w-strong motion-reduce:transition-none",
+        open ? "rotate-90 text-w-text2 duration-[320ms]" : "duration-[240ms]",
+      )}
+    />
+  );
+}
+
+function ThoughtFrame({
+  open,
+  shown = open,
+  onToggle,
+  busy,
+  mark,
+  live = false,
+  agent,
+  onOpenAgent,
+  label,
+  ownCaret = false,
+  className,
+  children,
+}: {
+  open: boolean;
+  shown?: boolean;
+  onToggle?: () => void;
+  busy?: boolean;
+  mark: ReactNode;
+  live?: boolean;
+  agent?: WorldAgent | null;
+  onOpenAgent?: (id: string) => void;
+  label: ReactNode;
+  ownCaret?: boolean;
+  className?: string;
+  children?: ReactNode;
+}) {
+  return (
+    <div className={cn("@container/think mb-1 min-w-0 max-w-full", className)}>
+      <div className="-ml-2.5 w-fit min-w-0 max-w-[min(42rem,calc(100%+0.625rem))] overflow-hidden rounded-lg motion-safe:animate-w-fade">
+        <div className={cn("flex w-fit min-w-0 max-w-full items-start gap-1.5 rounded-lg px-2.5 py-0.5 transition-colors duration-150 ease-w-out", onToggle && !open && "hover:bg-w-sand/55")}>
+          {agent && (
+            <AgentProfileAvatar agent={agent} size={18} rounded="rounded-[0.3125rem]" onOpen={onOpenAgent ? () => onOpenAgent(agent.id) : undefined} />
+          )}
+          <button
+            type="button"
+            disabled={!onToggle}
+            aria-busy={busy}
+            aria-expanded={onToggle ? open : undefined}
+            onClick={onToggle}
+            className="group flex min-w-0 items-start gap-2 rounded-lg text-left text-w-xs text-w-muted transition-colors enabled:hover:text-w-strong"
+          >
+            <span className={cn("grid h-[1lh] shrink-0 items-center overflow-hidden transition-[width] duration-200 ease-w-out motion-reduce:transition-none", live && !open ? "w-3.5" : "w-8")}>{mark}</span>
+            {label}
+            {onToggle && !ownCaret && <ThoughtCaret open={open} />}
+          </button>
+        </div>
+        {children && (
+          <CollapsibleContent open={shown} contentClassName="px-2.5 pb-1">
+            {children}
+          </CollapsibleContent>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ThoughtLabel({ children }: { children: ReactNode }) {
+  return <span className="min-w-0 truncate font-medium text-w-text2 group-hover:text-w-strong motion-safe:animate-w-fade">{children}</span>;
+}
+
+function ThoughtGlance({ files, steps }: { files: readonly string[]; steps: number }) {
+  const text = files.length > 0 ? `${files.length} ${files.length === 1 ? "file" : "files"}` : steps > 1 ? `${steps} steps` : null;
+  if (!text) return null;
+  return (
+    <span title={files.length > 0 ? `Mentioned: ${files.join(", ")}` : undefined} className="hidden h-[1lh] shrink-0 items-center gap-1 tabular-nums text-w-muted motion-safe:animate-w-fade @min-[14rem]/think:inline-flex">
+      {files.length > 0 && <FileText size={12} weight="bold" aria-hidden className="shrink-0" />}
+      <PhaseText text={text} live={false} />
+    </span>
+  );
+}
+
+export function OutcomeRow({ outcome, hint, seed }: { outcome: ReplyOutcome; hint?: string | null; seed: string }) {
+  return (
+    <ThoughtFrame open={false} mark={<ThoughtMatrix mode="compact" seed={seed} accent={outcome.tone} pattern={outcome.pattern} className="h-3.5 w-full -translate-y-0.5" />} label={<OutcomeLine outcome={outcome} hint={hint} />} />
+  );
+}
+
 function SettledToolStep({
   step,
+  state,
   hot,
   onEnter,
-  onExpandChange,
 }: {
   step: ToolBlock;
+  state: StepState;
   hot: boolean;
   onEnter: () => void;
-  onExpandChange: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [copiedIn, copyIn] = useCopy();
@@ -260,21 +374,14 @@ function SettledToolStep({
   const toggle = () => {
     if (!expandable) return;
     setOpen((was) => !was);
-    window.requestAnimationFrame(onExpandChange);
   };
 
   return (
     <div
       onMouseEnter={onEnter}
       className={cn(
-        "rounded-lg border px-2 py-1.5 transition-[border-color,background-color] duration-150",
-        step.is_error
-          ? "border-w-danger/35 bg-w-rose/25"
-          : hot
-            ? "border-w-teal/40 bg-w-aqua/25"
-            : open
-              ? "border-w-line2 bg-w-paper/80"
-              : "border-transparent hover:border-w-line/70 hover:bg-w-sand/35",
+        "rounded-lg px-2 py-1 transition-colors duration-150",
+        step.is_error ? "bg-w-rose/35" : (hot || open) && "bg-w-sand/45",
       )}
     >
       <button
@@ -288,19 +395,15 @@ function SettledToolStep({
         )}
       >
         <ToolKindTile kind={kind} size="xs" error={Boolean(step.is_error)} />
-        <span className={cn("shrink-0 font-mono font-semibold", hot ? "text-w-link" : "text-w-strong")}>{step.tool}</span>
+        <span className="shrink-0 font-mono font-semibold text-w-strong">{step.tool}</span>
         {preview && <span className="min-w-0 flex-1 truncate font-mono text-w-muted">{preview}</span>}
         <span className="ml-auto flex shrink-0 items-center gap-1.5">
+          <StepWord state={state} />
           {typeof step.duration_ms === "number" && (
-            <span className="rounded-[0.3125rem] border border-w-line bg-w-field px-1 py-px font-mono text-w-3xs tabular-nums text-w-muted">
-              {formatMs(step.duration_ms)}
+            <span className="rounded-[0.3125rem] border border-w-line bg-w-field px-1 py-px text-w-3xs tabular-nums text-w-muted">
+              {formatDurationMs(step.duration_ms)}
             </span>
           )}
-          {step.is_error ? (
-            <WarningCircle size={11} weight="fill" aria-hidden className="text-w-danger" />
-          ) : output ? (
-            <Check size={11} weight="bold" aria-hidden className="text-w-ok" />
-          ) : null}
           {expandable && (
             <CaretRight
               size={10}
@@ -316,7 +419,7 @@ function SettledToolStep({
       </button>
       {expandable && (
         <CollapsibleContent open={open}>
-          <div className="mt-2 space-y-2 border-t border-w-line/70 pt-2">
+          <div className="mt-1.5 space-y-2 pb-1">
             {inputDetail && (
               <div>
                 <div className="mb-1 flex items-center justify-between text-w-2xs font-medium text-w-muted">
@@ -365,118 +468,12 @@ function SettledToolStep({
   );
 }
 
-function SettledTimelinePanel({
-  seed,
-  items,
-  weights,
-  quoteSource,
-  quoteLabel,
-  incomplete,
-}: {
-  seed: string;
-  items: SettledTimelineItem[];
-  weights?: readonly number[];
-  quoteSource: string;
-  quoteLabel: string;
-  incomplete?: boolean;
-}) {
-  const listRef = useRef<HTMLDivElement | null>(null);
-  const [hovered, setHovered] = useState<number | null>(null);
-  const [band, setBand] = useState<RailBand | null>(null);
-
-  const measureBand = useCallback((index: number | null) => {
-    setHovered(index);
-    if (index === null || !listRef.current) {
-      setBand(null);
-      return;
-    }
-    const target = listRef.current.children[index] as HTMLElement | undefined;
-    if (!target) {
-      setBand(null);
-      return;
-    }
-    const parentRect = listRef.current.getBoundingClientRect();
-    const targetRect = target.getBoundingClientRect();
-    setBand({ top: targetRect.top - parentRect.top, bottom: targetRect.bottom - parentRect.top });
-  }, []);
-
-  const hoveredRef = useRef<number | null>(null);
-  hoveredRef.current = hovered;
-
-  useEffect(() => {
-    const el = listRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => {
-      if (hoveredRef.current !== null) measureBand(hoveredRef.current);
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [measureBand]);
-
-  return (
-    <div
-      {...quoteProps(quoteSource, quoteLabel)}
-      className="max-h-80 select-text overflow-y-auto overflow-x-hidden pr-1"
-    >
-      <div className="grid min-w-0 grid-cols-[1.125rem_minmax(0,1fr)] gap-2 @sm/think:grid-cols-[1.5rem_minmax(0,1fr)] @sm/think:gap-2.5">
-        <div className="self-stretch pt-0.5">
-          <ThoughtMatrix mode="rail" seed={seed} weights={weights} activeBand={band} className="h-full w-full" />
-        </div>
-        <div ref={listRef} className="relative min-w-0 space-y-1.5" onMouseLeave={() => measureBand(null)}>
-          {items.map((item, index) => {
-            const hot = hovered === index;
-            if (item.kind === "tool") {
-              return (
-                <SettledToolStep
-                  key={item.id}
-                  step={item.tool}
-                  hot={hot}
-                  onEnter={() => measureBand(index)}
-                  onExpandChange={() => measureBand(index)}
-                />
-              );
-            }
-            return (
-              <div
-                key={item.id}
-                onMouseEnter={() => measureBand(index)}
-                className={cn(
-                  "min-w-0 rounded-lg border px-2 py-1.5 transition-[border-color,background-color] duration-150 @sm/think:px-2.5",
-                  hot ? "border-w-teal/40 bg-w-aqua/25" : "border-transparent hover:border-w-line/70 hover:bg-w-sand/35",
-                )}
-              >
-                <p className={cn("wrap-break-word text-w-xs font-semibold transition-colors", hot ? "text-w-link" : "text-w-strong")}>
-                  {item.step.title}
-                </p>
-                {item.step.detail && <ReasoningContent text={item.step.detail} className="mt-0.5 text-w-xs text-w-text2" />}
-                {item.step.sources.length > 0 && (
-                  <div className="mt-1.5 flex flex-wrap gap-1">
-                    {item.step.sources.map((src) => (
-                      <span
-                        key={src}
-                        className="max-w-full truncate rounded-[0.3125rem] border border-w-line bg-w-field px-1.5 py-px font-mono text-w-3xs text-w-muted"
-                      >
-                        {src}
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-          {incomplete && (
-            <p className="px-2 pt-0.5 text-w-2xs text-w-faint @sm/think:px-2.5">Showing reasoning from the most recent steps.</p>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
 export function LiveThinkingBlock({
   block,
   answerStarted = false,
   since = null,
+  outcome = FINISHED,
+  hint,
   agent,
   onOpenAgent,
   className,
@@ -486,213 +483,84 @@ export function LiveThinkingBlock({
   block: LiveBlock;
   answerStarted?: boolean;
   since?: number | null;
+  outcome?: ReplyOutcome;
+  hint?: string | null;
   agent?: WorldAgent | null;
   onOpenAgent?: (id: string) => void;
   className?: string;
   quoteSource?: string;
   quoteLabel?: string;
 }) {
-  const [prefExpanded, setPref] = useThinkingPref();
-  const [open, setOpen] = useState<boolean>(prefExpanded);
-  useEffect(() => {
-    setOpen(prefExpanded);
-  }, [prefExpanded]);
-  const [copied, copy] = useCopy();
+  const [open, setOpen] = useThoughtOpen();
+  const online = useOnline();
   const mountStartRef = useRef<number>(Date.now());
   const originMs = since !== null && since > 0 ? since : block.startedAtMs > 0 ? block.startedAtMs : mountStartRef.current;
-  const [liveSecs, setLiveSecs] = useState<number>(() => Math.max(0, Math.floor((Date.now() - originMs) / 1000)));
+  const [now, setNow] = useState<number>(() => Date.now());
   const text = block.text.trim();
+  const heardRef = useRef({ text, at: Date.now() });
+  if (heardRef.current.text !== text) heardRef.current = { text, at: Date.now() };
   const steps = useMemo(() => parseThoughtSteps(text), [text]);
-  const sources = useMemo(() => extractSourceChips(text, 6), [text]);
+  const files = useMemo(() => extractSourceChips(text, 99), [text]);
   const weights = useMemo(() => stepWeights(steps.map((s) => ({ length: s.title.length + s.detail.length }))), [steps]);
   const settled = block.done || answerStarted;
 
   useEffect(() => {
     if (settled) return;
-    const sync = () => setLiveSecs(Math.max(0, Math.floor((Date.now() - originMs) / 1000)));
-    sync();
-    const id = window.setInterval(sync, 1000);
+    setNow(Date.now());
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [settled, originMs]);
 
   if (!text) return null;
 
+  const liveSecs = Math.max(0, Math.floor((now - originMs) / 1000));
+  const quietSecs = Math.max(0, Math.floor((now - heardRef.current.at) / 1000));
+  const quiet = quietSecs >= QUIET_AFTER_SECS;
   const latestStep = steps[steps.length - 1];
+  const stepShown = !open && !!latestStep && !/^(thinking|reasoning)\b/i.test(latestStep.title);
+  const phase = !online ? "Reconnecting" : quiet ? "Still working" : stepShown ? latestStep.title : "Thinking";
+  const failed = settled && !answerStarted && (outcome.tone === "warn" || outcome.tone === "danger");
   const seed = `live-${block.id}`;
   const toggle = () => {
     const next = !open;
     setOpen(next);
-    setPref(next);
+    rememberThinkingPref(next);
   };
 
-  if (!settled) {
-    return (
-      <div className={cn("@container/think mb-2.5 min-w-0 max-w-full", className)}>
-        <div className="min-w-0 overflow-hidden rounded-lg border border-w-teal/40 bg-w-card px-2.5 py-2 transition-[border-color,background-color] duration-200 ease-w-out motion-safe:animate-w-fade @sm/think:px-3">
-          <div className="flex min-w-0 items-center gap-2">
-            {agent && (
-              <AgentProfileAvatar
-                agent={agent}
-                size={28}
-                rounded="rounded-lg"
-                onOpen={onOpenAgent ? () => onOpenAgent(agent.id) : undefined}
-              />
-            )}
-            <button
-              type="button"
-              aria-expanded={open}
-              onClick={toggle}
-              className="group flex min-w-0 flex-1 items-center gap-2.5 rounded-[0.25rem] text-left text-w-xs @sm/think:gap-3"
-            >
-              <span className="min-w-0 flex-1">
-                <ThoughtMatrix mode="live" seed={seed} energy={Math.min(0.24, (text.length % 400) / 1600)} className="h-6 w-full @sm/think:h-7" />
-              </span>
-              <span className="inline-flex shrink-0 items-baseline gap-1.5 leading-none">
-                <Shimmer className="text-w-xs font-semibold leading-none text-w-strong">Thinking</Shimmer>
-                <span className="font-mono text-w-xs font-medium leading-none tabular-nums text-w-muted">{formatElapsedCompact(liveSecs)}</span>
-              </span>
-              <CaretRight
-                aria-hidden
-                size={11}
-                weight="bold"
-                className={cn(
-                  "shrink-0 text-w-faint transition-transform duration-200 ease-w-out group-hover:text-w-strong motion-reduce:transition-none",
-                  open && "rotate-90 text-w-text2",
-                )}
-              />
-            </button>
-            {open && (
-              <button
-                type="button"
-                onClick={() => void copy(text)}
-                aria-label="Copy reasoning"
-                className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-w-2xs font-medium text-w-muted transition-colors hover:bg-w-sand hover:text-w-strong"
-              >
-                {copied ? <Check size={11} weight="bold" className="text-w-ok" /> : <Copy size={11} weight="bold" />}
-                <span className="hidden @sm/think:inline">{copied ? "Copied" : "Copy"}</span>
-              </button>
-            )}
-          </div>
-          {!open && latestStep && (
-            <div className="mt-1.5 flex min-w-0 items-center justify-between gap-2 text-w-xs">
-              <PhaseText text={latestStep.title} live={false} className="min-w-0 flex-1 font-medium text-w-muted" />
-              {steps.length > 1 && (
-                <span className="shrink-0 font-mono text-w-3xs tabular-nums text-w-faint">
-                  {steps.length} steps
-                </span>
-              )}
-            </div>
-          )}
-          {!open && sources.length > 0 && (
-            <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-1">
-              {sources.slice(0, 4).map((src) => (
-                <span
-                  key={src}
-                  className="max-w-full truncate rounded-[0.25rem] border border-w-line bg-w-field px-1.5 py-px font-mono text-w-3xs text-w-text2 motion-safe:animate-w-fade"
-                >
-                  {src}
-                </span>
-              ))}
-              {sources.length > 4 && (
-                <span className="shrink-0 rounded-[0.25rem] border border-w-line bg-w-sand/70 px-1.5 py-px font-mono text-w-3xs text-w-muted">
-                  +{sources.length - 4} more
-                </span>
-              )}
-            </div>
-          )}
-          <CollapsibleContent open={open}>
-            <ThoughtRailSteps
-              seed={seed}
-              steps={steps}
-              weights={weights}
-              quoteSource={quoteSource}
-              quoteLabel={quoteLabel}
-            />
-          </CollapsibleContent>
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <div className={cn("@container/think mb-2 min-w-0 max-w-full", className)}>
-      <div
-        className={cn(
-          "min-w-0 max-w-full overflow-hidden rounded-lg transition-[border-color,background-color] duration-200 ease-w-out motion-safe:animate-w-fade",
-          open
-            ? "border border-w-line2 bg-w-card/90"
-            : "inline-block border border-transparent hover:border-w-line/80 hover:bg-w-sand/55",
-        )}
-      >
-        <div className="flex min-w-0 items-center gap-1.5 px-2.5 py-1.5">
-          {agent && (
-            <AgentProfileAvatar
-              agent={agent}
-              size={18}
-              rounded="rounded-[0.3125rem]"
-              onOpen={onOpenAgent ? () => onOpenAgent(agent.id) : undefined}
-            />
+    <ThoughtFrame
+      open={open}
+      onToggle={toggle}
+      live={!settled}
+      agent={agent}
+      onOpenAgent={onOpenAgent}
+      className={className}
+      mark={
+        settled ? (
+          <ThoughtMatrix mode="compact" seed={seed} weights={weights} accent={outcome.tone} pattern={outcome.pattern} className="h-3.5 w-full -translate-y-0.5" />
+        ) : (
+          <ThoughtMatrix mode="badge" badgeVariant={!online ? "idle" : quiet ? "scan" : "wave"} accent={quiet || !online ? "warn" : "teal"} className="size-3.5" />
+        )
+      }
+      ownCaret={failed}
+      label={
+        <>
+          {failed ? (
+            <OutcomeLine outcome={outcome} hint={hint} caret={<ThoughtCaret open={open} />} />
+          ) : settled ? (
+            <ThoughtLabel>{formatThoughtDuration(block)}</ThoughtLabel>
+          ) : (
+            <PhaseText text={phase} className="min-w-0 font-medium text-w-text2" />
           )}
-          <button
-            type="button"
-            aria-expanded={open}
-            onClick={toggle}
-            className="group flex min-w-0 flex-1 items-center gap-2 rounded-lg text-left text-w-xs text-w-muted transition-colors hover:text-w-strong"
-          >
-            <span
-              className={cn(
-                "shrink-0 overflow-hidden transition-[width,opacity] duration-200 ease-w-out motion-reduce:transition-none",
-                open ? "w-0 opacity-0" : "w-8 opacity-75 group-hover:opacity-100",
-              )}
-            >
-              <ThoughtMatrix mode="compact" seed={seed} weights={weights} className="h-3.5 w-full" />
-            </span>
-            <span className="shrink-0 font-medium text-w-text2 group-hover:text-w-strong">{formatThoughtDuration(block)}</span>
-            {steps.length > 1 && (
-              <>
-                <span aria-hidden className="shrink-0 text-w-faint">·</span>
-                <span className="shrink-0 text-w-muted">{steps.length} steps</span>
-              </>
-            )}
-            {!open && steps.length === 1 && latestStep?.title && latestStep.title !== "Reasoning" && (
-              <>
-                <span aria-hidden className="hidden shrink-0 text-w-faint @sm/think:inline">·</span>
-                <span className="hidden min-w-0 truncate text-w-muted @sm/think:inline">{latestStep.title}</span>
-              </>
-            )}
-            <CaretRight
-              aria-hidden
-              size={11}
-              weight="bold"
-              className={cn(
-                "shrink-0 text-w-faint transition-transform duration-200 ease-w-out group-hover:text-w-strong motion-reduce:transition-none",
-                open && "ml-auto rotate-90 text-w-text2",
-              )}
-            />
-          </button>
-          {open && (
-            <button
-              type="button"
-              onClick={() => void copy(text)}
-              aria-label="Copy reasoning"
-              className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-w-2xs font-medium text-w-muted transition-colors hover:bg-w-sand hover:text-w-strong"
-            >
-              {copied ? <Check size={11} weight="bold" className="text-w-ok" /> : <Copy size={11} weight="bold" />}
-              <span className="hidden @sm/think:inline">{copied ? "Copied" : "Copy"}</span>
-            </button>
+          {!failed && <ThoughtGlance files={files} steps={steps.length} />}
+          {!settled && liveSecs > 0 && (
+            <span className={cn("shrink-0 tabular-nums motion-safe:animate-w-fade", quiet && online ? "text-w-warn" : "text-w-muted")}>{(online && quietFor(quietSecs)) || formatDuration(liveSecs)}</span>
           )}
-        </div>
-        <CollapsibleContent open={open} contentClassName="px-2.5 pb-2.5 @sm/think:px-3">
-          <ThoughtRailSteps
-            seed={seed}
-            steps={steps}
-            weights={weights}
-            quoteSource={quoteSource}
-            quoteLabel={quoteLabel}
-          />
-        </CollapsibleContent>
-      </div>
-    </div>
+        </>
+      }
+    >
+      <StepRail seed={seed} items={answerStarted ? [...thoughtItems(steps, "ok"), ...endStep(outcome)] : thoughtItems(steps, settled ? outcome.tone : "running")} weights={weights} quoteSource={quoteSource} quoteLabel={quoteLabel} />
+    </ThoughtFrame>
   );
 }
 
@@ -711,99 +579,31 @@ export function TranscriptThinkingBlock({
   quoteLabel?: string;
   className?: string;
 }) {
-  const [prefExpanded] = useThinkingPref();
-  const [open, setOpen] = useState<boolean>(prefExpanded);
-  const [copied, copy] = useCopy();
-  useEffect(() => {
-    setOpen(prefExpanded);
-  }, [prefExpanded]);
+  const [open, setOpen] = useThoughtOpen();
   const text = block.text.trim();
   const steps = useMemo(() => parseThoughtSteps(text), [text]);
+  const files = useMemo(() => extractSourceChips(text, 99), [text]);
   const weights = useMemo(() => stepWeights(steps.map((s) => ({ length: s.title.length + s.detail.length }))), [steps]);
   if (!text) return null;
 
   const seed = `tx-${block.id}`;
-  const lead = steps[0]?.title;
-
   return (
-    <div className={cn("@container/think my-1.5 min-w-0 max-w-full", className)}>
-      <div
-        className={cn(
-          "min-w-0 max-w-full overflow-hidden rounded-lg transition-[border-color,background-color] duration-200 ease-w-out motion-safe:animate-w-fade",
-          open
-            ? "border border-w-line2 bg-w-card/90"
-            : "inline-block border border-transparent hover:border-w-line/80 hover:bg-w-sand/55",
-        )}
-      >
-        <div className="flex min-w-0 items-center gap-1.5 px-2.5 py-1.5">
-          {agent && (
-            <AgentProfileAvatar
-              agent={agent}
-              size={18}
-              rounded="rounded-[0.3125rem]"
-              onOpen={onOpenAgent ? () => onOpenAgent(agent.id) : undefined}
-            />
-          )}
-          <button
-            type="button"
-            aria-expanded={open}
-            onClick={() => setOpen((prev) => !prev)}
-            className="group flex min-w-0 flex-1 items-center gap-2 rounded-lg text-left text-w-xs text-w-muted transition-colors hover:text-w-strong"
-          >
-            <span
-              className={cn(
-                "shrink-0 overflow-hidden transition-[width,opacity] duration-200 ease-w-out motion-reduce:transition-none",
-                open ? "w-0 opacity-0" : "w-8 opacity-75 group-hover:opacity-100",
-              )}
-            >
-              <ThoughtMatrix mode="compact" seed={seed} weights={weights} className="h-3.5 w-full" />
-            </span>
-            <span className="shrink-0 font-medium text-w-text2 group-hover:text-w-strong">{formatThoughtLabel(block.duration_ms)}</span>
-            {steps.length > 1 ? (
-              <>
-                <span aria-hidden className="shrink-0 text-w-faint">·</span>
-                <span className="shrink-0 text-w-muted">{steps.length} steps</span>
-              </>
-            ) : lead ? (
-              <>
-                <span aria-hidden className="hidden shrink-0 text-w-faint @sm/think:inline">·</span>
-                <span className="hidden min-w-0 truncate text-w-muted @sm/think:inline">{lead}</span>
-              </>
-            ) : null}
-            <CaretRight
-              aria-hidden
-              size={11}
-              weight="bold"
-              className={cn(
-                "shrink-0 text-w-faint transition-transform duration-200 ease-w-out group-hover:text-w-strong motion-reduce:transition-none",
-                open && "ml-auto rotate-90 text-w-text2",
-              )}
-            />
-          </button>
-          {open && (
-            <button
-              type="button"
-              onClick={() => void copy(text)}
-              aria-label="Copy reasoning"
-              className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-w-2xs font-medium text-w-muted transition-colors hover:bg-w-sand hover:text-w-strong"
-            >
-              {copied ? <Check size={11} weight="bold" className="text-w-ok" /> : <Copy size={11} weight="bold" />}
-              <span className="hidden @sm/think:inline">{copied ? "Copied" : "Copy"}</span>
-            </button>
-          )}
-        </div>
-        <CollapsibleContent open={open} contentClassName="px-2.5 pb-2.5 @sm/think:px-3">
-          <ThoughtRailSteps
-            seed={seed}
-            steps={steps}
-            weights={weights}
-            truncated={Boolean(block.truncated)}
-            quoteSource={quoteSource}
-            quoteLabel={quoteLabel}
-          />
-        </CollapsibleContent>
-      </div>
-    </div>
+    <ThoughtFrame
+      open={open}
+      onToggle={() => setOpen((prev) => !prev)}
+      agent={agent}
+      onOpenAgent={onOpenAgent}
+      className={cn("my-1.5", className)}
+      mark={<ThoughtMatrix mode="compact" seed={seed} weights={weights} accent="ok" className="h-3.5 w-full -translate-y-0.5" />}
+      label={
+        <>
+          <ThoughtLabel>{formatThoughtLabel(block.duration_ms)}</ThoughtLabel>
+          <ThoughtGlance files={files} steps={steps.length} />
+        </>
+      }
+    >
+      <StepRail seed={seed} items={thoughtItems(steps, "ok")} weights={weights} note={block.truncated ? "Clipped to keep the page responsive." : null} quoteSource={quoteSource} quoteLabel={quoteLabel} />
+    </ThoughtFrame>
   );
 }
 
@@ -859,10 +659,12 @@ export function SettledThinkingDisclosure({
   runId,
   agentName,
   deviceName,
+  outcome = FINISHED,
   agent,
   onOpenAgent,
 }: {
   runId: string;
+  outcome?: ReplyOutcome;
   agentName: string;
   deviceName?: string | null;
   agent?: WorldAgent | null;
@@ -1039,9 +841,11 @@ export function SettledThinkingDisclosure({
   const thinkingBlocks = entry?.blocks ?? [];
   const toolCounts = entry?.toolCounts ?? {};
   const toolCount = entry?.toolCount ?? 0;
-  const totalDurationMs = thinkingBlocks.reduce((sum, block) => sum + (block.duration_ms ?? 0), 0);
+  const totalDurationMs = Math.max(thinkingBlocks.reduce((sum, block) => sum + (block.duration_ms ?? 0), 0), thoughtDurationOf(runId));
   const thoughtLabel = totalDurationMs >= 1000 ? formatThoughtLabel(totalDurationMs) : thinkingBlocks.length > 0 ? "Reasoning" : null;
-  const label = [thoughtLabel, toolCount > 0 ? `${toolCount} ${toolCount === 1 ? "action" : "actions"}` : null].filter(Boolean).join(" · ") || "Work log";
+  const failedCount = timeline.reduce((sum, item) => sum + (item.kind === "tool" && item.tool.is_error ? 1 : 0), 0);
+  const label = [thoughtLabel, toolCount > 0 ? `${toolCount} ${toolCount === 1 ? "action" : "actions"}` : null].filter(Boolean).join(" · ") || "Reasoning";
+  const items = [...timeline.map((item): StepItem => ({ ...item, state: item.kind === "tool" && item.tool.is_error ? "danger" : "ok" })), ...endStep(outcome)];
   const resolvedDevice = entry?.deviceName || deviceName || "your device";
 
   const onToggle = () => {
@@ -1053,74 +857,33 @@ export function SettledThinkingDisclosure({
   };
 
   return (
-    <div className="@container/think mb-2 min-w-0 max-w-full">
-      <div
-        className={cn(
-          "min-w-0 max-w-full overflow-hidden rounded-lg text-w-xs text-w-text2 transition-[border-color,background-color] duration-200 ease-w-out",
-          open
-            ? "border border-w-line2 bg-w-card/90"
-            : "inline-block border border-transparent hover:border-w-line/80 hover:bg-w-sand/55",
-        )}
-      >
-        <div className="flex min-w-0 items-center gap-1.5 px-2.5 py-1.5">
-          {agent && (
-            <AgentProfileAvatar
-              agent={agent}
-              size={18}
-              rounded="rounded-[0.3125rem]"
-              onOpen={onOpenAgent ? () => onOpenAgent(agent.id) : undefined}
-            />
-          )}
-          <button
-            type="button"
-            aria-expanded={open}
-            onClick={onToggle}
-            className="group flex min-w-0 flex-1 items-center gap-2 rounded-lg text-left text-w-xs text-w-muted transition-colors hover:text-w-strong"
-          >
-            {loading ? (
-              <span aria-hidden className="grid size-4.5 shrink-0 place-items-center overflow-hidden rounded-[0.3125rem] border border-w-teal/40 bg-w-aqua/70">
-                <RaySpinner size={11} className="size-3" />
-              </span>
-            ) : (
-              <span
-                className={cn(
-                  "shrink-0 overflow-hidden transition-[width,opacity] duration-200 ease-w-out motion-reduce:transition-none",
-                  open ? "w-0 opacity-0" : "w-8 opacity-75 group-hover:opacity-100",
-                )}
-              >
-                <ThoughtMatrix mode="compact" seed={runId} weights={weights} className="h-3.5 w-full" />
-              </span>
-            )}
-            <span className="min-w-0 truncate font-medium text-w-text2 group-hover:text-w-strong">{label}</span>
-            <CaretRight
-              aria-hidden
-              size={11}
-              weight="bold"
-              className={cn(
-                "shrink-0 text-w-faint transition-transform duration-200 ease-w-out group-hover:text-w-strong motion-reduce:transition-none",
-                open && "ml-auto rotate-90 text-w-text2",
-              )}
-            />
-          </button>
-        </div>
-        <CollapsibleContent open={open} contentClassName="px-2.5 pb-2.5 @sm/think:px-3">
-          <div className="space-y-2 text-w-xs leading-relaxed text-w-text2">
-            {loading ? (
-              <div className="flex items-center gap-2 py-1">
-                <ThoughtMatrix mode="live" seed={runId} className="h-5 w-28 shrink-0" />
-                <Shimmer>Loading reasoning</Shimmer>
-              </div>
-            ) : entry?.state === "ok" && (timeline.length > 0 || toolCount > 0) ? (
+    <ThoughtFrame
+      open={open}
+      shown={open && !loading}
+      onToggle={onToggle}
+      busy={loading}
+      agent={agent}
+      onOpenAgent={onOpenAgent}
+      mark={<ThoughtMatrix mode="compact" seed={runId} weights={weights} accent={outcome.tone} pattern={outcome.pattern} className="h-3.5 w-full -translate-y-0.5" />}
+      label={
+        <>
+          <span className="min-w-0 truncate font-medium text-w-text2 group-hover:text-w-strong">{loading ? <Shimmer>{label}</Shimmer> : label}</span>
+          {failedCount > 0 && <span className="shrink-0 font-medium text-w-danger motion-safe:animate-w-fade">{`${failedCount} failed`}</span>}
+        </>
+      }
+    >
+      <div className="space-y-2 text-w-xs leading-relaxed text-w-text2">
+            {entry?.state === "ok" && (timeline.length > 0 || toolCount > 0) ? (
               <>
-                {toolCount > 0 && <RunActivitySummary counts={toolCounts} />}
+                {toolCount > 0 && <RunActivitySummary counts={toolCounts} className="rounded-none border-0 bg-transparent px-0 pb-0 pt-1.5" />}
                 {timeline.length > 0 && (
-                  <SettledTimelinePanel
+                  <StepRail
                     seed={runId}
-                    items={timeline}
+                    items={items}
                     weights={weights}
                     quoteSource={`run:${runId}`}
                     quoteLabel={`${agentName}'s reasoning`}
-                    incomplete={entry.incomplete}
+                    note={entry.incomplete ? "Showing reasoning from the most recent steps." : null}
                   />
                 )}
               </>
@@ -1146,8 +909,6 @@ export function SettledThinkingDisclosure({
               <p className="text-w-muted">No reasoning was recorded for this reply.</p>
             )}
           </div>
-        </CollapsibleContent>
-      </div>
-    </div>
+    </ThoughtFrame>
   );
 }

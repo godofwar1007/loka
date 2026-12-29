@@ -18,6 +18,7 @@ import {
   stripControlBlocks,
   subscribeLiveAgent,
   subscribeLiveRun,
+  thoughtDurationOf,
   wasRunStreamed,
 } from "./live-stream.ts";
 import {
@@ -424,4 +425,17 @@ test("cached Intl.DateTimeFormat helpers match direct Date toLocale* formatting 
   assert.equal(dayLabel(samples[4], now), new Date(samples[4]).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" }));
   assert.equal(sameDay(new Date(2026, 11, 12, 8, 0, 0).toISOString(), new Date(2026, 11, 12, 17, 0, 0).toISOString()), true);
   assert.equal(sameDay(new Date(2026, 11, 11, 12, 0, 0).toISOString(), new Date(2026, 11, 12, 12, 0, 0).toISOString()), false);
+});
+
+test("a saved reply keeps how long the agent thought", () => {
+  resetLiveStore();
+  const live = (payload) => applyLiveEvent({ type: "run.live", agent_id: "agent-1", run_id: "run-thought", payload: { run_kind: "turn", chat: true, chat_surface: "main", ...payload } });
+  live({ kind: "thinking", block_id: 1, seq: 1, delta: "First", done: true, duration_ms: 2000 });
+  live({ kind: "thinking", block_id: 2, seq: 2, delta: "Second", done: true, duration_ms: 3000 });
+  markRunCompleted("run-thought");
+  settleCompletedRuns("agent-1", { surface: "main" });
+  assert.equal(getLiveRun("run-thought"), null);
+  assert.equal(thoughtDurationOf("run-thought"), 5000);
+  resetLiveStore();
+  assert.equal(thoughtDurationOf("run-thought"), 0);
 });

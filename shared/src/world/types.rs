@@ -1192,6 +1192,7 @@ pub struct NewAgent<'a> {
     pub visibility: &'a str,
     pub owner_user_id: Option<Uuid>,
     pub org_id: Option<Uuid>,
+    pub revoked_powers: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]

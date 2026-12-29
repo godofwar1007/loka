@@ -9,6 +9,7 @@ import {
   applyInputsClearedToMessages,
   type InputsClearedDetail,
 } from "./chat-input-anchors";
+import { applyMessageEditedEvent } from "./agent-chat";
 import { resetLiveStore } from "./live-stream";
 import {
   applyOptimisticReasoningPatch,
@@ -847,6 +848,18 @@ export function patchWorldQueriesFromEvent(queryClient: QueryClient, ev: WorldEv
       scheduleQueryInvalidation(queryClient, `needs-input:${ev.agent_id}`, scoped.agentNeedsInput(ev.agent_id), 350);
     }
     scheduleQueryInvalidation(queryClient, "needs-input", scoped.needsInput(), 350);
+    return;
+  }
+
+  if (ev.type === "message.edited" && ev.agent_id) {
+    const entries = queryClient.getQueriesData<AgentMessage[]>({
+      queryKey: ["world", "scoped", scopeTag, "messages", "agent", ev.agent_id],
+    });
+    for (const [key, data] of entries) {
+      if (!data) continue;
+      const patched = applyMessageEditedEvent(data, ev);
+      if (patched) queryClient.setQueryData<AgentMessage[]>(key, patched);
+    }
     return;
   }
 

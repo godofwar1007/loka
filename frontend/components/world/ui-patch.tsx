@@ -65,7 +65,7 @@ function StatusMark({ status }: { status: string }) {
 
 function Counts({ additions, deletions, className }: { additions: number; deletions: number; className?: string }) {
   return (
-    <span className={cn("shrink-0 font-mono tabular-nums", className)}>
+    <span className={cn("shrink-0 tabular-nums", className)}>
       <span className="text-w-ok">+{additions}</span> <span className="text-w-danger">-{deletions}</span>
     </span>
   );

@@ -2,7 +2,7 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::world::{NewEvent, NewMessage, WorldAgent, WorldStore};
+use crate::world::{CardState, NewEvent, NewMessage, WorldAgent, WorldStore};
 
 pub const ALLOW: &str = "Allow for this quest";
 pub const DENY: &str = "Not now";
@@ -77,7 +77,8 @@ impl WorldStore {
             format!("I want to use apps on your Mac for \"{title}\": {reason}\n\nAllow it for this quest?")
         };
         let card = json!({ "task_id": task_id, "session_id": session_id });
-        self.post_quest_ask(agent, task_id, session_id, &text, &[ALLOW, DENY], APPS_KEY, card).await?;
+        let card_state = CardState::for_app_control(&title, &reason);
+        self.post_quest_ask(agent, task_id, session_id, &text, &[ALLOW, DENY], APPS_KEY, card, card_state).await?;
         Ok("Asked your owner. Keep working on anything that does not need apps; their answer reaches you as a message in this session.".into())
     }
 
@@ -101,7 +102,8 @@ impl WorldStore {
             format!("I need you in my browser on {site} for \"{title}\": {reason}\n\nOpen it here, do that part, then press Done.")
         };
         let card = json!({ "task_id": task_id, "session_id": session_id, "site": site, "url": url, "title": title });
-        self.post_quest_ask(agent, task_id, session_id, &text, &[HELP_DONE, HELP_CANT], HELP_KEY, card).await?;
+        let card_state = CardState::for_browser_help(&site, &reason);
+        self.post_quest_ask(agent, task_id, session_id, &text, &[HELP_DONE, HELP_CANT], HELP_KEY, card, card_state).await?;
         Ok(HELP_ASKED.into())
     }
 
@@ -136,9 +138,9 @@ impl WorldStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn post_quest_ask(&self, agent: &WorldAgent, task_id: Uuid, session_id: Uuid, text: &str, choices: &[&str], key: &str, card: Value) -> Result<()> {
+    pub(crate) async fn post_quest_ask(&self, agent: &WorldAgent, task_id: Uuid, session_id: Uuid, text: &str, choices: &[&str], key: &str, card: Value, card_state: CardState) -> Result<()> {
         let main = self.main_session(agent.id).await?;
-        let mut meta = json!({ "kind": "ask", "choices": choices, "task_id": task_id });
+        let mut meta = json!({ "kind": "ask", "choices": choices, "task_id": task_id, "card_state": card_state });
         meta[key] = card;
         let message = self
             .insert_message(NewMessage {
@@ -530,11 +532,16 @@ impl WorldStore {
         let (body, choices, input_label, input_tag, allow_reply, question_ids) =
             format_t3_runtime_request(report);
         let main = self.main_session(agent.id).await?;
+        let card_state = CardState::for_t3_runtime(
+            &report.kind,
+            report.command.as_deref().or(report.path.as_deref()),
+        );
         let mut meta = json!({
             "kind": "ask",
             "choices": choices,
             "session_id": session_id,
             "run_id": run_id,
+            "card_state": card_state,
             T3_RUNTIME_REQUEST_KEY: {
                 "request_id": report.request_id,
                 "kind": report.kind,

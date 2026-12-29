@@ -230,8 +230,11 @@ pub fn without_repo_rules(rules: &[WorldRule]) -> Vec<WorldRule> {
 }
 
 pub fn rules_for_main(rules: Vec<WorldRule>, agent: Uuid, teams: &[Uuid]) -> Vec<WorldRule> {
-    let place = RulePlace { agent, teams, repo: None, kind: None, domains: &[] };
-    rules.into_iter().filter(|rule| rule.scope == crate::approvals::SCOPE || rule.reaches_who(&place)).collect()
+    let place = RulePlace { agent, teams, repo: None, kind: Some("talk"), domains: &[] };
+    rules
+        .into_iter()
+        .filter(|rule| rule.reaches_who(&place) && rule.reaches_repo(None) && rule.reaches_kind(Some("talk")))
+        .collect()
 }
 
 pub fn split_domain_rules(rules: Vec<WorldRule>, domains: &[String]) -> (Vec<WorldRule>, Vec<WorldRule>) {

@@ -604,7 +604,7 @@ export function HomeView({
                   }
                 }}
                 placeholder={fresh ? `Ask ${agent.name} for a task, a page or a plan` : "What should your agents do next?"}
-                className="block min-h-15 w-full resize-none overflow-y-auto bg-transparent px-3 pb-1 pt-3 text-w-base leading-relaxed text-w-strong outline-hidden placeholder:text-w-faint @sm/composer:px-4 @sm/composer:pt-3.5"
+                className="block min-h-15 w-full resize-none overflow-y-auto bg-transparent px-3 pb-1 pt-3 text-w-base leading-relaxed text-w-strong outline-hidden placeholder:text-w-muted @sm/composer:px-4 @sm/composer:pt-3.5"
               />
               <div className="flex items-center gap-1.5 px-2 pb-2 pt-1 @sm/composer:gap-2 @sm/composer:px-2.5 @sm/composer:pb-2.5">
                 <WSelect
@@ -655,7 +655,7 @@ export function HomeView({
               <span className="text-w-sm font-semibold text-w-strong">
                 While you were away <span className="font-medium text-w-muted">· {awayLength}</span>
               </span>
-              <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 text-w-sm text-w-text2">
+              <span className="flex min-w-0 grow flex-wrap items-center gap-x-2 text-w-sm text-w-text2">
                 {awayStats.map((s, i) => (
                   <span key={s.key} className="whitespace-nowrap">
                     {i > 0 && <span aria-hidden className="mr-2 text-w-faint">·</span>}
@@ -750,7 +750,7 @@ export function HomeView({
                                 <span className="shrink-0 text-w-2xs text-w-muted">{agentLabel}</span>
                               </span>
                               <span className="mt-1 flex items-center gap-1.5 text-w-2xs font-medium leading-none">
-                                <span className={cn("font-mono", tone.text)}>{tag ? tag.label : "Needs your input"}</span>
+                                <span className={tone.text}>{tag ? tag.label : "Needs your input"}</span>
                                 <span aria-hidden="true" className="text-w-faint">&middot;</span>
                                 <RelativeTime at={anchor.created_at} className="text-w-muted" />
                               </span>

@@ -807,12 +807,12 @@ impl WorldStore {
                     visibility: "private",
                     owner_user_id: Some(owner),
                     org_id: scope.org,
+                    revoked_powers: Some(revoked_for(planned.job, false)),
                 })
                 .await?;
             let update = AgentUpdate {
                 tags: Some(planned.job.tags().iter().map(|t| t.to_string()).collect()),
                 expertise: Some(format!("The {}: {}.", planned.job.label(), planned.job.duty())),
-                revoked_powers: Some(revoked_for(planned.job, false)),
                 ..Default::default()
             };
             self.update_agent(agent.id, &update).await?;

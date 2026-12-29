@@ -285,6 +285,23 @@ pub(crate) async fn agent_reaches_channel_with(
     .unwrap_or(false))
 }
 
+fn mention_uuid_set(mentions: &Value, key: &str) -> std::collections::HashSet<Uuid> {
+    mentions
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(|v| v.as_str().and_then(|s| s.parse::<Uuid>().ok())).collect())
+        .unwrap_or_default()
+}
+
+struct ResolvedChannelMentions {
+    body: String,
+    mentioned_agents: Vec<crate::world::WorldAgent>,
+    mentioned_users: Vec<Uuid>,
+    broadcast: Option<&'static str>,
+    broadcast_agents: Vec<Uuid>,
+    team: Option<crate::teams::Team>,
+}
+
 impl WorldStore {
     pub async fn channels_for_user(&self, user_id: Uuid, org: Uuid) -> Result<Vec<ChannelSummary>> {
         Ok(sqlx::query_as::<_, ChannelSummary>(
@@ -500,36 +517,121 @@ impl WorldStore {
     }
 
     pub async fn edit_channel_message(&self, channel_id: Uuid, message_id: i64, author: Author, body: &str) -> Result<Option<ChannelMessage>> {
+        let Some(channel) = self.get_channel(channel_id).await? else {
+            return Ok(None);
+        };
         let (kind, column, id) = match author {
             Author::User(id) => ("user", "author_user_id", id),
             Author::Agent(id) => ("agent", "author_agent_id", id),
         };
+        let existing: Option<(Value, Option<i64>, Value)> = sqlx::query_as(&format!(
+            "SELECT mentions, reply_to, meta FROM channel_messages
+             WHERE id = $1 AND channel_id = $2 AND author_kind = $4 AND {column} = $3"
+        ))
+        .bind(message_id)
+        .bind(channel_id)
+        .bind(id)
+        .bind(kind)
+        .fetch_optional(self.pool())
+        .await?;
+        let Some((old_mentions, reply_to, meta)) = existing else {
+            return Ok(None);
+        };
+        let body = body.trim();
+        let resolved = self.resolve_channel_mentions(&channel, author, body, None, false).await?;
+        let prev_users = mention_uuid_set(&old_mentions, "users");
+        let prev_agents = mention_uuid_set(&old_mentions, "agents");
+        let added_users: Vec<Uuid> = resolved
+            .mentioned_users
+            .iter()
+            .copied()
+            .filter(|u| !prev_users.contains(u))
+            .collect();
+        let added_agents: Vec<crate::world::WorldAgent> = resolved
+            .mentioned_agents
+            .iter()
+            .filter(|a| !prev_agents.contains(&a.id))
+            .cloned()
+            .collect();
+        let mentions = json!({
+            "agents": resolved.mentioned_agents.iter().map(|a| a.id).collect::<Vec<_>>(),
+            "users": resolved.mentioned_users,
+        });
         let mut tx = self.pool().begin().await?;
         let updated = sqlx::query_scalar::<_, i64>(&format!(
-            "UPDATE channel_messages SET body = $4, edited_at = now()
+            "UPDATE channel_messages SET body = $4, mentions = $6, edited_at = now()
              WHERE id = $1 AND channel_id = $2 AND author_kind = $5 AND {column} = $3
              RETURNING id"
         ))
         .bind(message_id)
         .bind(channel_id)
         .bind(id)
-        .bind(body)
+        .bind(&resolved.body)
         .bind(kind)
+        .bind(&mentions)
         .fetch_optional(&mut *tx)
         .await?;
         if updated.is_none() {
             return Ok(None);
         }
-        let event = match author {
-            Author::User(user) => NewEvent::new("channel.edited").actor(Some(user)).payload(json!({ "channel_id": channel_id, "message_id": message_id })),
-            Author::Agent(agent) => NewEvent::new("channel.edited").payload(json!({ "channel_id": channel_id, "message_id": message_id, "author_agent_id": agent })),
-        };
-        emit_in(&mut tx, &event, None).await?;
+        if channel.kind == "room" && !added_agents.is_empty() {
+            sqlx::query("INSERT INTO channel_members (channel_id, member_kind, member_id) SELECT $1, 'agent', a FROM unnest($2::uuid[]) a ON CONFLICT DO NOTHING")
+                .bind(channel.id)
+                .bind(added_agents.iter().map(|a| a.id).collect::<Vec<_>>())
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
-        Ok(sqlx::query_as::<_, ChannelMessage>(&format!("{MESSAGE_SELECT} WHERE m.id = $1"))
+        let Some(message) = sqlx::query_as::<_, ChannelMessage>(&format!("{MESSAGE_SELECT} WHERE m.id = $1"))
             .bind(message_id)
             .fetch_optional(self.pool())
-            .await?)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let (author_user, author_agent) = match author {
+            Author::User(user) => (Some(user), None),
+            Author::Agent(agent) => (None, Some(agent)),
+        };
+        let author_name = message.author_name.clone().unwrap_or_else(|| "someone".into());
+        let label = if channel.kind == "dm" { "a direct message".to_string() } else { format!("#{}", channel.name) };
+        let mut payload = json!({
+            "channel_id": channel_id,
+            "channel": label,
+            "message_id": message_id,
+            "author": author_name,
+            "author_kind": kind,
+            "body": resolved.body,
+            "mentions_users": added_users.iter().map(|u| u.to_string()).collect::<Vec<_>>(),
+            "reply_to": reply_to,
+        });
+        if let Some(agent) = author_agent {
+            payload["author_agent_id"] = json!(agent);
+        }
+        let mut event = NewEvent::new("channel.edited").actor(author_user).payload(payload);
+        if let Some(agent) = author_agent {
+            event = event.agent(agent);
+        }
+        let mut tx = self.pool().begin().await?;
+        emit_in(&mut tx, &event, None).await?;
+        tx.commit().await?;
+        if !added_agents.is_empty() {
+            self.wake_channel_agents(
+                &channel,
+                author,
+                message_id,
+                &author_name,
+                &resolved.body,
+                &meta,
+                reply_to,
+                resolved.team.as_ref(),
+                resolved.broadcast,
+                &resolved.broadcast_agents,
+                added_agents,
+            )
+            .await?;
+        }
+        Ok(Some(message))
     }
 
     pub async fn delete_channel_message(&self, channel_id: Uuid, message_id: i64, user_id: Uuid) -> Result<DeleteOutcome> {
@@ -720,16 +822,14 @@ impl WorldStore {
             .collect())
     }
 
-    pub async fn post_channel_reply(&self, channel: &Channel, author: Author, body: &str, meta: Value, reply_to: Option<i64>) -> Result<ChannelMessage> {
-        let reply_to = match reply_to {
-            Some(id) => Some(self.channel_thread_root(channel.id, id).await?.ok_or_else(|| anyhow::anyhow!("that message is not in this channel"))?),
-            None => None,
-        };
-        let body = body.trim();
-        let attachments = meta.get("attachments").cloned().unwrap_or(Value::Null);
-        if body.is_empty() && attachments.as_array().is_none_or(|a| a.is_empty()) {
-            bail!("empty message");
-        }
+    async fn resolve_channel_mentions(
+        &self,
+        channel: &Channel,
+        author: Author,
+        body: &str,
+        reply_to: Option<i64>,
+        include_implicit_targets: bool,
+    ) -> Result<ResolvedChannelMentions> {
         let agents = self.list_agents_in(channel.org_id).await?;
         let users: Vec<MentionUser> = sqlx::query_as(
             "SELECT u.id, u.name, u.email, CASE WHEN u.mention_wakes_main THEN m.main_agent_id END
@@ -744,8 +844,7 @@ impl WorldStore {
             .chain(users.iter().filter_map(|(_, name, _, _)| name.as_ref().map(|n| (n.clone(), handle(n)))))
             .collect();
         let body = spell_out_mentions(body, &names);
-        let body = body.as_str();
-        let tokens = mention_tokens(body);
+        let tokens = mention_tokens(&body);
         let broadcast = broadcast_token(&tokens);
         let everyone = broadcast.is_some();
         let poster = match &author {
@@ -761,7 +860,7 @@ impl WorldStore {
                 .await?
                 .into_iter()
                 .fold(std::collections::HashMap::new(), |mut map, (agent_id, slug)| {
-                    map.entry(agent_id).or_insert_with(Vec::new).push(slug);
+                    map.entry(agent_id).or_default().push(slug);
                     map
                 })
         };
@@ -778,7 +877,7 @@ impl WorldStore {
         } else {
             None
         };
-        let mut mentioned_agents: Vec<_> = agents
+        let mut mentioned_agents: Vec<crate::world::WorldAgent> = agents
             .iter()
             .filter(|a| board_people.as_ref().is_none_or(|people| a.owner_user_id.is_some_and(|owner| people.contains(&owner))))
             .filter(|a| {
@@ -787,6 +886,7 @@ impl WorldStore {
                     || aliases.get(&a.id).is_some_and(|slugs| slugs.iter().any(|s| tokens.contains(&handle(s))))
             })
             .filter(|a| a.is_main || a.visibility == "public" || (poster.is_some() && a.owner_user_id == poster))
+            .cloned()
             .collect();
         let mut mentioned_users: Vec<Uuid> = users
             .iter()
@@ -817,31 +917,35 @@ impl WorldStore {
                 continue;
             }
             if let Some(agent) = agents.iter().find(|a| a.id == *main) {
-                mentioned_agents.push(agent);
+                mentioned_agents.push(agent.clone());
             }
         }
-        if let Some(root) = reply_to {
-            if mentioned_agents.is_empty() && mentioned_users.is_empty() && !everyone {
-                let speaker = match author {
-                    Author::Agent(id) => Some(id),
-                    Author::User(_) => None,
-                };
-                for id in self.thread_agents(channel.id, root, speaker).await? {
-                    if let Some(agent) = agents
-                        .iter()
-                        .find(|a| a.id == id)
-                        .filter(|a| a.is_main || a.visibility == "public" || (poster.is_some() && a.owner_user_id == poster))
-                    {
-                        mentioned_agents.push(agent);
+        if include_implicit_targets {
+            if let Some(root) = reply_to {
+                if mentioned_agents.is_empty() && mentioned_users.is_empty() && !everyone {
+                    let speaker = match author {
+                        Author::Agent(id) => Some(id),
+                        Author::User(_) => None,
+                    };
+                    for id in self.thread_agents(channel.id, root, speaker).await? {
+                        if let Some(agent) = agents
+                            .iter()
+                            .find(|a| a.id == id)
+                            .filter(|a| a.is_main || a.visibility == "public" || (poster.is_some() && a.owner_user_id == poster))
+                        {
+                            mentioned_agents.push(agent.clone());
+                        }
                     }
                 }
             }
         }
         let team = if channel.kind == "team" { self.team_of_channel(channel.id).await? } else { None };
-        if let (Some(team), Author::User(_)) = (&team, &author) {
-            if mentioned_agents.is_empty() && !everyone {
-                if let Some(lead) = team.lead_agent_id.and_then(|lead| agents.iter().find(|a| a.id == lead)) {
-                    mentioned_agents.push(lead);
+        if include_implicit_targets {
+            if let (Some(team), Author::User(_)) = (&team, &author) {
+                if mentioned_agents.is_empty() && !everyone {
+                    if let Some(lead) = team.lead_agent_id.and_then(|lead| agents.iter().find(|a| a.id == lead)) {
+                        mentioned_agents.push(lead.clone());
+                    }
                 }
             }
         }
@@ -863,85 +967,47 @@ impl WorldStore {
                 }
                 if !mentioned_agents.iter().any(|a| a.id == agent.id) {
                     broadcast_agents.push(agent.id);
-                    mentioned_agents.push(agent);
+                    mentioned_agents.push(agent.clone());
                 }
             }
         }
+        let author_user = match author {
+            Author::User(id) => Some(id),
+            Author::Agent(_) => None,
+        };
+        mentioned_users.retain(|u| Some(*u) != author_user);
+        Ok(ResolvedChannelMentions {
+            body,
+            mentioned_agents,
+            mentioned_users,
+            broadcast,
+            broadcast_agents,
+            team,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn wake_channel_agents(
+        &self,
+        channel: &Channel,
+        author: Author,
+        message_id: i64,
+        author_name: &str,
+        body: &str,
+        meta: &Value,
+        reply_to: Option<i64>,
+        team: Option<&crate::teams::Team>,
+        broadcast: Option<&'static str>,
+        broadcast_agents: &[Uuid],
+        mentioned_agents: Vec<crate::world::WorldAgent>,
+    ) -> Result<()> {
         let (author_kind, author_user, author_agent) = match author {
             Author::User(id) => ("user", Some(id), None),
             Author::Agent(id) => ("agent", None, Some(id)),
         };
-        mentioned_users.retain(|u| Some(*u) != author_user);
-        let mentions = json!({
-            "agents": mentioned_agents.iter().map(|a| a.id).collect::<Vec<_>>(),
-            "users": mentioned_users,
-        });
-        let mut tx = self.pool().begin().await?;
-        let id: i64 = sqlx::query_scalar(
-            "INSERT INTO channel_messages (channel_id, author_kind, author_user_id, author_agent_id, body, mentions, meta, reply_to)
-             VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, '{}'::jsonb), $8) RETURNING id",
-        )
-        .bind(channel.id)
-        .bind(author_kind)
-        .bind(author_user)
-        .bind(author_agent)
-        .bind(body)
-        .bind(&mentions)
-        .bind(if meta.is_null() { None } else { Some(&meta) })
-        .bind(reply_to)
-        .fetch_one(&mut *tx)
-        .await?;
-        if let Some(u) = author_user {
-            sqlx::query("INSERT INTO channel_members (channel_id, member_kind, member_id) VALUES ($1, 'user', $2) ON CONFLICT DO NOTHING")
-                .bind(channel.id)
-                .bind(u)
-                .execute(&mut *tx)
-                .await?;
-        }
-        if let Some(a) = author_agent {
-            sqlx::query("INSERT INTO channel_members (channel_id, member_kind, member_id) VALUES ($1, 'agent', $2) ON CONFLICT DO NOTHING")
-                .bind(channel.id)
-                .bind(a)
-                .execute(&mut *tx)
-                .await?;
-        }
-        if channel.kind == "room" && !mentioned_agents.is_empty() {
-            sqlx::query("INSERT INTO channel_members (channel_id, member_kind, member_id) SELECT $1, 'agent', a FROM unnest($2::uuid[]) a ON CONFLICT DO NOTHING")
-                .bind(channel.id)
-                .bind(mentioned_agents.iter().map(|a| a.id).collect::<Vec<_>>())
-                .execute(&mut *tx)
-                .await?;
-        }
-        tx.commit().await?;
-        let message = sqlx::query_as::<_, ChannelMessage>(&format!("{MESSAGE_SELECT} WHERE m.id = $1"))
-            .bind(id)
-            .fetch_one(self.pool())
-            .await?;
-        let author_name = message.author_name.clone().unwrap_or_else(|| "someone".into());
-        let spoken = author_user.is_some() && meta.get("spoken").and_then(Value::as_bool) == Some(true);
         let label = if channel.kind == "dm" { "a direct message".to_string() } else { format!("#{}", channel.name) };
-        let mut event = NewEvent::new("channel.message").actor(author_user).payload(json!({
-            "channel_id": channel.id,
-            "channel": label,
-            "message_id": id,
-            "author": author_name,
-            "author_kind": author_kind,
-            "author_agent_id": author_agent,
-            "body": body,
-            "attachments": attachments,
-            "mentions_users": mentioned_users.iter().map(|u| u.to_string()).collect::<Vec<_>>(),
-            "team_id": team.as_ref().map(|t| t.id),
-            "reply_to": reply_to,
-            "spoken": spoken,
-            "quote": meta.get("quote"),
-        }));
-        if let Some(a) = author_agent {
-            event = event.agent(a);
-        }
-        let mut tx = self.pool().begin().await?;
-        emit_in(&mut tx, &event, None).await?;
-        tx.commit().await?;
-
+        let attachments = meta.get("attachments").cloned().unwrap_or(Value::Null);
+        let spoken = author_user.is_some() && meta.get("spoken").and_then(Value::as_bool) == Some(true);
         let context = match reply_to {
             Some(root) => self.channel_thread(channel.id, root, CONTEXT_MESSAGES).await?,
             None => self.channel_messages(channel.id, None, CONTEXT_MESSAGES).await?,
@@ -974,7 +1040,7 @@ impl WorldStore {
                 "channel_id": channel.id,
                 "channel": label,
                 "channel_name": channel.name,
-                "message_id": id,
+                "message_id": message_id,
                 "author": author_name,
                 "author_kind": author_kind,
                 "author_agent_id": author_agent,
@@ -982,7 +1048,7 @@ impl WorldStore {
                 "attachments": attachments,
                 "links": meta.get("links").cloned().unwrap_or(Value::Null),
                 "transcript": transcript,
-                "team": team.as_ref().map(|t| t.name.clone()),
+                "team": team.map(|t| t.name.clone()),
                 "reply_to": reply_to,
                 "broadcast": broadcast_agents.contains(&agent.id).then_some(broadcast).flatten(),
                 "spoken": spoken,
@@ -990,6 +1056,109 @@ impl WorldStore {
             }));
             self.emit(wake, Some((agent.id, "channel.mention"))).await?;
         }
+        Ok(())
+    }
+
+    pub async fn post_channel_reply(&self, channel: &Channel, author: Author, body: &str, meta: Value, reply_to: Option<i64>) -> Result<ChannelMessage> {
+        let reply_to = match reply_to {
+            Some(id) => Some(self.channel_thread_root(channel.id, id).await?.ok_or_else(|| anyhow::anyhow!("that message is not in this channel"))?),
+            None => None,
+        };
+        let body = body.trim();
+        let attachments = meta.get("attachments").cloned().unwrap_or(Value::Null);
+        if body.is_empty() && attachments.as_array().is_none_or(|a| a.is_empty()) {
+            bail!("empty message");
+        }
+        let resolved = self.resolve_channel_mentions(channel, author, body, reply_to, true).await?;
+        let body = resolved.body.as_str();
+        let (author_kind, author_user, author_agent) = match author {
+            Author::User(id) => ("user", Some(id), None),
+            Author::Agent(id) => ("agent", None, Some(id)),
+        };
+        let mentions = json!({
+            "agents": resolved.mentioned_agents.iter().map(|a| a.id).collect::<Vec<_>>(),
+            "users": resolved.mentioned_users,
+        });
+        let mut tx = self.pool().begin().await?;
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO channel_messages (channel_id, author_kind, author_user_id, author_agent_id, body, mentions, meta, reply_to)
+             VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, '{}'::jsonb), $8) RETURNING id",
+        )
+        .bind(channel.id)
+        .bind(author_kind)
+        .bind(author_user)
+        .bind(author_agent)
+        .bind(body)
+        .bind(&mentions)
+        .bind(if meta.is_null() { None } else { Some(&meta) })
+        .bind(reply_to)
+        .fetch_one(&mut *tx)
+        .await?;
+        if let Some(u) = author_user {
+            sqlx::query("INSERT INTO channel_members (channel_id, member_kind, member_id) VALUES ($1, 'user', $2) ON CONFLICT DO NOTHING")
+                .bind(channel.id)
+                .bind(u)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if let Some(a) = author_agent {
+            sqlx::query("INSERT INTO channel_members (channel_id, member_kind, member_id) VALUES ($1, 'agent', $2) ON CONFLICT DO NOTHING")
+                .bind(channel.id)
+                .bind(a)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if channel.kind == "room" && !resolved.mentioned_agents.is_empty() {
+            sqlx::query("INSERT INTO channel_members (channel_id, member_kind, member_id) SELECT $1, 'agent', a FROM unnest($2::uuid[]) a ON CONFLICT DO NOTHING")
+                .bind(channel.id)
+                .bind(resolved.mentioned_agents.iter().map(|a| a.id).collect::<Vec<_>>())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        let message = sqlx::query_as::<_, ChannelMessage>(&format!("{MESSAGE_SELECT} WHERE m.id = $1"))
+            .bind(id)
+            .fetch_one(self.pool())
+            .await?;
+        let author_name = message.author_name.clone().unwrap_or_else(|| "someone".into());
+        let spoken = author_user.is_some() && meta.get("spoken").and_then(Value::as_bool) == Some(true);
+        let label = if channel.kind == "dm" { "a direct message".to_string() } else { format!("#{}", channel.name) };
+        let mut event = NewEvent::new("channel.message").actor(author_user).payload(json!({
+            "channel_id": channel.id,
+            "channel": label,
+            "message_id": id,
+            "author": author_name,
+            "author_kind": author_kind,
+            "author_agent_id": author_agent,
+            "body": body,
+            "attachments": attachments,
+            "mentions_users": resolved.mentioned_users.iter().map(|u| u.to_string()).collect::<Vec<_>>(),
+            "team_id": resolved.team.as_ref().map(|t| t.id),
+            "reply_to": reply_to,
+            "spoken": spoken,
+            "quote": meta.get("quote"),
+        }));
+        if let Some(a) = author_agent {
+            event = event.agent(a);
+        }
+        let mut tx = self.pool().begin().await?;
+        emit_in(&mut tx, &event, None).await?;
+        tx.commit().await?;
+
+        self.wake_channel_agents(
+            channel,
+            author,
+            id,
+            &author_name,
+            body,
+            &meta,
+            reply_to,
+            resolved.team.as_ref(),
+            resolved.broadcast,
+            &resolved.broadcast_agents,
+            resolved.mentioned_agents,
+        )
+        .await?;
         Ok(message)
     }
 }
@@ -1225,5 +1394,76 @@ mod tests {
         assert_eq!(resolve_person(&list, "@sam-lee").unwrap_err(), PersonMatchError::Ambiguous);
         assert_eq!(resolve_person(&list, "sam2@example.com").unwrap().id, p4.id);
         assert_eq!(resolve_person(&list, "nobody").unwrap_err(), PersonMatchError::NotFound);
+    }
+
+    #[tokio::test]
+    async fn editing_a_message_resolves_new_mentions_without_re_waking_existing_ones() -> Result<()> {
+        let Some(pool) = crate::test_db::connect_with_max(4).await? else {
+            return Ok(());
+        };
+        let store = WorldStore::new(pool.clone());
+        let tag = Uuid::new_v4().simple().to_string()[..10].to_string();
+        let owner: Uuid = sqlx::query_scalar("INSERT INTO users (email, name, world_role) VALUES ($1, $2, 'write') RETURNING id")
+            .bind(format!("edown-{tag}@test.dev"))
+            .bind(format!("Owner {tag}"))
+            .fetch_one(&pool)
+            .await?;
+        let teammate: Uuid = sqlx::query_scalar("INSERT INTO users (email, name, world_role) VALUES ($1, $2, 'write') RETURNING id")
+            .bind(format!("edmate-{tag}@test.dev"))
+            .bind(format!("Ana {tag}"))
+            .fetch_one(&pool)
+            .await?;
+        crate::orgs::join_default_for_tests(&pool, owner, None).await?;
+        crate::orgs::join_default_for_tests(&pool, teammate, None).await?;
+        let ada: Uuid = sqlx::query_scalar(
+            "INSERT INTO agent_profiles (slug, name, cli, model, owner_user_id, visibility) VALUES ($1, $1, 'claude', 'sonnet', $2, 'public') RETURNING id",
+        )
+        .bind(format!("edada{tag}"))
+        .bind(owner)
+        .fetch_one(&pool)
+        .await?;
+        let channel = store.create_channel(None, &format!("edch{tag}"), None, owner).await?;
+        let msg = store
+            .post_channel_message(&channel, Author::User(owner), "shipping the fix shortly", Value::Null)
+            .await?;
+        assert!(mention_uuid_set(&msg.mentions, "users").is_empty());
+        assert!(mention_uuid_set(&msg.mentions, "agents").is_empty());
+
+        let edited = store
+            .edit_channel_message(
+                channel.id,
+                msg.id,
+                Author::User(owner),
+                &format!("shipping the fix shortly @ana{tag} @edada{tag}"),
+            )
+            .await?
+            .expect("edited message");
+        assert!(mention_uuid_set(&edited.mentions, "users").contains(&teammate));
+        assert!(mention_uuid_set(&edited.mentions, "agents").contains(&ada));
+        let ada_wakes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_inbox WHERE agent_id = $1 AND kind = 'channel.mention'")
+            .bind(ada)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(ada_wakes, 1, "newly tagged agent wakes on edit");
+        let bell = store.notifications(teammate, channel.org_id, 20, false).await?;
+        assert_eq!(bell.items.iter().filter(|i| i.kind == "mention").count(), 1, "newly tagged person gets a bell mention");
+
+        store
+            .edit_channel_message(
+                channel.id,
+                msg.id,
+                Author::User(owner),
+                &format!("shipping the fix now @ana{tag} @edada{tag}"),
+            )
+            .await?
+            .expect("second edit");
+        let ada_wakes_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_inbox WHERE agent_id = $1 AND kind = 'channel.mention'")
+            .bind(ada)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(ada_wakes_after, 1, "already tagged agent is not woken twice on subsequent edit");
+        let bell_after = store.notifications(teammate, channel.org_id, 20, false).await?;
+        assert_eq!(bell_after.items.iter().filter(|i| i.kind == "mention").count(), 1, "already tagged person is not notified twice");
+        Ok(())
     }
 }

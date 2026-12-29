@@ -89,6 +89,8 @@ pub struct CreateAgent {
     tags: Option<Vec<String>>,
     expertise: Option<String>,
     reasoning_effort: Option<Value>,
+    powers: Option<Vec<String>>,
+    revoked_powers: Option<Vec<String>>,
 }
 
 pub async fn create_agent(
@@ -160,6 +162,21 @@ pub(super) async fn insert_agent(state: AppState, user: UserId, body: CreateAgen
         Ok(parsed) => parsed,
         Err(_) => return Err(StatusCode::BAD_REQUEST),
     };
+    let revoked_powers = match (body.revoked_powers.as_ref(), body.powers.as_ref()) {
+        (Some(revoked), _) => {
+            if revoked.iter().any(|p| !loka_shared::powers::is_power(p.trim())) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            Some(loka_shared::powers::normalize(revoked))
+        }
+        (None, Some(granted)) => {
+            if granted.iter().any(|p| !loka_shared::powers::is_power(p.trim())) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            Some(loka_shared::powers::revoked_except(granted))
+        }
+        (None, None) => None,
+    };
     let agent = state
         .world
         .create_agent(NewAgent {
@@ -175,6 +192,7 @@ pub(super) async fn insert_agent(state: AppState, user: UserId, body: CreateAgen
             visibility,
             owner_user_id: Some(user.0),
             org_id: viewer.org,
+            revoked_powers,
         })
         .await
         .map_err(internal)?;
@@ -563,6 +581,7 @@ pub async fn ensure_assistant(
             visibility: "private",
             owner_user_id: Some(user.0),
             org_id: viewer.org,
+            revoked_powers: Some(Vec::new()),
         })
         .await
         .map_err(internal)?;

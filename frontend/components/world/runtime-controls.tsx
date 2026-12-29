@@ -1,11 +1,11 @@
 "use client";
 
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { AnimatePresence, LayoutGroup, motion, useReducedMotion } from "motion/react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowCounterClockwise, ArrowRight, Brain, CaretDown, Check, Desktop, Lightning, Plug, Terminal, Warning } from "@phosphor-icons/react";
-import { effortLabel, effortOptionsFor, effortShortLabel, effortsForModel } from "@/lib/effort";
+import { effortLabel, effortOptionsFor, effortsForModel } from "@/lib/effort";
 import { takeEscape } from "@/lib/escape";
 import { cliName, modelName, runtimeName } from "@/lib/model-names";
 import { qk } from "@/lib/query-keys";
@@ -14,11 +14,11 @@ import { OPENCODE_DISABLED_NOTE, cliOptions, worldApi, type BackendModels, type 
 import { ConnectionMark, deviceConnection } from "./connection-mark";
 import { MENU_ITEM, WSelect } from "./controls";
 import Glide from "./glide";
-import { EASE_SMOOTH, SEGMENT_SPRING } from "./motion";
+import { EASE_SMOOTH } from "./motion";
 import { SearchPicker, type SearchPickerGroup } from "./search-picker";
 import { requestSetup, useReadiness } from "./setup-hint";
 import { Shimmer } from "./shimmer";
-import { CHUNKY, FOCUS, MENU, PILL_NEUTRAL, SEGMENT, SEGMENT_ITEM, SEGMENT_OFF } from "./styles";
+import { CHUNKY, FOCUS, MENU, PILL_NEUTRAL } from "./styles";
 
 const EMPTY_BACKENDS: Record<string, BackendModels> = {};
 
@@ -518,6 +518,7 @@ export function ModelPicker({
   usualModel,
   labels,
   menuWidth,
+  mark = true,
   className,
 }: {
   cli: string;
@@ -534,6 +535,7 @@ export function ModelPicker({
   usualModel?: string;
   labels?: Record<string, string>;
   menuWidth?: "trigger" | "menu";
+  mark?: boolean;
   className?: string;
 }) {
   const sm = size === "sm";
@@ -566,7 +568,7 @@ export function ModelPicker({
           )}
         >
           <PickerSwap swapKey={`${cli}:${display}`}>
-            <CliMark cli={cli} size={sm ? 13 : 15} />
+            {mark && <CliMark cli={cli} size={sm ? 13 : 15} />}
             {loading && !activeValue ? (
               <Shimmer className="truncate font-medium">Loading models</Shimmer>
             ) : (
@@ -597,53 +599,6 @@ function extraLabel(title: string, label: string | undefined): string | undefine
   return plain(title).includes(plain(label)) ? undefined : label;
 }
 
-function EffortRail({ value, onChange, options }: { value: string; onChange: (value: string) => void; options: { value: string; label: string; full: string }[] }) {
-  const [open, setOpen] = useState(false);
-  const reduce = useReducedMotion();
-  const ref = useRef<HTMLDivElement>(null);
-  const group = useId();
-  const fold = reduce ? { duration: 0 } : { width: { type: "spring" as const, bounce: 0, visualDuration: open ? 0.42 : 0.34 }, opacity: { duration: open ? 0.3 : 0.2, delay: open ? 0.06 : 0, ease: EASE_SMOOTH } };
-  return (
-    <div
-      ref={ref}
-      role="radiogroup"
-      aria-label="Reasoning effort"
-      onPointerEnter={(event) => event.pointerType === "mouse" && setOpen(true)}
-      onPointerLeave={(event) => event.pointerType === "mouse" && setOpen(false)}
-      onFocus={() => setOpen(true)}
-      onBlur={(event) => {
-        if (!ref.current?.contains(event.relatedTarget as Node | null)) setOpen(false);
-      }}
-      className={cn(SEGMENT, "items-center")}
-    >
-      <span aria-hidden className="grid h-full place-items-center pl-1.5 pr-1 text-w-text2">
-        <Brain size={13} weight="bold" />
-      </span>
-      <LayoutGroup id={group}>
-        {options.map((option) => {
-          const on = option.value === value;
-          return (
-            <motion.span key={option.value || "auto"} initial={false} animate={on || open ? { width: "auto", opacity: 1 } : { width: 0, opacity: 0 }} transition={fold} className="flex overflow-hidden">
-              <button
-                type="button"
-                role="radio"
-                aria-checked={on}
-                aria-label={`Reasoning effort ${option.full}`}
-                tabIndex={on || open ? 0 : -1}
-                onClick={() => (on ? setOpen((was) => !was) : onChange(option.value))}
-                className={cn(SEGMENT_ITEM, "relative isolate px-2 py-0.5 text-w-xs", on ? "text-w-strong" : SEGMENT_OFF)}
-              >
-                {on && <motion.span layoutId="effort-knob" layoutDependency={option.value} transition={reduce ? { duration: 0 } : SEGMENT_SPRING} aria-hidden className="absolute inset-0 -z-10 rounded-[0.25rem] border border-w-line bg-w-sand" />}
-                {option.label}
-              </button>
-            </motion.span>
-          );
-        })}
-      </LayoutGroup>
-    </div>
-  );
-}
-
 export function EffortControl({
   cli,
   levels: explicitLevels,
@@ -651,7 +606,6 @@ export function EffortControl({
   defaultLabel = "Auto",
   value,
   onChange,
-  compact = false,
   className,
 }: {
   cli: string;
@@ -660,33 +614,18 @@ export function EffortControl({
   defaultLabel?: string;
   value: string;
   onChange: (value: string) => void;
-  compact?: boolean;
   className?: string;
 }) {
   const levels = explicitLevels ? effortOptionsFor(explicitLevels) : CLI_EFFORTS[cli];
   if (!levels || levels.length === 0) return null;
   const activeDefault = defaultEffort && levels.some((l) => l.value === defaultEffort) ? defaultEffort : null;
   const autoSelectLabel = activeDefault ? `Default (${effortLabel(activeDefault)})` : defaultLabel;
-  const autoSegmentLabel = activeDefault ? `Default (${effortShortLabel(activeDefault)})` : defaultLabel;
   const effectiveValue = value && levels.some((l) => l.value === value) ? value : "";
   const selectOptions = [{ value: "", label: autoSelectLabel }, ...levels.map((l) => ({ value: l.value, label: l.label }))];
-  const segmentOptions = [{ value: "", label: autoSegmentLabel }, ...levels.map((l) => ({ value: l.value, label: l.short }))];
-  if (compact) {
-    return (
-      <span className={cn("flex shrink-0", className)}>
-        <WSelect size="sm" icon={<Brain size={13} weight="bold" />} ariaLabel="Reasoning effort" className="w-auto max-w-44 whitespace-nowrap touch:h-9" value={effectiveValue} onChange={onChange} options={selectOptions} />
-      </span>
-    );
-  }
   return (
-    <div className={cn("flex shrink-0 items-center", className)}>
-      <div className="flex @xl/composer:hidden">
-        <WSelect size="sm" icon={<Brain size={13} weight="bold" />} ariaLabel="Reasoning effort" className="w-auto max-w-44 whitespace-nowrap touch:h-9" value={effectiveValue} onChange={onChange} options={selectOptions} />
-      </div>
-      <div className="hidden items-center @xl/composer:flex">
-        <EffortRail value={effectiveValue} onChange={onChange} options={segmentOptions.map((option, index) => ({ ...option, full: selectOptions[index].label }))} />
-      </div>
-    </div>
+    <span className={cn("flex shrink-0", className)}>
+      <WSelect size="sm" icon={<Brain size={13} weight="bold" />} ariaLabel="Reasoning effort" className="w-auto max-w-44 whitespace-nowrap font-medium text-w-strong touch:h-9 [&>svg:last-child_path]:[stroke-width:1.5]" value={effectiveValue} onChange={onChange} options={selectOptions} />
+    </span>
   );
 }
 
@@ -751,7 +690,7 @@ export function FastToggle({
       onClick={() => onChange(!checked)}
       title="Faster answers, higher cost"
       className={cn(
-        "inline-flex h-8 shrink-0 items-center gap-1 rounded-md border-2 border-w-ink px-2.5 text-w-xs font-semibold transition-[background-color,box-shadow,transform,translate,scale,rotate] duration-150 ease-w-press active:translate-y-[2px] active:shadow-none motion-reduce:transform-none touch:h-9",
+        "inline-flex h-8 shrink-0 items-center gap-1 rounded-md border-2 border-w-ink px-2.5 text-w-xs font-medium transition-[background-color,box-shadow,transform,translate,scale,rotate] duration-150 ease-w-press active:translate-y-[2px] active:shadow-none motion-reduce:transform-none touch:h-9",
         FOCUS,
         "focus-visible:ring-offset-0",
         checked ? "bg-w-honey text-w-strong shadow-[0_2px_0_rgb(var(--w-ink))]" : "bg-w-field text-w-text hover:bg-w-paper",

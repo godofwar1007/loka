@@ -917,6 +917,13 @@ pub async fn post_message(
                     .map_err(internal)?;
             }
             tx.commit().await.map_err(|e| internal(e.into()))?;
+            if let Err(err) = state
+                .world
+                .settle_card_state(id, ask, text, Some(user.0), None, None)
+                .await
+            {
+                tracing::warn!(agent_id = %id, message_id = %ask, error = %err, "Could not settle card state");
+            }
             settle_inputs_for_reply(&state, id, user.0, Some(ask), reply_to, quote.as_ref(), text).await;
             return Ok((StatusCode::CREATED, Json(msg)));
         }
@@ -925,8 +932,8 @@ pub async fn post_message(
         }
     }
     let question = match body.answers {
-        Some(ask) => sqlx::query_as::<_, (String, Option<Uuid>)>(&format!(
-            "SELECT body, NULLIF(meta->>'task_id', '')::uuid FROM agent_messages m WHERE m.id = $1 AND m.agent_id = $2 AND {}",
+        Some(ask) => sqlx::query_as::<_, (String, Option<Uuid>, Value)>(&format!(
+            "SELECT body, NULLIF(meta->>'task_id', '')::uuid, COALESCE(meta, '{{}}'::jsonb) FROM agent_messages m WHERE m.id = $1 AND m.agent_id = $2 AND {}",
             loka_shared::guests::thread_filter("$2", "$3")
         ))
         .bind(ask)
@@ -935,10 +942,10 @@ pub async fn post_message(
         .fetch_optional(state.world.pool())
         .await
         .map_err(|e| internal(e.into()))?
-        .map(|(body, task)| (body.chars().take(1200).collect::<String>(), task)),
+        .map(|(body, task, meta)| (body.chars().take(1200).collect::<String>(), task, meta)),
         None => None,
     };
-    let answered_task = body.task_id.or_else(|| changes.as_ref().and_then(|question| question.task_id)).or_else(|| question.as_ref().and_then(|(_, task)| *task));
+    let answered_task = body.task_id.or_else(|| changes.as_ref().and_then(|question| question.task_id)).or_else(|| question.as_ref().and_then(|(_, task, _)| *task));
     let setup_card = match text.is_empty() {
         true => None,
         false => crate::routes::setup_scan::card_kind(&state, id, body.answers).await?,
@@ -996,6 +1003,18 @@ pub async fn post_message(
         )
         .await
         {
+            let err_note = if matches!(status, StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT) {
+                "Your T3 Code device or bridge Mac is offline. Reconnect it and retry."
+            } else {
+                "Could not deliver that response to the remote device. Retry."
+            };
+            if let Err(err) = state
+                .world
+                .settle_card_state(id, card_meta.message_id, text, Some(user.0), Some(false), Some(err_note))
+                .await
+            {
+                tracing::warn!(agent_id = %id, message_id = %card_meta.message_id, error = %err, "Could not mark failed card state");
+            }
             return Err(status);
         }
     }
@@ -1026,7 +1045,7 @@ pub async fn post_message(
                 "files": files.clone(),
                 "links": links.clone(),
                 "options": options.clone(),
-                "answers": question.as_ref().map(|(body, _)| body),
+                "answers": question.as_ref().map(|(body, _, _)| body),
                 "spoken": body.spoken,
                 "quote": quote.clone(),
                 "reply_to": reply_to,
@@ -1050,6 +1069,13 @@ pub async fn post_message(
                 .await
                 .map_err(internal)?;
             if let (ClarificationAnswer::Answered { .. }, Some(message)) = (&answer, message) {
+                if let Err(err) = state
+                    .world
+                    .settle_card_state(id, ask, text, Some(user.0), None, None)
+                    .await
+                {
+                    tracing::warn!(agent_id = %id, message_id = %ask, error = %err, "Could not settle clarification card state");
+                }
                 settle_inputs_for_reply(&state, id, user.0, Some(ask), reply_to, quote.as_ref(), text).await;
                 return Ok((StatusCode::CREATED, Json(message)));
             }
@@ -1083,6 +1109,18 @@ pub async fn post_message(
                 let mut meta = json!({ "attachments": attachments, "options": options });
                 if let Some(ask) = body.answers.filter(|_| !plan_undecided) {
                     meta["answers"] = json!(ask);
+                    if let Some((_, _, target_meta)) = &question {
+                        if should_hide_answer_echo(
+                            target_meta,
+                            text,
+                            attachments.as_array().is_some_and(|a| !a.is_empty()),
+                            quote.is_some(),
+                            reply_to.is_some(),
+                            plan_answered,
+                        ) {
+                            meta["hidden"] = json!(true);
+                        }
+                    }
                 }
                 if body.spoken {
                     meta["spoken"] = json!(true);
@@ -1116,7 +1154,7 @@ pub async fn post_message(
                     "links": links,
                     "options": options,
                     "onboarding": onboarding,
-                    "answers": question.as_ref().map(|(body, _)| body),
+                    "answers": question.as_ref().map(|(body, _, _)| body),
                     "spoken": body.spoken,
                     "quote": quote,
                     "reply_to": reply_to,
@@ -1138,11 +1176,59 @@ pub async fn post_message(
         let sources = quote.as_ref().and_then(|q| q.get("source")).and_then(Value::as_str).map(|s| vec![s.to_string()]).unwrap_or_default();
         state.world.change_decision(question.question_id, user.0, &author, text, sources).await.map_err(internal)?;
     }
+    let is_setup_card = setup_card.is_some();
     if let (Some(kind), Some(card)) = (setup_card, body.answers) {
         crate::routes::setup_scan::answer(&state, &user, id, card, kind, text).await?;
     }
+    if let Some(ask) = body.answers.filter(|_| !plan_undecided && !is_setup_card) {
+        if let Err(err) = state
+            .world
+            .settle_card_state(id, ask, text, Some(user.0), None, None)
+            .await
+        {
+            tracing::warn!(agent_id = %id, message_id = %ask, error = %err, "Could not settle card state");
+        }
+    }
     settle_inputs_for_reply(&state, id, user.0, body.answers.filter(|_| !plan_undecided), reply_to, quote.as_ref(), text).await;
     Ok((StatusCode::CREATED, Json(msg)))
+}
+
+fn should_hide_answer_echo(
+    target_meta: &Value,
+    text: &str,
+    has_attachments: bool,
+    has_quote: bool,
+    has_reply_to: bool,
+    plan_answered: bool,
+) -> bool {
+    if has_attachments || has_quote || has_reply_to || text.trim().is_empty() {
+        return false;
+    }
+    if target_meta.get("drafts").and_then(Value::as_array).is_some_and(|d| !d.is_empty())
+        || target_meta.get("host_access").is_some()
+        || target_meta.get("apps").is_some()
+        || target_meta.get("browser_help").is_some()
+        || target_meta.get("quest_cap").is_some()
+        || plan_answered
+    {
+        return true;
+    }
+    if let Some(t3) = target_meta.get("t3_runtime_request") {
+        if t3.get("allow_reply").and_then(Value::as_bool) != Some(true) {
+            return true;
+        }
+    }
+    if let Some(choices) = target_meta.get("choices").and_then(Value::as_array) {
+        let trimmed = text.trim();
+        if choices
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|choice| choice.trim().eq_ignore_ascii_case(trimmed))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Deserialize)]
@@ -1315,6 +1401,15 @@ pub async fn rewind_message(
             return edit_while_busy(state, user, id, message_id, resend)
                 .await
                 .map_err(|status| fail(status, "Could not save the edit. Try again."));
+        }
+        Rewound::Busy
+            if state
+                .world
+                .withdraw_pending_message(id, message_id, user.0)
+                .await
+                .map_err(|e| fail(internal(e), "Could not remove that message. Try again."))? =>
+        {
+            vec![message_id]
         }
         Rewound::Busy => {
             return Err(fail(

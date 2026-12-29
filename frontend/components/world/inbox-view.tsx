@@ -151,14 +151,14 @@ function formatFullTime(iso: string): string {
 
 function categoryForEvent(type: string, kind?: string): StreamCategory {
   if (kind === "ask" || type === "attention.requested") return "questions";
-  if (kind === "mention" || kind === "message" || type === "channel.message" || type === "message.created" || type === "aside.answered") return "mentions";
+  if (kind === "mention" || kind === "message" || type === "channel.message" || type === "channel.edited" || type === "message.created" || type === "aside.answered") return "mentions";
   if (kind === "reminder" || type === "todo.nudge" || type === "timer.done") return "reminders";
   return "tasks";
 }
 
 function badgeForEvent(type: string, kind?: string): { label: string; tone: string; status?: string } {
   if (kind === "ask" || type === "attention.requested") return { label: "Needs you", tone: PILL_WARN, status: "review" };
-  if (type === "channel.message" || kind === "mention") return { label: "Mention", tone: PILL_INFO };
+  if (type === "channel.message" || type === "channel.edited" || kind === "mention") return { label: "Mention", tone: PILL_INFO };
   if (type === "todo.nudge" || type === "timer.done" || kind === "reminder") return { label: "Reminder", tone: PILL_WARN, status: "review" };
   if (type === "run.failed" || type === "run.timed_out" || type === "action.failed" || kind === "alert") return { label: "Alert", tone: PILL_DANGER, status: "failed" };
   if (type === "task.finished" || type === "task.merged") return { label: "Task done", tone: PILL_OK, status: "done" };
@@ -197,7 +197,7 @@ function detailTitleForEntry(entry: InboxEntry, fullBody: string | null): string
   if (entry.source === "event") {
     const p = entry.event.payload as Record<string, unknown>;
     const str = (k: string) => (typeof p[k] === "string" ? (p[k] as string).trim() : "");
-    if (entry.event.type === "channel.message") {
+    if (entry.event.type === "channel.message" || entry.event.type === "channel.edited") {
       const author = str("author") || entry.sender;
       const channel = str("channel");
       return channel ? `${author} mentioned you in ${channel}` : `${author} mentioned you`;

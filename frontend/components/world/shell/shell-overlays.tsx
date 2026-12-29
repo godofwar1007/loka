@@ -70,7 +70,7 @@ export const ShellOverlays = memo(function ShellOverlays() {
   const engine = useWorldEngineSlice();
   const voice = useWorldVoiceSlice();
   const { tabbed, bare, hudHide } = useWorldChromeSlice();
-  const { chatTabFor, closeCompanionTab, closeCompanionTabs, terminalDevices, homeInFront } = useWorldSurfaceSlice();
+  const { chatTabFor, closeCompanionTab, terminalDevices, homeInFront } = useWorldSurfaceSlice();
   const { splitTabTo, setGroupCollapsed, newTabChoices } = useSurfaceRenderers();
   const { me, agents, allAgents, assistant, canRead, canWrite, isAdmin, notes, loadNotes, pushToast, voiceReplies, toggleVoiceReplies } = data;
   const exploring = engine.immersive || (engine.started && !nav.windowOpen && !nav.benchOver);
@@ -173,8 +173,7 @@ export const ShellOverlays = memo(function ShellOverlays() {
     tabGroupMenu,
     setTabGroupMenu,
     canCloseAllTabs,
-    tabShellsFor,
-    animateTabsOut,
+    closeTabSet,
   } = companionStore;
 
   return (
@@ -375,7 +374,7 @@ export const ShellOverlays = memo(function ShellOverlays() {
         onCloseGroup={(id) => {
           const keys = groupTabKeys(companionRef.current, id);
           if (!canCloseAllTabs(companionRef.current, keys)) return;
-          animateTabsOut(tabShellsFor(keys), () => closeCompanionTabs(keys));
+          closeTabSet(keys);
         }}
       />
       <AnimatePresence>
@@ -415,11 +414,12 @@ export const ShellGlobalOverlays = memo(function ShellGlobalOverlays() {
   const splashUp = (engine.townMounted && engine.engineGen === 0) || !companionStore.restoreSettled || !data.loaded;
   const splashShown = useRef(splashUp);
   const { splashGone, setSplashGone } = engine;
+  const handoff = typeof document !== "undefined" && document.documentElement.dataset.handoff === "1";
   useEffect(() => {
     if (splashUp || splashGone) return;
     setSplashGone(true);
-    if (splashShown.current) playArrival(document, 140);
-  }, [splashUp, splashGone, setSplashGone]);
+    if (splashShown.current && !handoff) playArrival(document, 140);
+  }, [splashUp, splashGone, setSplashGone, handoff]);
   return (
     <>
       <div className={cn("pointer-events-none fixed inset-x-0 z-99 flex justify-center px-3 sm:px-4", TOAST_TOP)}>
@@ -432,7 +432,7 @@ export const ShellGlobalOverlays = memo(function ShellGlobalOverlays() {
         avoidBottom={desktopApp && (nav.browserFrontRef.current || allTabs(companionStore.companion).some((t) => t.kind === "web" && tabShown(companionStore.companion, t.key)))}
       />
       <T3PairHost />
-      <AnimatePresence>{splashUp && <WorldSplash key="splash" exit />}</AnimatePresence>
+      <AnimatePresence>{splashUp && <WorldSplash key="splash" exit={!handoff} />}</AnimatePresence>
     </>
   );
 });

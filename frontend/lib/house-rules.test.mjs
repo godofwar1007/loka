@@ -206,6 +206,15 @@ test("world UI uses w-* theme tokens instead of raw hex Tailwind classes", () =>
   assert.deepEqual(found, [], "Use w-* tokens from frontend/app/globals.css instead of raw hex Tailwind classes.");
 });
 
+test("counts, times and costs use the interface font instead of the code font", () => {
+  const offenders = scanLines(["frontend/components", "frontend/app"], new Set([".tsx"]), {
+    skip: (path) => posixRel(path) === "frontend/components/world/diff-view.tsx",
+    quickCheck: (text) => text.includes("tabular-nums"),
+    match: (line, rel, n) => (line.includes("tabular-nums") && /(?<![\w-])font-mono/.test(line) ? `${rel}:${n}` : null),
+  });
+  assert.deepEqual(offenders, [], "Use tabular-nums alone. font-mono is for code, commands, paths, keys and refs.");
+});
+
 test("world UI uses ConnectionMark or StatusMark instead of colored status dots", () => {
   const found = scanLines(["frontend/components/world"], new Set([".tsx"]), {
     quickCheck: (text) => text.includes("rounded-full"),

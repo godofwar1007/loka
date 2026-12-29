@@ -157,7 +157,7 @@ impl Server {
                 };
                 let visible: Vec<_> = rules
                     .into_iter()
-                    .filter(|r| r.enabled && (r.scope == loka_shared::approvals::SCOPE || r.reaches_who(&place)))
+                    .filter(|r| r.enabled && r.reaches_who(&place))
                     .collect();
                 let names = self.rule_target_names(&visible).await?;
                 let mut domains: std::collections::BTreeMap<String, Vec<&loka_shared::world::WorldRule>> = std::collections::BTreeMap::new();
@@ -260,6 +260,13 @@ impl Server {
                         self.store.set_rule_task_kinds(rule.id, owner, org, false, &kinds).await?.ok_or_else(|| anyhow!("could not limit that rule to work kinds"))?;
                     }
                     self.save_rule_targets(rule.id, owner, args).await?;
+                    if !targeted && rule.scope != loka_shared::care::SCOPE {
+                        return Ok(format!(
+                            "Added rule {} ({}, applies to all agents). Tip: narrow it with domain, agents, teams, or github_repos if it only applies to part of the work. {RULE_TIMING}",
+                            &rule.id.to_string()[..8],
+                            rule.scope
+                        ));
+                    }
                     return Ok(format!("Added rule {} ({}). {RULE_TIMING}", &rule.id.to_string()[..8], rule.scope));
                 };
                 let rule = self

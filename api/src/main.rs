@@ -185,6 +185,7 @@ async fn main() -> anyhow::Result<()> {
             "/world/agents/{id}/messages",
             get(routes::world::list_messages).post(routes::world::post_message),
         )
+        .route("/world/agents/{id}/stop", post(routes::world::stop_reply))
         .route("/world/agents/{id}/messages/{message_id}", patch(routes::world::edit_message))
         .route("/world/agents/{id}/messages/{message_id}/rewind", post(routes::world::rewind_message))
         .route("/world/agents/{id}/messages/{message_id}/replies", get(routes::world::list_replies))

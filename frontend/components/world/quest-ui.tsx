@@ -4,7 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { createPortal } from "react-dom";
 import { Command } from "cmdk";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
-import { MagnifyingGlass, Robot, Scroll, User, UserCircleDashed, WarningCircle, X } from "@phosphor-icons/react";
+import { CaretDown, CaretRight, MagnifyingGlass, Robot, Scroll, User, UserCircleDashed, WarningCircle, X } from "@phosphor-icons/react";
+import { formatDuration } from "@/lib/duration";
 import { cn } from "@/lib/utils";
 import { worldApi, WorldApiError, type Person, type QuestPatch, type QuestTiming, type TaskBrief, type WorldAgent } from "@/lib/world";
 import { usePeopleQuery } from "@/lib/world-queries";
@@ -45,10 +46,7 @@ export function paceLabel(pace: string | null | undefined): string {
 }
 
 function secs(value: unknown): string {
-  const n = typeof value === "number" ? Math.max(0, Math.round(value)) : 0;
-  if (n < 60) return `${n}s`;
-  if (n < 3600) return `${Math.floor(n / 60)}m${n % 60 ? ` ${n % 60}s` : ""}`;
-  return `${Math.floor(n / 3600)}h ${Math.round((n % 3600) / 60)}m`;
+  return formatDuration(typeof value === "number" ? Math.round(value) : 0);
 }
 
 export function formatTiming(timing: QuestTiming | null | undefined): string {
@@ -645,6 +643,7 @@ function NewTaskDialogBody({
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [handoffNote, setHandoffNote] = useState("");
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [persistent, setPersistent] = useState(false);
   const [deadlineMinutes, setDeadlineMinutes] = useState("360");
   const [verifyCommand, setVerifyCommand] = useState("");
@@ -691,7 +690,7 @@ function NewTaskDialogBody({
       handoff_note: handoffNote.trim() || null,
       persistent: kind === "agent" && persistent,
       deadline_minutes: kind === "agent" && persistent ? Number(deadlineMinutes) : undefined,
-      verify_command: kind === "agent" && persistent ? verifyCommand.trim() || null : null,
+      verify_command: kind === "agent" ? verifyCommand.trim() || null : null,
     };
     onClose();
     void Promise.resolve(onCreate(draft)).catch(() => {});
@@ -844,27 +843,28 @@ function NewTaskDialogBody({
           </div>
 
           {kind === "agent" && (
-            <div className="rounded-lg border border-w-line2 bg-w-card/55 p-3">
-              <div className="flex items-center justify-between gap-3">
-                <span>
-                  <span className="block text-w-sm font-semibold text-w-strong">Persistent reasoning</span>
-                  <span className="mt-0.5 block text-w-xs text-w-muted">Keep trying and verifying until the deadline.</span>
+            <div className="rounded-lg border border-w-line2 bg-w-card/55">
+              <button
+                type="button"
+                aria-expanded={advancedOpen}
+                onClick={() => setAdvancedOpen((open) => !open)}
+                className={cn(
+                  "flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2.5 text-left transition-colors hover:bg-w-sand/30",
+                  FOCUS,
+                )}
+              >
+                <span className="inline-flex items-center gap-1.5 text-w-xs font-semibold text-w-text2">
+                  {advancedOpen ? <CaretDown size={13} weight="bold" /> : <CaretRight size={13} weight="bold" />}
+                  Advanced options
                 </span>
-                <Switch checked={persistent} onChange={setPersistent} label="Persistent reasoning" />
-              </div>
-              {persistent && (
-                <div className="mt-3 grid gap-3 border-t border-w-line pt-3 @md:grid-cols-[8rem_minmax(0,1fr)]">
-                  <label className="block">
-                    <span className="mb-1 block text-w-xs font-semibold text-w-text2">Deadline</span>
-                    <WSelect
-                      size="sm"
-                      ariaLabel="Persistent reasoning deadline"
-                      value={deadlineMinutes}
-                      onChange={setDeadlineMinutes}
-                      options={PERSISTENT_DEADLINES}
-                      className="w-full"
-                    />
-                  </label>
+                {!advancedOpen && (verifyCommand.trim() || persistent) && (
+                  <span className="truncate text-w-2xs text-w-muted">
+                    {[verifyCommand.trim() ? "Verify command" : null, persistent ? "Persistent" : null].filter(Boolean).join(", ")}
+                  </span>
+                )}
+              </button>
+              {advancedOpen && (
+                <div className="space-y-3 border-t border-w-line px-3 py-3">
                   <label htmlFor="new-task-verify" className="block">
                     <span className="mb-1 block text-w-xs font-semibold text-w-text2">Verify command <span className="font-normal text-w-muted">(optional)</span></span>
                     <input
@@ -873,10 +873,35 @@ function NewTaskDialogBody({
                       maxLength={1000}
                       value={verifyCommand}
                       onChange={(e) => setVerifyCommand(e.target.value)}
-                      placeholder="npm test"
+                      placeholder="cargo test or npm test"
                       className={cn(INPUT, "h-8! w-full py-1! font-mono text-w-xs!")}
                     />
+                    <span className="mt-1 block text-w-2xs text-w-muted">Runs in the sandbox after work finishes and blocks completion if it fails.</span>
                   </label>
+                  <div className="border-t border-w-line pt-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <span>
+                        <span className="block text-w-sm font-semibold text-w-strong">Persistent reasoning</span>
+                        <span className="mt-0.5 block text-w-xs text-w-muted">Keep trying and verifying until the deadline.</span>
+                      </span>
+                      <Switch checked={persistent} onChange={setPersistent} label="Persistent reasoning" />
+                    </div>
+                    {persistent && (
+                      <div className="mt-3 max-w-40">
+                        <label className="block">
+                          <span className="mb-1 block text-w-xs font-semibold text-w-text2">Deadline</span>
+                          <WSelect
+                            size="sm"
+                            ariaLabel="Persistent reasoning deadline"
+                            value={deadlineMinutes}
+                            onChange={setDeadlineMinutes}
+                            options={PERSISTENT_DEADLINES}
+                            className="w-full"
+                          />
+                        </label>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </div>

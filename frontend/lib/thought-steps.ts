@@ -9,7 +9,7 @@ const HEADING_ONLY = /^(?:\*\*([^*\n]{2,110})\*\*|#{1,4}\s+([^\n]{2,110}))$/;
 const FILE_OR_SYMBOL = /(?:^|[\s(`"'[])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.(?:tsx?|jsx?|mjs|cjs|rs|swift|css|sql|json|md|yml|yaml|toml|sh|py|go))\b/g;
 
 function cleanHeading(raw: string): string {
-  return raw.replace(/^\*\*|\*\*$/g, "").replace(/^#{1,4}\s+/, "").replace(/:\s*$/, "").trim();
+  return raw.replace(/^\*\*|\*\*$/g, "").replace(/^#{1,4}\s+/, "").replace(/`/g, "").replace(/:\s*$/, "").trim();
 }
 
 function summarizeLine(text: string, maxLen = 110): string {
@@ -143,12 +143,4 @@ export function buildThoughtProfile(seed: string, weights?: readonly number[], b
   }
 
   return out;
-}
-
-export function formatElapsedCompact(secs: number): string {
-  const safe = Math.max(0, Math.floor(secs));
-  if (safe < 60) return `${safe}s`;
-  const mins = Math.floor(safe / 60);
-  const rem = safe % 60;
-  return `${mins}m ${String(rem).padStart(2, "0")}s`;
 }

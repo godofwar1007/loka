@@ -30,10 +30,22 @@ const CARTOGRAPHER: &str = include_str!("../../templates/world_cartographer.txt"
 
 fn powers_block(agent: &WorldAgent) -> String {
     let held: Vec<&str> = powers::held(&agent.revoked_powers);
-    let lines: Vec<String> = powers::ALL
+    if held.is_empty() {
+        return "\n\nYour permissions:\nNone of the optional admin permissions are enabled for you. If asked to manage agents, permissions, rules, routines, feeds, teams, Slack or installs, say you do not have that permission and {owner} can turn it on in your Settings.".to_string();
+    }
+    let mut lines: Vec<String> = powers::ALL
         .iter()
-        .map(|(p, what)| if held.contains(p) { format!("- {p}: you can {what}.") } else { format!("- {p}: revoked, you cannot {what}. If asked, say so.") })
+        .filter(|(p, _)| held.contains(p))
+        .map(|(p, what)| format!("- {p}: you can {what}."))
         .collect();
+    let revoked: Vec<&str> = powers::ALL
+        .iter()
+        .map(|(p, _)| *p)
+        .filter(|p| !held.contains(p))
+        .collect();
+    if !revoked.is_empty() {
+        lines.push(format!("- revoked (you cannot use these; if asked, say so): {}.", revoked.join(", ")));
+    }
     let mut out = POWERS.replace("{held}", &lines.join("\n"));
     if held.contains(&powers::MANAGE_AGENTS) {
         out.push_str(POWER_AGENTS);
@@ -45,10 +57,14 @@ fn powers_block(agent: &WorldAgent) -> String {
 }
 
 pub fn persona(agent: &WorldAgent, owner: &str) -> String {
-    persona_with_shared_rules(agent, owner, "")
+    persona_with_main_context(agent, owner, "", "")
 }
 
 pub fn persona_with_shared_rules(agent: &WorldAgent, owner: &str, shared_rules: &str) -> String {
+    persona_with_main_context(agent, owner, shared_rules, "")
+}
+
+pub fn persona_with_main_context(agent: &WorldAgent, owner: &str, shared_rules: &str, agent_context: &str) -> String {
     let persona = agent
         .persona
         .as_deref()
@@ -75,7 +91,12 @@ pub fn persona_with_shared_rules(agent: &WorldAgent, owner: &str, shared_rules: 
     let tail = format!("{}{}{main}{cartographer}", reviewer_block(agent), powers_block(agent))
         .replace("{owner}", owner)
         .replace("{name}", &agent.name);
-    format!("{shared_prefix}{shared_section}{identity}{tail}")
+    let context_section = if agent_context.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{}", agent_context.trim())
+    };
+    format!("{shared_prefix}{shared_section}{identity}{tail}{context_section}")
 }
 
 pub fn main_feature_launch(items: &[InboxItem], recent: &[String], owner: &str) -> String {
@@ -156,6 +177,9 @@ pub fn task_identity(agent: &WorldAgent) -> String {
         .unwrap_or_default();
     format!("You are {}.\nWho you are:\n{persona}{addendum}", agent.name)
 }
+const STOPPED_SHOWN_CHARS: usize = 240;
+const STOPPED_ITEM_CHARS: usize = 800;
+
 pub fn turn(items: &[InboxItem], tasks: &[AgentTask]) -> String {
     let grouped = |i: &InboxItem| is_slack(i) && i.payload.get("addressed").and_then(Value::as_bool) != Some(true);
     let slack: Vec<&InboxItem> = items.iter().filter(|i| grouped(i)).collect();
@@ -641,6 +665,71 @@ fn blocked_note(p: &Value) -> &'static str {
     }
 }
 
+fn is_clean_task_finish(p: &Value) -> bool {
+    let status = p.get("status").and_then(Value::as_str).unwrap_or("").trim();
+    if !matches!(status, "done" | "review") {
+        return false;
+    }
+    if p.get("error").and_then(Value::as_str).is_some_and(|e| !e.trim().is_empty()) {
+        return false;
+    }
+    if p.get("cause").is_some_and(|c| !c.is_null()) {
+        return false;
+    }
+    if p.get("decisions").and_then(Value::as_str).is_some_and(|d| !d.trim().is_empty()) {
+        return false;
+    }
+    if p.pointer("/pr_action/status").and_then(Value::as_str) == Some("refused") {
+        return false;
+    }
+    if requests_changes(p.get("review")) {
+        return false;
+    }
+    if let Some(verdict) = p.get("verdict").and_then(Value::as_str) {
+        let lower = verdict.to_ascii_lowercase();
+        if lower.contains("changes") || lower.contains("reject") || lower.contains("fail") || lower.contains("block") {
+            return false;
+        }
+    }
+    if let Some(report) = p.get("report").and_then(Value::as_object) {
+        if let Some(rs) = report.get("status").and_then(Value::as_str) {
+            if matches!(rs, "blocked" | "failed") {
+                return false;
+            }
+        }
+        if report.get("synthesized").and_then(Value::as_bool) == Some(true) {
+            return false;
+        }
+        if report.get("findings").and_then(Value::as_str).is_some_and(|f| !f.trim().is_empty()) {
+            return false;
+        }
+        if report.get("followups").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+            return false;
+        }
+        if report.get("review_comments").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+            return false;
+        }
+        if report.get("outputs").and_then(Value::as_array).is_some_and(|outputs| {
+            outputs.iter().any(|o| {
+                o.as_str()
+                    .map(|s| s.trim().to_ascii_lowercase().starts_with("report:"))
+                    .unwrap_or(false)
+            })
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
+fn clean_finish_note(p: &Value) -> &'static str {
+    if is_clean_task_finish(p) {
+        "\nIts live task card in chat already shows the summary, pull request, and outputs. If there is no next step, decision, blocker, or page to highlight, return an empty actions list instead of repeating the card in prose."
+    } else {
+        ""
+    }
+}
+
 fn render_item(item: &InboxItem, tasks: &[AgentTask]) -> String {
     let text = render_event(item, tasks);
     match item.kind.as_str() {
@@ -834,7 +923,7 @@ fn render_event(item: &InboxItem, tasks: &[AgentTask]) -> String {
             }
         ),
         "task.finished" => format!(
-            "[event] task.finished\ntask_id: {}\nstatus: {}{}\nreviewer verdict: {}\npull request: {}\nreport:\n{}{}{}{}{}",
+            "[event] task.finished\ntask_id: {}\nstatus: {}{}\nreviewer verdict: {}\npull request: {}\nreport:\n{}{}{}{}{}{}",
             s("task_id"),
             or(&s("status"), "unknown"),
             if s("error").is_empty() { String::new() } else { format!("\nerror: {}", s("error")) },
@@ -844,7 +933,14 @@ fn render_event(item: &InboxItem, tasks: &[AgentTask]) -> String {
             decisions_note(p),
             pr_action_note(p),
             cause_note(p),
-            blocked_note(p)
+            blocked_note(p),
+            clean_finish_note(p)
+        ),
+        "task.merged" => format!(
+            "[event] task.merged\ntask_id: {}\ntitle: {}\npull request: {}\nIts live task card in chat already updated to merged. If there is no follow-up work, decision, or update needed, return an empty actions list instead of recapping the merge in prose.",
+            s("task_id"),
+            or(&s("title"), "(untitled)"),
+            or(&s("pr_url"), "none"),
         ),
         "quest.cap_reached" => format!(
             "[event] quest.cap_reached\ntask_id: {}\nstopped before: {}\nreason: {}\nAsk your person whether to raise the cap (max_wakes / max_spend_usd) or wrap up with what is done.",
@@ -1201,19 +1297,25 @@ fn repo_line(repo: Option<&str>) -> String {
 }
 
 pub(crate) fn persistent_reasoning_section(task: &AgentTask) -> String {
+    let verify_cmd = task
+        .verify_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if !task.persistent_mode {
-        return String::new();
+        return match verify_cmd {
+            Some(cmd) => format!(
+                "\n\n[deterministic verification]\nRunner verify command: `{cmd}`\nRun this check yourself before calling `submit_report` with status `done`. After your turn ends, Loka's runner executes it independently in the sandbox and fails the task closed without publishing if it exits non-zero (no automatic retry loop)."
+            ),
+            None => String::new(),
+        };
     }
     let deadline_note = match (task.persistent_deadline_at, task.persistent_paused_remaining_secs) {
         (_, Some(rem)) => format!("Clock paused with {} remaining.", loka_shared::persistent_reasoning::format_duration_compact(i64::from(rem))),
         (Some(deadline), None) => format!("Deadline: {} UTC.", deadline.format("%Y-%m-%d %H:%M")),
         (None, None) => "Deadline-bounded iterative mode.".to_string(),
     };
-    let verify_note = task
-        .verify_command
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let verify_note = verify_cmd
         .map(|cmd| format!("\nDeterministic verify command (must pass before closing): `{cmd}`"))
         .unwrap_or_default();
     format!(
@@ -1316,7 +1418,7 @@ pub fn main_stable_rules(rules: &str, before_big_work: &str, teams: &str, skills
         String::new()
     } else {
         format!(
-            "Skills available in this job. Read the matching supplied skill before using it:\n{}",
+            "[skills]\n{}",
             skills
                 .iter()
                 .map(|(name, description)| format!("- {name}: {description}"))
@@ -1363,20 +1465,58 @@ pub fn split_main_rules_with_domains(
     other_domains: &[WorldRule],
     owner: &str,
 ) -> (RulesBreakdown, RulesBreakdown) {
-    let (shared, targeted): (Vec<WorldRule>, Vec<WorldRule>) =
-        rules.iter().cloned().partition(|rule| !rule.names_who() && rule.domain.is_none());
-    let shared_bd = rules_breakdown(&shared, &[], "talk", owner, None);
-    let mut targeted_bd = rules_breakdown(&targeted, &[], "talk", owner, None);
+    let shared_lines: Vec<String> = rules
+        .iter()
+        .filter(|r| r.enabled && (r.scope == "all" || r.scope == "talk"))
+        .filter(|r| r.github_repos.is_empty() && r.task_kinds.is_empty())
+        .filter(|r| !r.names_who() && r.domain.is_none())
+        .map(|r| format!("- {}", r.body.trim()))
+        .collect();
+    let shared_text = if shared_lines.is_empty() {
+        String::new()
+    } else {
+        format!("Rules from {owner}. Always follow them; they override any other style guidance:\n{}", shared_lines.join("\n"))
+    };
+    let shared_bd = RulesBreakdown {
+        rules_bytes: shared_text.len(),
+        approvals_bytes: 0,
+        text: shared_text,
+    };
+
+    let targeted_lines: Vec<String> = rules
+        .iter()
+        .filter(|r| r.enabled && (r.scope == "all" || r.scope == "talk"))
+        .filter(|r| r.github_repos.is_empty() && r.task_kinds.is_empty())
+        .filter(|r| r.names_who() || r.domain.is_some())
+        .map(|r| format!("- {}", r.body.trim()))
+        .collect();
+    let mut targeted_blocks = Vec::new();
+    let mut targeted_rules_bytes = 0usize;
+    if !targeted_lines.is_empty() {
+        let heading = if shared_bd.rules_bytes > 0 {
+            "Additional rules for you. Always follow them:".to_string()
+        } else {
+            format!("Rules from {owner}. Always follow them; they override any other style guidance:")
+        };
+        let block = format!("{heading}\n{}", targeted_lines.join("\n"));
+        targeted_rules_bytes += block.len();
+        targeted_blocks.push(block);
+    }
+    let approvals = approval_summaries(rules, owner);
+    let targeted_approvals_bytes = approvals.len();
+    if !approvals.is_empty() {
+        targeted_blocks.push(approvals);
+    }
     let index = domain_rules_index(other_domains, "talk");
     if !index.is_empty() {
-        targeted_bd.rules_bytes += index.len();
-        if targeted_bd.text.is_empty() {
-            targeted_bd.text = index;
-        } else {
-            targeted_bd.text.push_str("\n\n");
-            targeted_bd.text.push_str(&index);
-        }
+        targeted_rules_bytes += index.len();
+        targeted_blocks.push(index);
     }
+    let targeted_bd = RulesBreakdown {
+        text: targeted_blocks.join("\n\n"),
+        rules_bytes: targeted_rules_bytes,
+        approvals_bytes: targeted_approvals_bytes,
+    };
     (shared_bd, targeted_bd)
 }
 
@@ -1388,7 +1528,7 @@ pub fn domain_rules_index(other_domains: &[WorldRule], scope: &str) -> String {
         }
         let scope_matches = rule.scope == "all"
             || rule.scope == scope
-            || (scope == "work" && rule.scope == loka_shared::approvals::SCOPE);
+            || rule.scope == loka_shared::approvals::SCOPE;
         if !scope_matches {
             continue;
         }
@@ -1403,7 +1543,7 @@ pub fn domain_rules_index(other_domains: &[WorldRule], scope: &str) -> String {
         .into_iter()
         .map(|(domain, count)| format!("{domain} ({count})"))
         .collect();
-    format!("Domain rules available via read_rules(domain): {}.", parts.join(", "))
+    format!("Domain rules available via read_rules(domain): {}. Call read_rules when your work touches one of these domains.", parts.join(", "))
 }
 
 fn brief_cites_rule(rule: &WorldRule, brief_lower: Option<&str>) -> bool {
@@ -1535,43 +1675,28 @@ pub fn rules_breakdown(
     RulesBreakdown { text: blocks.join("\n\n"), rules_bytes, approvals_bytes }
 }
 
-const OTHER_APPROVALS_INDEX_CAP: usize = 12;
-
-fn approval_list(rules: &[WorldRule], other_scoped_approvals: &[WorldRule], owner: &str, brief: Option<&str>) -> String {
+fn approval_list(rules: &[WorldRule], _other_scoped_approvals: &[WorldRule], owner: &str, brief: Option<&str>) -> String {
     let approved = loka_shared::approvals::from_rules_with_brief(rules, brief);
-    let mut parts = Vec::new();
-    if !approved.actions.is_empty() {
-        let mut section = format!(
-            "Actions {owner} approved for good. Do them without asking whenever the work needs them, within the limits each one names:\n{}",
-            approved.actions.iter().map(|a| format!("- {a}")).collect::<Vec<_>>().join("\n")
-        );
-        if !approved.overflow.is_empty() {
-            let index = approved
-                .overflow
-                .iter()
-                .map(|entry| format!("- {} [{}]", entry.summary, &entry.id.to_string()[..8]))
-                .collect::<Vec<_>>()
-                .join("\n");
-            section.push_str(&format!(
-                "\n{} more matching approved actions did not fit in full (rules tool shows any by id):\n{index}",
-                approved.overflow.len()
-            ));
-        }
-        parts.push(section);
+    if approved.actions.is_empty() {
+        return String::new();
     }
-    let other_lines: Vec<String> = other_scoped_approvals
-        .iter()
-        .filter(|r| r.enabled && r.scope == loka_shared::approvals::SCOPE && !r.body.trim().is_empty())
-        .take(OTHER_APPROVALS_INDEX_CAP)
-        .map(|r| format!("- {}{} [{}]", summary_line(&r.body), approval_scope_tag(r), &r.id.to_string()[..8]))
-        .collect();
-    if !other_lines.is_empty() {
-        parts.push(format!(
-            "Other scoped approved actions (for other repos or work kinds, not active here; rules tool shows any by id):\n{}",
-            other_lines.join("\n")
+    let mut section = format!(
+        "Actions {owner} approved for good. Do them without asking whenever the work needs them, within the limits each one names:\n{}",
+        approved.actions.iter().map(|a| format!("- {a}")).collect::<Vec<_>>().join("\n")
+    );
+    if !approved.overflow.is_empty() {
+        let index = approved
+            .overflow
+            .iter()
+            .map(|entry| format!("- {} [{}]", entry.summary, &entry.id.to_string()[..8]))
+            .collect::<Vec<_>>()
+            .join("\n");
+        section.push_str(&format!(
+            "\n{} more matching approved actions did not fit in full (rules tool shows any by id):\n{index}",
+            approved.overflow.len()
         ));
     }
-    parts.join("\n\n")
+    section
 }
 
 fn approval_scope_tag(rule: &WorldRule) -> String {
@@ -1628,7 +1753,6 @@ pub fn split_rules_for_place(
     place: &loka_shared::world::RulePlace<'_>,
 ) -> SplitRules {
     let mut matching = Vec::new();
-    let mut other_approvals = Vec::new();
     let mut other_domains = Vec::new();
     for rule in all_rules {
         if rule.reaches(place) {
@@ -1639,11 +1763,9 @@ pub fn split_rules_for_place(
             && rule.reaches_kind(place.kind)
         {
             other_domains.push(rule);
-        } else if rule.scope == loka_shared::approvals::SCOPE && rule.reaches_who(place) {
-            other_approvals.push(rule);
         }
     }
-    SplitRules { matching, other_approvals, other_domains }
+    SplitRules { matching, other_approvals: Vec::new(), other_domains }
 }
 
 pub fn measure_run_prefix(
@@ -1810,15 +1932,21 @@ pub fn compaction_due(backend: &str, model: &str, used: i64) -> Option<i64> {
 }
 
 pub fn instructions_update(sent: &mut SentContext, resumes: bool, system: &str, rules_text: &str) -> Option<String> {
-    if !sent.offer(loka_shared::context::INSTRUCTIONS_BLOCK, &format!("{system}\n{rules_text}")) {
+    let snapshot = if rules_text.trim().is_empty() {
+        system.to_string()
+    } else {
+        format!("{system}\n\n{rules_text}")
+    };
+    if !sent.offer(loka_shared::context::INSTRUCTIONS_BLOCK, &snapshot) {
         return None;
     }
-    let update = if resumes {
-        format!("[instructions updated] These replace your earlier instructions:\n{system}\n\n{rules_text}")
+    if resumes {
+        Some(format!("[instructions updated] These replace your earlier instructions:\n{snapshot}"))
+    } else if rules_text.trim().is_empty() {
+        None
     } else {
-        rules_text.to_string()
-    };
-    (!update.trim().is_empty()).then(|| format!("[rules updated]\n{update}"))
+        Some(format!("[rules updated]\n{rules_text}"))
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
@@ -1861,12 +1989,123 @@ pub enum Action {
         clarify_request: bool,
         #[serde(default)]
         clarify_source: Option<String>,
+        #[serde(default)]
+        replaces: Option<String>,
+        #[serde(default)]
+        reply_context: Option<String>,
+        #[serde(default)]
+        next: Vec<String>,
     },
     Drafts {
         text: String,
         #[serde(default)]
         items: Vec<Draft>,
+        #[serde(default)]
+        replaces: Option<String>,
+        #[serde(default)]
+        reply_context: Option<String>,
+        #[serde(default)]
+        next: Vec<String>,
     },
+}
+
+pub fn merge_turn_actions(actions: Vec<Action>) -> Vec<Action> {
+    let reply_indices: Vec<usize> = actions
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, action)| match action {
+            Action::Reply { text, .. } if !text.trim().is_empty() => Some(idx),
+            _ => None,
+        })
+        .collect();
+    let mergeable_cards: Vec<usize> = actions
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, action)| match action {
+            Action::Ask { text, replaces, reply_context, .. }
+            | Action::Drafts { text, replaces, reply_context, .. }
+                if !text.trim().is_empty()
+                    && replaces.as_deref().is_none_or(|s| s.trim().is_empty())
+                    && reply_context.is_none() =>
+            {
+                Some(idx)
+            }
+            _ => None,
+        })
+        .collect();
+    if reply_indices.is_empty() || mergeable_cards.is_empty() {
+        return actions;
+    }
+
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    if reply_indices.len() == 1 && mergeable_cards.len() == 1 {
+        pairs.push((reply_indices[0], mergeable_cards[0]));
+    } else {
+        let mut used_cards = std::collections::HashSet::new();
+        for &r_idx in &reply_indices {
+            let mut cursor = r_idx + 1;
+            while cursor < actions.len() {
+                match &actions[cursor] {
+                    Action::Status { .. } | Action::StartTask { .. } => cursor += 1,
+                    Action::Ask { text, replaces, reply_context, .. }
+                    | Action::Drafts { text, replaces, reply_context, .. }
+                        if !text.trim().is_empty()
+                            && replaces.as_deref().is_none_or(|s| s.trim().is_empty())
+                            && reply_context.is_none()
+                            && !used_cards.contains(&cursor) =>
+                    {
+                        pairs.push((r_idx, cursor));
+                        used_cards.insert(cursor);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return actions;
+    }
+
+    let drop_replies: std::collections::HashSet<usize> = pairs.iter().map(|(r, _)| *r).collect();
+    let card_sources: std::collections::HashMap<usize, usize> =
+        pairs.iter().map(|(r, c)| (*c, *r)).collect();
+    let reply_payloads: std::collections::HashMap<usize, (String, Vec<String>)> = actions
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, action)| {
+            if !drop_replies.contains(&idx) {
+                return None;
+            }
+            match action {
+                Action::Reply { text, next, .. } => Some((idx, (text.trim().to_string(), next.clone()))),
+                _ => None,
+            }
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(actions.len().saturating_sub(drop_replies.len()));
+    for (idx, mut action) in actions.into_iter().enumerate() {
+        if drop_replies.contains(&idx) {
+            continue;
+        }
+        if let Some(&r_idx) = card_sources.get(&idx) {
+            if let Some((r_text, r_next)) = reply_payloads.get(&r_idx) {
+                match &mut action {
+                    Action::Ask { reply_context, next, .. }
+                    | Action::Drafts { reply_context, next, .. } => {
+                        *reply_context = Some(r_text.clone());
+                        if next.is_empty() && !r_next.is_empty() {
+                            *next = r_next.clone();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.push(action);
+    }
+    out
 }
 
 #[derive(Debug, Deserialize, serde::Serialize, Clone, PartialEq, Default)]
@@ -2177,6 +2416,134 @@ pub fn executor_checks(output: Option<&str>) -> String {
         "\nThe author reported the checks below. Treat their exact results as evidence to assess, then independently run the focused checks most likely to expose a substantive problem. Prioritize missing, failed or stale coverage and paths at risk from the change. Rerun broad checks when the change or repository instructions require them. Say in the summary what you ran and what happened. A relevant check that fails, could not be run for a reason the author controls, or leaves a substantive part of the task unverified is a finding.\n{}",
         rendered
     )
+}
+
+pub struct ReviewVerification<'a> {
+    pub verify_command: Option<&'a str>,
+    pub runner_result: Option<(bool, &'a str)>,
+    pub report: Option<&'a Report>,
+    pub task_title: &'a str,
+    pub task_description: Option<&'a str>,
+    pub author_output: Option<&'a str>,
+}
+
+fn contains_formal_verify_marker(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("formal-verify")
+}
+
+fn runner_check_from_report(report: &Report) -> Option<(Option<String>, bool, String)> {
+    let entry = report
+        .checks
+        .iter()
+        .find(|item| {
+            item.get("runner").and_then(Value::as_bool) == Some(true)
+                && item.get("check").and_then(Value::as_str) == Some("verify_command")
+        })
+        .or_else(|| {
+            report
+                .checks
+                .iter()
+                .find(|item| item.get("runner").and_then(Value::as_bool) == Some(true))
+        })?;
+    let how = entry
+        .get("how")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let result = entry
+        .get("result")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let passed = result.to_ascii_lowercase().starts_with("pass");
+    let output = entry
+        .get("output")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            result
+                .to_ascii_lowercase()
+                .starts_with("fail")
+                .then(|| {
+                    result
+                        .split_once(':')
+                        .map(|(_, rest)| rest.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .flatten()
+        })
+        .unwrap_or_default();
+    Some((how, passed, output))
+}
+
+pub fn review_verification_section(ctx: ReviewVerification<'_>) -> String {
+    let configured_cmd = ctx
+        .verify_command
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let report_runner = ctx.report.and_then(runner_check_from_report);
+    let effective_cmd = configured_cmd.or_else(|| {
+        report_runner
+            .as_ref()
+            .and_then(|(how, _, _)| how.as_deref())
+    });
+    let effective_runner: Option<(bool, String)> = match ctx.runner_result {
+        Some((passed, output)) => Some((passed, output.trim().to_string())),
+        None => report_runner
+            .as_ref()
+            .map(|(_, passed, output)| (*passed, output.clone())),
+    };
+    let used_formal_verify = contains_formal_verify_marker(ctx.task_title)
+        || ctx
+            .task_description
+            .is_some_and(contains_formal_verify_marker)
+        || ctx.author_output.is_some_and(contains_formal_verify_marker)
+        || ctx.report.is_some_and(|report| {
+            report
+                .summary
+                .as_deref()
+                .is_some_and(contains_formal_verify_marker)
+                || report.checks.iter().any(|item| {
+                    contains_formal_verify_marker(&item.to_string())
+                })
+        });
+
+    if effective_cmd.is_none() && effective_runner.is_none() && !used_formal_verify {
+        return String::new();
+    }
+
+    let mut out = String::from("\n\n[verification and spec audit]");
+    if effective_cmd.is_some() || effective_runner.is_some() {
+        let cmd_label = effective_cmd.unwrap_or("verify_command");
+        match effective_runner.as_ref() {
+            Some((passed, output)) => {
+                let status = if *passed { "PASS" } else { "FAIL" };
+                out.push_str(&format!(
+                    "\nRunner verify command (`{cmd_label}`): {status}"
+                ));
+                if !output.is_empty() {
+                    let clipped = excerpt(output, 1_600, "\n[verify output shortened]\n");
+                    out.push_str(&format!("\nRunner redacted output:\n```text\n{clipped}\n```"));
+                }
+            }
+            None => {
+                out.push_str(&format!(
+                    "\nRunner verify command configured (`{cmd_label}`), no runner result recorded for this run."
+                ));
+            }
+        }
+    }
+    out.push_str(
+        "\nBehavioral flow and spec audit:\n\
+         - Trace key user and system execution flows end to end across the diff rather than nitpicking isolated lines.\n\
+         - Audit invariants, specs, and harnesses against the Trusted Computing Base (TCB): check that postconditions tie outputs to inputs, error/empty/unexpected states use fail-closed allowlists, and refuted twins fail as intended.\n\
+         - Scan for hidden escapes or weakened checks (`assume`, `admit`, `sorry`, `kani::assume`, skipped assertions, narrowed test domains, or model-to-code drift).\n\
+         - If a verify command is configured and fast to run, re-run it independently in this cold checkout rather than trusting reported output alone.",
+    );
+    out
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -2934,6 +3301,22 @@ fn linked(p: &Value) -> String {
     out
 }
 
+pub fn stopped_turns(turns: &[loka_shared::stopped::StoppedTurn]) -> String {
+    let mut lines = Vec::new();
+    for turn in turns {
+        lines.push(format!("[{} pressed Stop on your last reply, so it was cut off and anything you had not already done did not happen.", turn.by));
+        if let Some(shown) = turn.shown.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+            let skip = shown.chars().count().saturating_sub(STOPPED_SHOWN_CHARS);
+            let tail: String = shown.chars().skip(skip).collect();
+            lines.push(format!("They had read as far as: \"{}{tail}\"", if skip > 0 { "..." } else { "" }));
+        }
+        lines.push("You were answering:".into());
+        lines.extend(turn.items.iter().map(|item| format!("- {}", truncate_chars(&render_item(item, &[]), STOPPED_ITEM_CHARS))));
+        lines.push("Do not continue or redo it unless what follows asks for it.]".into());
+    }
+    lines.join("\n")
+}
+
 pub fn last_replies(replies: &[(Uuid, String)]) -> String {
     let refs: Vec<String> = replies
         .iter()
@@ -3161,11 +3544,11 @@ mod tests {
         };
         let long = format!("Restart the trial VM on the Utah node when its health check fails. {}", "Then wait for the drain and check the logs again. ".repeat(20));
         let mut repo_only = rule("work", "Use the fal-ai PR template");
-        repo_only.github_repos = vec!["fal-ai/api".into()];
+        repo_only.github_repos = vec!["acme/api".into()];
         let mut review_only = rule("work", "Check error handling carefully");
         review_only.task_kinds = vec!["review".into()];
         let mut other_repo_allow = rule("allow", "Run deploy checks on staging cluster");
-        other_repo_allow.github_repos = vec!["fal-ai/infra".into()];
+        other_repo_allow.github_repos = vec!["acme/infra".into()];
         let rules = vec![rule("allow", &long), rule("talk", "Be brief"), repo_only, review_only];
         let talk = rules_text(&rules, "talk");
         assert!(talk.contains("- Restart the trial VM on the Utah node when its health check fails. ["), "{talk}");
@@ -3174,7 +3557,7 @@ mod tests {
         assert!(!talk.contains("Check error handling"), "task-kind rules stay with matching work kinds");
         let breakdown = rules_for_work(&rules, std::slice::from_ref(&other_repo_allow), "Sam", None);
         assert!(breakdown.text.contains(long.trim()) && breakdown.text.contains("PR template") && !breakdown.text.contains("Be brief"), "{}", breakdown.text);
-        assert!(breakdown.text.contains("Run deploy checks on staging cluster (in fal-ai/infra) ["), "{}", breakdown.text);
+        assert!(!breakdown.text.contains("Run deploy checks on staging cluster"), "other-repo approvals must not leak into work prompts: {}", breakdown.text);
         assert!(breakdown.rules_bytes > 0 && breakdown.approvals_bytes > 0);
         assert!(summary_line(&"word ".repeat(80)).ends_with("...") && summary_line(&"word ".repeat(80)).chars().count() <= APPROVAL_SUMMARY_CHARS + 3);
     }
@@ -3214,7 +3597,7 @@ report -->"#;
         assert_eq!(instructions_update(&mut resumed, true, system, rules), None, "already in the session");
         let mut changed = SentContext::carried(Some(&stored), true);
         let update = instructions_update(&mut changed, true, system, "Sign every reply with a wave.").expect("changed rules");
-        assert!(update.starts_with("[rules updated]\n[instructions updated]") && update.contains(system) && update.contains("wave"), "{update}");
+        assert!(update.starts_with("[instructions updated]") && update.contains(system) && update.contains("wave"), "{update}");
         let mut compacted = SentContext::carried(Some(&serde_json::json!({})), true);
         assert!(instructions_update(&mut compacted, true, system, rules).is_some_and(|text| text.contains(rules)), "compaction forgets them");
         let mut rewound = SentContext::carried(Some(&stored), loka_shared::context::resumes_same_session(true, false, true));
@@ -3519,6 +3902,9 @@ report -->"#;
                 choices: Vec::new(),
                 clarify_request: true,
                 clarify_source: Some(format!("quest:{task_id}")),
+                replaces: None,
+                reply_context: None,
+                next: Vec::new(),
             },
         ];
         let reversed = [actions[1].clone(), actions[0].clone()];
@@ -3788,6 +4174,52 @@ report -->"#;
             "task_id": "t2", "status": "done", "report": { "status": "done", "summary": "ok" }
         })), &[]);
         assert!(!plain.contains("Decisions"), "nothing decided, no section");
+    }
+
+    #[test]
+    fn clean_task_finished_and_merged_encourage_quiet_empty_actions_while_actionable_ones_stay_active() {
+        let clean_done = render_item(&inbox(1, "task.finished", serde_json::json!({
+            "task_id": "t1",
+            "status": "done",
+            "pr_url": "https://github.com/acme/castle/pull/430",
+            "verdict": "approve",
+            "report": { "status": "done", "summary": "All green", "outputs": ["https://github.com/acme/castle/pull/430"] }
+        })), &[]);
+        assert!(clean_done.contains("live task card in chat already shows") && clean_done.contains("empty actions list"), "{clean_done}");
+        assert!(!clean_done.contains('\u{2014}'));
+
+        let clean_review = render_item(&inbox(2, "task.finished", serde_json::json!({
+            "task_id": "t2",
+            "status": "review",
+            "pr_url": "https://github.com/acme/castle/pull/431",
+            "report": { "status": "done", "summary": "Opened PR" }
+        })), &[]);
+        assert!(clean_review.contains("empty actions list"), "{clean_review}");
+
+        let merged = render_item(&inbox(3, "task.merged", serde_json::json!({
+            "task_id": "t3",
+            "title": "Stack settled receipts",
+            "pr_url": "https://github.com/acme/castle/pull/430",
+            "status": "done"
+        })), &[]);
+        assert!(merged.starts_with("[event] task.merged\ntask_id: t3\ntitle: Stack settled receipts\n"), "{merged}");
+        assert!(merged.contains("already updated to merged") && merged.contains("empty actions list"), "{merged}");
+        assert!(!merged.contains('\u{2014}'));
+
+        for (label, payload) in [
+            ("blocked", serde_json::json!({ "task_id": "t4", "status": "failed", "report": { "status": "blocked", "summary": "needs token" } })),
+            ("error", serde_json::json!({ "task_id": "t5", "status": "done", "error": "push failed", "report": { "status": "done", "summary": "ok" } })),
+            ("decisions", serde_json::json!({ "task_id": "t6", "status": "done", "decisions": "- Store? -> Postgres", "report": { "status": "done", "summary": "ok" } })),
+            ("followups", serde_json::json!({ "task_id": "t7", "status": "done", "report": { "status": "done", "summary": "ok", "followups": ["Ship Phase 4"] } })),
+            ("findings", serde_json::json!({ "task_id": "t8", "status": "done", "report": { "status": "done", "summary": "ok", "findings": "Found leak" } })),
+            ("report_output", serde_json::json!({ "task_id": "t9", "status": "done", "report": { "status": "done", "summary": "ok", "outputs": ["report:33972d49"] } })),
+            ("review_comments", serde_json::json!({ "task_id": "t10", "status": "done", "report": { "status": "done", "summary": "ok", "review_comments": [{ "pr": "a/b#1", "path": "x.rs", "line": 1, "body": "fix" }] } })),
+            ("changes_requested", serde_json::json!({ "task_id": "t11", "status": "review", "verdict": "request_changes", "report": { "status": "done", "summary": "ok" } })),
+            ("pr_action_refused", serde_json::json!({ "task_id": "t12", "status": "done", "pr_action": { "status": "refused", "reason": "head moved" }, "report": { "status": "done", "summary": "ok" } })),
+        ] {
+            let rendered = render_item(&inbox(99, "task.finished", payload), &[]);
+            assert!(!rendered.contains("empty actions list"), "{label} should stay active: {rendered}");
+        }
     }
 
     #[test]
@@ -4072,7 +4504,7 @@ report -->"#;
         let resident = persona(&agent(&[], false), "Sam");
         for prompt in [main, resident] {
             assert!(prompt.contains("Cmd K"));
-            assert!(prompt.contains("share_link kind quest-diff"));
+            assert!(prompt.contains("quest-diff"));
             assert!(prompt.contains("open:terminal"));
         }
     }
@@ -4224,9 +4656,15 @@ report -->"#;
         assert!(full.contains("Sam's main agent"));
         assert!(full.contains("When designing a new agent"));
         let limited = persona(&agent(&["manage_agents"], false), "Sam");
-        assert!(limited.contains("- manage_agents: revoked"));
+        assert!(limited.contains("revoked (you cannot use these; if asked, say so): manage_agents."));
         assert!(!limited.contains("main agent"));
         assert!(!limited.contains("When designing a new agent"));
+        let all_revoked: Vec<&str> = powers::ALL.iter().map(|(p, _)| *p).collect();
+        let minimal = persona(&agent(&all_revoked, false), "Sam");
+        assert!(minimal.contains("None of the optional admin permissions are enabled for you"));
+        assert!(!minimal.contains("When designing a new agent"));
+        assert!(!minimal.contains("Use environment_keys"));
+        assert!(minimal.len() < full.len());
     }
 
     #[test]
@@ -5138,10 +5576,7 @@ report -->"#;
     fn main_stable_rules_exclude_skill_paths() {
         let skills = vec![("review".to_string(), "Review code".to_string())];
         let rendered = main_stable_rules("owner rules", "plan policy", "team rules", &skills);
-        assert_eq!(
-            rendered,
-            "owner rules\n\nplan policy\n\nteam rules\n\nSkills available in this job. Read the matching supplied skill before using it:\n- review: Review code"
-        );
+        assert_eq!(rendered, "owner rules\n\nplan policy\n\nteam rules\n\n[skills]\n- review: Review code");
         assert!(!rendered.contains('/'));
     }
 
@@ -5224,5 +5659,458 @@ report -->"#;
         assert!(main_targeted.text.contains("Domain rules available via read_rules(domain): ops-fleet (2), x-posting (1)"));
         assert!(!main_shared.text.contains("Never run daemon-reload on Nomad nodes."));
         assert!(!main_targeted.text.contains("Never run daemon-reload on Nomad nodes."));
+    }
+
+    #[test]
+    fn unified_prompt_lifecycle_filters_approvals_dedupes_skills_and_tracks_updates() {
+        use loka_shared::context::{SentContext, INSTRUCTIONS_BLOCK};
+        use loka_shared::ledgers::est_tokens;
+        let ada_id = Uuid::new_v4();
+        let priya_id = Uuid::new_v4();
+        let neonardo_id = Uuid::new_v4();
+        let merge_id = Uuid::new_v4();
+        let fleet_team = Uuid::new_v4();
+        let other_team = Uuid::new_v4();
+        let all_revoked: Vec<&str> = powers::ALL.iter().map(|(p, _)| *p).collect();
+        let mut ada = agent(&all_revoked, false);
+        ada.id = ada_id;
+        ada.name = "Ada".into();
+        ada.slug = "ada".into();
+        ada.persona = Some("Pragmatic systems engineer.".into());
+        let mut priya = agent(&[], true);
+        priya.id = priya_id;
+        priya.name = "Priya".into();
+        priya.slug = "priya".into();
+
+        let mk = |scope: &str, body: &str, agents: Vec<Uuid>, teams: Vec<Uuid>, repos: Vec<&str>, domain: Option<&str>| WorldRule {
+            id: Uuid::new_v4(),
+            user_id: None,
+            scope: scope.into(),
+            body: body.into(),
+            enabled: true,
+            position: 0,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            github_repos: repos.into_iter().map(str::to_string).collect(),
+            agent_ids: agents,
+            team_ids: teams,
+            task_kinds: Vec::new(),
+            default_key: None,
+            stock: false,
+            model: None,
+            domain: domain.map(str::to_string),
+        };
+        let long_detail = "Do not print secrets, never drain nodes, clean up temp folders, and verify status afterwards. ".repeat(14);
+        let all_rules = vec![
+            mk("all", "Write plainly and briefly, with no filler. Never use em dashes or code comments.", vec![], vec![], vec![], None),
+            mk("all", "Never print, log, or write secret values, tokens, keys, or passwords anywhere.", vec![], vec![], vec![], None),
+            mk("all", "Check what access you already have before asking for more. Run checks before reporting done.", vec![], vec![], vec![], None),
+            mk("allow", "Delete own quest cargo target folders when disk space runs low. Only build output cargo can rebuild.", vec![], vec![], vec![], None),
+            mk("allow", &format!("PLAT-8411 VM trial on Utah 50.156.36.181: {long_detail}"), vec![neonardo_id], vec![fleet_team], vec![], None),
+            mk("allow", &format!("Read-only fleet inventory and hardware checks via bop and tsh ssh: {long_detail}"), vec![neonardo_id], vec![fleet_team], vec![], None),
+            mk("allow", &format!("Speed team fal performance apps and profiling on runner nodes: {long_detail}"), vec![neonardo_id], vec![], vec![], None),
+            mk("allow", &format!("Vertex login file for Neon agents in quest sandboxes: {long_detail}"), vec![neonardo_id, merge_id], vec![], vec![], None),
+            mk("allow", &format!("Force push own open PR branch back to an earlier signed commit: {long_detail}"), vec![merge_id], vec![fleet_team], vec![], None),
+            mk("allow", &format!("CDN staging kubectl, flux, and staging Vault writes in acme/infra: {long_detail}"), vec![], vec![], vec!["acme/infra"], None),
+            mk("allow", &format!("PLAT-6395 staging upload tests and window rollout in acme/infra: {long_detail}"), vec![], vec![], vec!["acme/infra"], None),
+            mk("allow", &format!("PLAT-7880 Watchman driver and kernel jobs on parked Nomad nodes: {long_detail}"), vec![], vec![], vec!["acme/infra"], None),
+            mk("allow", "Squash-merge reviewed acme/castle PRs and delete the quest branch once local checks pass.", vec![], vec![], vec!["acme/castle"], None),
+            mk("allow", "Ada local test cache cleanup inside her own quest folder.", vec![ada_id], vec![], vec![], None),
+            mk("allow", "Priya coordination rule for routing fleet incidents.", vec![priya_id], vec![], vec![], None),
+            mk("all", &format!("Fleet rollout capacity cap and Watchman emptying rules. {long_detail}"), vec![], vec![], vec![], Some("ops-fleet")),
+            mk("all", "Keep founder X posts balanced 3-5 fal to 1-2 Loka; routine Loka posts go to Thoughtful_Eng.", vec![], vec![], vec![], Some("x-posting")),
+        ];
+
+        let build_main_system = |who: &WorldAgent, teams: &[Uuid], rules: &[WorldRule]| {
+            let place = loka_shared::world::RulePlace {
+                agent: who.id,
+                teams,
+                repo: None,
+                kind: Some("talk"),
+                domains: &[],
+            };
+            let split = split_rules_for_place(rules.to_vec(), &place);
+            let (shared_bd, targeted_bd) = split_main_rules_with_domains(&split.matching, &split.other_domains, "Ana");
+            let bbw = before_big_work(loka_shared::world::BeforeBigWork::AskWhenUnclear);
+            let tail = [targeted_bd.text.clone(), bbw.to_string()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let system = persona_with_main_context(who, "Ana", &shared_bd.text, &tail);
+            (system, shared_bd.rules_bytes + targeted_bd.rules_bytes + bbw.len(), shared_bd.approvals_bytes + targeted_bd.approvals_bytes)
+        };
+
+        let skills = [
+            ("notes", "Durable notes for this agent.", "/runner/skills/s/notes.md"),
+            ("browser", "Browse the web on your owner's Mac with a real Chrome browser in the background.", "/runner/skills/s/browser.md"),
+        ];
+        let skills_disk = format!(
+            "[skills]\n{}",
+            skills.iter().map(|(n, d, p)| format!("- {n}: {d} ({p})")).collect::<Vec<_>>().join("\n")
+        );
+        let skills_bytes: usize = skills.iter().map(|(n, d, _)| n.len() + d.len() + 64).sum();
+        let tool_schemas_bytes = 12_000usize;
+
+        let (ada_system, ada_rules_b, ada_approvals_b) = build_main_system(&ada, &[], &all_rules);
+        let mut fresh_sent = SentContext::default();
+        let turn1_update = instructions_update(&mut fresh_sent, false, &ada_system, "");
+        assert_eq!(turn1_update, None, "turn 1 must never emit [rules updated] or [instructions updated]");
+        let user_msg = "Hi Ada, say hello";
+        let ada_prompt = format!("{user_msg}\n\n{skills_disk}");
+        assert!(!ada_prompt.contains("[rules updated]") && !ada_prompt.contains("[instructions updated]"));
+        assert!(!ada_system.contains("Skills available in this job"));
+        assert_eq!(format!("{ada_system}\n{ada_prompt}").matches("- notes:").count(), 1, "skills listed once");
+        assert_eq!(ada_system.matches("Actions Ana approved for good, in short").count(), 1, "single approvals block");
+        assert!(ada_system.contains("Never print, log, or write secret values"), "safety rules stay always on");
+        assert!(ada_system.contains("Delete own quest cargo target folders"), "universal allow rule kept");
+        assert!(ada_system.contains("Ada local test cache cleanup"), "agent-scoped allow rule kept");
+        assert!(!ada_system.contains("PLAT-8411"), "other-agent allow rules filtered out");
+        assert!(!ada_system.contains("Vertex login file"), "other-agent allow rules filtered out");
+        assert!(!ada_system.contains("CDN staging kubectl"), "repo-scoped allow rules filtered out of main turn");
+        assert!(!ada_system.contains("Priya coordination rule"), "other-agent allow rules filtered out");
+        assert!(ada_system.contains("Domain rules available via read_rules(domain): ops-fleet (1), x-posting (1)"));
+
+        let stored = fresh_sent.to_value();
+        let mut resumed_sent = SentContext::carried(Some(&stored), true);
+        assert_eq!(instructions_update(&mut resumed_sent, true, &ada_system, ""), None, "resumed unchanged skips update");
+
+        let mut unrelated_rules = all_rules.clone();
+        unrelated_rules.push(mk("allow", "Neonardo-only experimental rule", vec![neonardo_id], vec![other_team], vec![], None));
+        unrelated_rules.push(mk("allow", "Other repo allow rule", vec![], vec![], vec!["acme/other"], None));
+        let (ada_after_unrelated, _, _) = build_main_system(&ada, &[], &unrelated_rules);
+        assert_eq!(ada_after_unrelated, ada_system, "irrelevant rules do not change target agent system prompt");
+        let mut resumed_unrelated = SentContext::carried(Some(&stored), true);
+        assert_eq!(instructions_update(&mut resumed_unrelated, true, &ada_after_unrelated, ""), None);
+
+        let mut compacted_sent = SentContext::carried(Some(&serde_json::json!({})), true);
+        let compacted_update = instructions_update(&mut compacted_sent, true, &ada_system, "").expect("compaction resends instructions");
+        assert!(compacted_update.starts_with("[instructions updated]"));
+        assert_eq!(compacted_update.matches("Actions Ana approved for good, in short").count(), 1);
+
+        let mut reset_sent = SentContext::carried(Some(&stored), false);
+        assert_eq!(instructions_update(&mut reset_sent, false, &ada_system, ""), None, "reset starts fresh with system_prompt");
+
+        let mut live_changed = all_rules.clone();
+        live_changed.push(mk("allow", "Ada approved to run local cargo bench", vec![ada_id], vec![], vec![], None));
+        let (ada_changed_sys, _, _) = build_main_system(&ada, &[], &live_changed);
+        let mut live_sent = SentContext::carried(Some(&stored), true);
+        let live_update = instructions_update(&mut live_sent, true, &ada_changed_sys, "").expect("applicable live rule change emits update");
+        assert!(live_update.starts_with("[instructions updated]"));
+        assert!(live_update.contains("Ada approved to run local cargo bench"));
+        assert!(!live_update.contains("PLAT-8411"));
+        assert_eq!(live_update.matches("Actions Ana approved for good, in short").count(), 1);
+
+        let (priya_system, _, _) = build_main_system(&priya, &[], &all_rules);
+        assert_eq!(priya_system.matches("Actions Ana approved for good, in short").count(), 1, "Priya approvals printed once");
+        assert!(priya_system.contains("Priya coordination rule") && priya_system.contains("Delete own quest cargo target folders"));
+        assert!(!priya_system.contains("Ada local test cache cleanup") && !priya_system.contains("PLAT-8411"));
+
+        let main_sec = measure_run_prefix("turn", &ada_prompt, Some(&ada_system), ada_rules_b, ada_approvals_b, skills_bytes, tool_schemas_bytes);
+        assert!(est_tokens(main_sec.approvals_bytes) < 150, "filtered main approvals stay compact: {}", est_tokens(main_sec.approvals_bytes));
+        assert!(est_tokens(main_sec.template_bytes) < 2_000, "minimal-power main template stays compact: {}", est_tokens(main_sec.template_bytes));
+        assert_eq!(est_tokens(main_sec.brief_messages_bytes), 0, "fresh turn 1 carries no duplicate rules block");
+
+        let quest_with_repo_place = loka_shared::world::RulePlace {
+            agent: ada.id,
+            teams: &[],
+            repo: Some("acme/castle"),
+            kind: Some("task"),
+            domains: &["loka".into(), "world".into()],
+        };
+        let split_repo = split_rules_for_place(all_rules.clone(), &quest_with_repo_place);
+        assert!(split_repo.other_approvals.is_empty());
+        let quest_bd = rules_for_work_with_domains(&split_repo.matching, &split_repo.other_approvals, &split_repo.other_domains, "Ana", Some("Fix prompt bloat in acme/castle"));
+        assert!(quest_bd.text.contains("Never print, log, or write secret values"));
+        assert!(quest_bd.text.contains("Delete own quest cargo target folders"));
+        assert!(quest_bd.text.contains("Squash-merge reviewed acme/castle PRs"));
+        assert!(quest_bd.text.contains("Ada local test cache cleanup"));
+        assert!(!quest_bd.text.contains("PLAT-8411") && !quest_bd.text.contains("CDN staging kubectl") && !quest_bd.text.contains("Priya coordination rule"));
+        assert!(quest_bd.text.contains("Domain rules available via read_rules(domain): ops-fleet (1), x-posting (1)"));
+
+        let quest_no_repo_place = loka_shared::world::RulePlace {
+            agent: ada.id,
+            teams: &[],
+            repo: None,
+            kind: Some("task"),
+            domains: &[],
+        };
+        let split_no_repo = split_rules_for_place(all_rules.clone(), &quest_no_repo_place);
+        let no_repo_bd = rules_for_work_with_domains(&split_no_repo.matching, &split_no_repo.other_approvals, &split_no_repo.other_domains, "Ana", None);
+        assert!(no_repo_bd.text.contains("Delete own quest cargo target folders") && no_repo_bd.text.contains("Ada local test cache cleanup"));
+        assert!(!no_repo_bd.text.contains("acme/castle") && !no_repo_bd.text.contains("acme/infra"));
+
+        let quest_team_place = loka_shared::world::RulePlace {
+            agent: ada.id,
+            teams: &[fleet_team],
+            repo: Some("acme/infra"),
+            kind: Some("task"),
+            domains: &[],
+        };
+        let split_team = split_rules_for_place(all_rules.clone(), &quest_team_place);
+        let team_bd = rules_for_work_with_domains(&split_team.matching, &split_team.other_approvals, &split_team.other_domains, "Ana", None);
+        assert!(team_bd.text.contains("PLAT-8411") && team_bd.text.contains("CDN staging kubectl") && team_bd.text.contains("Ada local test cache cleanup"));
+        assert!(!team_bd.text.contains("Speed team fal performance") && !team_bd.text.contains("acme/castle"));
+
+        let mut quest_sent = SentContext::default();
+        let initial_hash = loka_shared::context::block_hash(&quest_bd.text);
+        quest_sent.set(INSTRUCTIONS_BLOCK, &initial_hash);
+        assert_eq!(quest_sent.hash(INSTRUCTIONS_BLOCK), Some(initial_hash.as_str()));
+        let revoked_hash = loka_shared::context::block_hash("");
+        assert_ne!(quest_sent.hash(INSTRUCTIONS_BLOCK), Some(revoked_hash.as_str()));
+        assert!(with_current_rules("follow up".into(), "").contains("No rules or approved actions apply"));
+
+        let quest_task = AgentTask {
+            id: Uuid::new_v4(),
+            user_id: Uuid::new_v4(),
+            assignee_user_id: None,
+            title: "Fix prompt bloat".into(),
+            description: Some("Filter approvals and dedupe skills.".into()),
+            repo: Some("acme/castle".into()),
+            kind: "task".into(),
+            output_target: None,
+            output_ref: None,
+            source: None,
+            parent_task_id: None,
+            target_branch: None,
+            status: "in_progress".into(),
+            priority: "medium".into(),
+            position: 0.0,
+            branch: None,
+            pr_url: None,
+            pr_number: None,
+            plan_content: None,
+            result_content: None,
+            feedback: None,
+            not_before: None,
+            agent_session_id: None,
+            error_message: None,
+            cli: None,
+            model: None,
+            task_number: None,
+            cost_usd: 0.0,
+            external_source: None,
+            external_id: None,
+            external_url: None,
+            slack_channel: None,
+            slack_thread_ts: None,
+            assigned_agent_id: Some(ada.id),
+            handoff_note: None,
+            planner_agent_id: None,
+            implementer_agent_id: None,
+            reviewer_agent_id: None,
+            orchestrator: None,
+            policy_matches: None,
+            created_at: None,
+            updated_at: None,
+            started_at: None,
+            completed_at: None,
+            time_limit_secs: None,
+            org_id: None,
+            past_prs: None,
+            continue_from_task_id: None,
+            capability_grant: None,
+            persistent_mode: false,
+            persistent_deadline_at: None,
+            persistent_paused_remaining_secs: None,
+            verify_command: None,
+            persistent_config: None,
+        };
+        let base_quest = task_for(&quest_task, "tasks/1/world", loka_shared::ledgers::PromptScaffold::Frontier);
+        let stable_quest = [task_identity(&ada), quest_bd.text.clone()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let quest_prompt = format!("{}\n\nYour brief:\nFix prompt bloat.\n\n{skills_disk}", with_stable_context(base_quest, &stable_quest));
+        let quest_sec = measure_run_prefix("task", &quest_prompt, None, quest_bd.rules_bytes, quest_bd.approvals_bytes, skills_bytes, tool_schemas_bytes);
+        assert_eq!(split_repo.matching.iter().filter(|r| r.scope == "allow").count(), 3);
+        assert_eq!(split_repo.other_approvals.len(), 0);
+        assert!(est_tokens(quest_sec.approvals_bytes) < 150, "filtered quest approvals stay compact: {}", est_tokens(quest_sec.approvals_bytes));
+
+        assert!(persistent_reasoning_section(&quest_task).is_empty());
+        let mut with_verify = quest_task.clone();
+        with_verify.verify_command = Some("cargo test --locked".into());
+        let verify_section = persistent_reasoning_section(&with_verify);
+        assert!(verify_section.contains("[deterministic verification]"));
+        assert!(verify_section.contains("cargo test --locked"));
+        assert!(verify_section.contains("fails the task closed without publishing"));
+        assert!(!verify_section.contains("[persistent reasoning mode]"));
+    }
+
+    #[test]
+    fn review_verification_section_stays_empty_for_normal_tasks_and_surfaces_runner_and_spec_rubric() {
+        let plain = review_verification_section(ReviewVerification {
+            verify_command: None,
+            runner_result: None,
+            report: None,
+            task_title: "Rename button label",
+            task_description: Some("Change Submit to Save in the form."),
+            author_output: Some("<!-- report\n{\"status\":\"done\",\"summary\":\"Updated label\"}\nreport -->"),
+        });
+        assert!(plain.is_empty(), "normal tasks must add zero reviewer prompt text");
+
+        let with_runner = review_verification_section(ReviewVerification {
+            verify_command: Some("cargo test --locked state_machine_bfs"),
+            runner_result: Some((true, "running 1 test\ntest state_machine_bfs ... ok")),
+            report: None,
+            task_title: "Harden PR merge guard",
+            task_description: Some("Check all reachable states."),
+            author_output: None,
+        });
+        assert!(with_runner.contains("[verification and spec audit]"));
+        assert!(with_runner.contains("cargo test --locked state_machine_bfs"));
+        assert!(with_runner.contains("PASS"));
+        assert!(with_runner.contains("test state_machine_bfs ... ok"));
+        assert!(with_runner.contains("kani::assume"));
+        assert!(with_runner.contains("Trusted Computing Base"));
+        assert!(with_runner.contains("end to end"));
+
+        let mut report_with_runner_check = Report::default();
+        report_with_runner_check.checks.push(json!({
+            "check": "verify_command",
+            "how": "z3 specs/pr_actions.smt2",
+            "result": "fail: sat counterexample",
+            "output": "sat\n(model (define-fun live_state () Int 3))",
+            "runner": true,
+        }));
+        let from_report = review_verification_section(ReviewVerification {
+            verify_command: None,
+            runner_result: None,
+            report: Some(&report_with_runner_check),
+            task_title: "Check guard",
+            task_description: None,
+            author_output: None,
+        });
+        assert!(from_report.contains("z3 specs/pr_actions.smt2"));
+        assert!(from_report.contains("FAIL"));
+        assert!(from_report.contains("define-fun live_state"));
+
+        let formal_only = review_verification_section(ReviewVerification {
+            verify_command: None,
+            runner_result: None,
+            report: None,
+            task_title: "Audit lease locking",
+            task_description: Some("Use catalog:formal-verify to prove lease uniqueness."),
+            author_output: None,
+        });
+        assert!(formal_only.contains("[verification and spec audit]"));
+        assert!(formal_only.contains("refuted twins"));
+        assert!(!formal_only.contains("Runner verify command ("));
+
+        let oversized_output = "x".repeat(4_000);
+        let bounded = review_verification_section(ReviewVerification {
+            verify_command: Some("cargo test"),
+            runner_result: Some((true, &oversized_output)),
+            report: None,
+            task_title: "Bounded output",
+            task_description: None,
+            author_output: None,
+        });
+        assert!(bounded.contains("[verify output shortened]"));
+        assert!(bounded.len() < 3_000);
+    }
+
+    #[test]
+    fn merge_turn_actions_combines_reply_with_drafts_and_ask() {
+        let merged_drafts = merge_turn_actions(vec![
+            Action::Reply {
+                text: "Here is the revised renewal quote for Dave.".into(),
+                next: vec!["Check Salesforce".into()],
+                needs_input: false,
+                input_label: None,
+                input_tag: None,
+            },
+            Action::Drafts {
+                text: "Send renewal quote".into(),
+                items: vec![Draft {
+                    to: Some("dave@bellwether.io".into()),
+                    subject: Some("Renewal".into()),
+                    body: "Hi Dave, $74,800/yr works.".into(),
+                    ..Default::default()
+                }],
+                replaces: None,
+                reply_context: None,
+                next: Vec::new(),
+            },
+        ]);
+        assert_eq!(merged_drafts.len(), 1);
+        match &merged_drafts[0] {
+            Action::Drafts { text, reply_context, next, items, .. } => {
+                assert_eq!(text, "Send renewal quote");
+                assert_eq!(reply_context.as_deref(), Some("Here is the revised renewal quote for Dave."));
+                assert_eq!(next, &vec!["Check Salesforce".to_string()]);
+                assert_eq!(items.len(), 1);
+            }
+            other => panic!("expected merged drafts, got {other:?}"),
+        }
+
+        let merged_ask = merge_turn_actions(vec![
+            Action::Reply {
+                text: "We can cut over tonight or wait for Monday.".into(),
+                next: Vec::new(),
+                needs_input: false,
+                input_label: None,
+                input_tag: None,
+            },
+            Action::Status { text: "Waiting on decision".into() },
+            Action::Ask {
+                text: "When should we cut over?".into(),
+                choices: vec!["Tonight".into(), "Monday".into()],
+                clarify_request: false,
+                clarify_source: None,
+                replaces: None,
+                reply_context: None,
+                next: Vec::new(),
+            },
+        ]);
+        assert_eq!(merged_ask.len(), 2);
+        assert!(matches!(&merged_ask[0], Action::Status { .. }));
+        match &merged_ask[1] {
+            Action::Ask { text, reply_context, .. } => {
+                assert_eq!(text, "When should we cut over?");
+                assert_eq!(reply_context.as_deref(), Some("We can cut over tonight or wait for Monday."));
+            }
+            other => panic!("expected merged ask, got {other:?}"),
+        }
+
+        let unmerged_replaces = merge_turn_actions(vec![
+            Action::Reply {
+                text: "Updated the draft above.".into(),
+                next: Vec::new(),
+                needs_input: false,
+                input_label: None,
+                input_tag: None,
+            },
+            Action::Drafts {
+                text: "Revised draft".into(),
+                items: vec![Draft { body: "v2".into(), ..Default::default() }],
+                replaces: Some("msg:12345678".into()),
+                reply_context: None,
+                next: Vec::new(),
+            },
+        ]);
+        assert_eq!(unmerged_replaces.len(), 2);
+    }
+
+    #[test]
+    fn split_actions_parses_replaces_on_ask_and_drafts() {
+        let raw = r#"Updated.
+<!-- actions
+[
+  {"type": "drafts", "text": "Revised quote", "replaces": "msg:abcdef12", "items": [{"to": "dave@co.com", "body": "Hi"}]},
+  {"type": "ask", "text": "Pick one", "choices": ["A", "B"], "replaces": "msg:87654321"}
+]
+actions -->"#;
+        let (_, actions) = split_actions(raw);
+        assert_eq!(actions.len(), 2);
+        match &actions[0] {
+            Action::Drafts { replaces, .. } => assert_eq!(replaces.as_deref(), Some("msg:abcdef12")),
+            other => panic!("expected drafts, got {other:?}"),
+        }
+        match &actions[1] {
+            Action::Ask { replaces, .. } => assert_eq!(replaces.as_deref(), Some("msg:87654321")),
+            other => panic!("expected ask, got {other:?}"),
+        }
     }
 }

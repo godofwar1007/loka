@@ -177,7 +177,7 @@ function ImageViewer({ path, url, size, empty }: { path: string; url: string; si
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-w-term-line bg-w-term-bar px-3 py-1.5 text-w-xs text-w-term-dim">
         <div className="flex items-center gap-2">
           <ImageSquare size={14} className="text-w-term-cursor" />
-          <span className="font-mono text-w-term-text">{dims ? `${dims.w} x ${dims.h}` : "Image"}</span>
+          <span className="tabular-nums text-w-term-text">{dims ? `${dims.w} x ${dims.h}` : "Image"}</span>
           <span>{formatBytes(size)}</span>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -185,7 +185,7 @@ function ImageViewer({ path, url, size, empty }: { path: string; url: string; si
             <button type="button" title="Zoom out" onClick={() => zoomTo(displayedZoom / 1.25)} className="px-1.5 py-1 hover:bg-w-term-raise hover:text-w-term-text">
               <MagnifyingGlassMinus size={13} />
             </button>
-            <button type="button" onClick={resetFit} className="min-w-[3.4rem] border-x border-w-term-line px-2 py-0.5 font-mono text-w-term-text hover:bg-w-term-raise">
+            <button type="button" onClick={resetFit} className="min-w-[3.4rem] border-x border-w-term-line px-2 py-0.5 tabular-nums text-w-term-text hover:bg-w-term-raise">
               {fit ? "Fit" : `${Math.round(displayedZoom * 100)}%`}
             </button>
             <button type="button" title="Zoom in" onClick={() => zoomTo(displayedZoom * 1.25)} className="px-1.5 py-1 hover:bg-w-term-raise hover:text-w-term-text">
@@ -199,7 +199,7 @@ function ImageViewer({ path, url, size, empty }: { path: string; url: string; si
               setPan({ x: 0, y: 0 });
               setZoom(1);
             }}
-            className={cn("rounded-md border border-w-term-line px-2 py-0.5 font-mono hover:bg-w-term-raise", !fit && Math.abs(displayedZoom - 1) < 0.01 ? "bg-w-term-line text-w-term-text" : "")}
+            className={cn("rounded-md border border-w-term-line px-2 py-0.5 tabular-nums hover:bg-w-term-raise", !fit && Math.abs(displayedZoom - 1) < 0.01 ? "bg-w-term-line text-w-term-text" : "")}
           >
             1:1
           </button>
@@ -583,7 +583,7 @@ function ModelViewer({ path, bytes, size }: { path: string; bytes: Uint8Array<Ar
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-w-term-line bg-w-term-bar px-3 py-1.5 text-w-xs text-w-term-dim">
         <div className="flex items-center gap-2">
           <Cube size={14} className="text-w-term-cursor" />
-          <span className="font-mono text-w-term-text">{stats ? `${stats.meshes} mesh${stats.meshes === 1 ? "" : "es"}, ${stats.triangles.toLocaleString()} tris` : "3D Model"}</span>
+          <span className="tabular-nums text-w-term-text">{stats ? `${stats.meshes} mesh${stats.meshes === 1 ? "" : "es"}, ${stats.triangles.toLocaleString()} tris` : "3D Model"}</span>
           <span>{formatBytes(size)}</span>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -654,7 +654,7 @@ export function WorkbenchMediaViewer({ path, size, data, text }: { path: string;
           <div className="flex items-center gap-2.5 text-w-sm font-semibold">
             <FileAudio size={18} className="text-w-term-cursor" />
             <span className="truncate">{path.split("/").pop() ?? path}</span>
-            <span className="ml-auto font-mono text-w-xs font-normal text-w-term-dim">{formatBytes(size)}</span>
+            <span className="ml-auto tabular-nums text-w-xs font-normal text-w-term-dim">{formatBytes(size)}</span>
           </div>
           <audio controls src={url} className="w-full" />
         </div>
@@ -669,7 +669,7 @@ export function WorkbenchMediaViewer({ path, size, data, text }: { path: string;
         <div className="flex items-center gap-2 border-b border-w-term-line bg-w-term-bar px-3 py-1.5 text-w-xs text-w-term-dim">
           <FilmStrip size={14} className="text-w-term-cursor" />
           <span className="truncate text-w-term-text">{fileName}</span>
-          <span className="ml-auto font-mono">{formatBytes(size)}</span>
+          <span className="ml-auto tabular-nums">{formatBytes(size)}</span>
         </div>
         <div className="grid min-h-0 w-full flex-1 place-items-center bg-w-term-bg p-4 @container-size">
           <VideoPlayer key={url} src={url} name={fileName} autoPlay={false} fit className="border-w-term-line shadow-[0_6px_28px_rgba(0,0,0,0.45)]" />
@@ -683,7 +683,7 @@ export function WorkbenchMediaViewer({ path, size, data, text }: { path: string;
       <div className="flex items-center gap-2 border-b border-w-term-line bg-w-term-bar px-3 py-1.5 text-w-xs text-w-term-dim">
         <FilePdf size={14} className="text-w-term-cursor" />
         <span className="truncate text-w-term-text">{path.split("/").pop() ?? path}</span>
-        <span className="ml-auto font-mono">{formatBytes(size)}</span>
+        <span className="ml-auto tabular-nums">{formatBytes(size)}</span>
       </div>
       <object data={url} type="application/pdf" className="min-h-0 w-full flex-1 bg-w-term-bg">
         <div className="grid h-full place-items-center px-6 text-center text-w-sm text-w-term-dim">

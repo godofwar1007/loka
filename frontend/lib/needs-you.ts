@@ -189,7 +189,16 @@ export function needsYouItems(
     const asks = message.meta?.kind === "ask" ? (!!message.meta.choices?.length || askAllowsReply(message.meta)) : message.meta?.kind === "ui" && message.author_kind === "agent" && uiReplyChoices(message.meta.ui).length > 0;
     if (!asks || message.reply_to) continue;
     if (message.session_role === "quick" || message.session_role === "aside") continue;
-    if (items.has(message.id) || pending.has(message.id) || answered.has(message.id) || message.input_resolved_at) continue;
+    if (
+      items.has(message.id) ||
+      pending.has(message.id) ||
+      answered.has(message.id) ||
+      message.input_resolved_at ||
+      message.meta?.card_state?.status === "settled" ||
+      message.meta?.card_state?.status === "dismissed"
+    ) {
+      continue;
+    }
     items.set(message.id, itemFor(message.id, message, null));
   }
   return [...items.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));

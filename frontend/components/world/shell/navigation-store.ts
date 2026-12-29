@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type RefObject } from "react";
+import { browserApi, isDesktopApp } from "@/lib/desktop";
 import type { BrowserShow } from "@/lib/in-app-browser";
 import {
   centerColumns,
@@ -1377,7 +1378,14 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
   const closeChangelog = useCallback(() => commitForeground(() => setChangelogOpen(false)), [commitForeground]);
   const closeMarketplace = useCallback(() => commitForeground(() => setMarketplaceOpen(false)), [commitForeground]);
   const closeInbox = useCallback(() => commitForeground(() => setInboxOpen(false)), [commitForeground]);
-  const closeBrowser = useCallback(() => commitForeground(() => setBrowserOpen(false)), [commitForeground]);
+  const closeBrowser = useCallback(
+    () =>
+      commitForeground(() => {
+        setBrowserOpen(false);
+        if (isDesktopApp()) void browserApi.close(0).catch(() => {});
+      }),
+    [commitForeground],
+  );
   const closeQuick = useCallback(() => commitForeground(() => setQuick(false)), [commitForeground]);
   const closeLoka = useCallback(() => commitForeground(() => setLoka(null)), [commitForeground]);
   const closeSheet = useCallback(() => commitForeground(() => setSheet(null)), [commitForeground]);

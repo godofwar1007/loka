@@ -1660,10 +1660,12 @@ pub(crate) async fn record_quest_cap_handoff_in(
         "Stopped \"{title}\" before {next_step}: it {}. Raise its cap to continue, or wrap up with what is done so far?",
         breach.reason
     );
+    let card_state = crate::world::CardState::for_quest_cap(&title, &breach.reason);
     let meta = json!({
         "kind": "ask",
         "choices": choices,
         "task_id": task_id,
+        "card_state": card_state,
         "quest_cap": {
             "task_id": task_id,
             "kind": breach.kind,
@@ -3316,6 +3318,7 @@ impl WorldStore {
                         "kind": "ask",
                         "choices": choices,
                         "task_id": task_id,
+                        "card_state": crate::world::CardState::for_plan(title),
                         "plan": { "task_id": task_id, "session_id": session_id },
                     }),
                 },

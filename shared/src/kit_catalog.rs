@@ -555,6 +555,18 @@ pub const CATALOG: &[CatalogSpec] = &[
         payload: CatalogPayload::BuiltinSkill("eval-hillclimb"),
     },
     CatalogSpec {
+        slug: "formal-verify",
+        name: "Formal Verify & Spec Audit",
+        kind: CatalogItemKind::Skill,
+        category: CatalogCategory::Engineering,
+        summary: "Opt-in invariant checks, exhaustive state-machine tests, Z3 guards, and behavioral spec audits for risky stateful or security work.",
+        tags: &["verification", "invariants", "state-machine", "z3", "model-check", "pdd", "review", "correctness", "safety"],
+        auth_kind: CatalogAuthKind::None,
+        required_keys: &[],
+        connector_provider: None,
+        payload: CatalogPayload::BuiltinSkill("formal-verify"),
+    },
+    CatalogSpec {
         slug: "code-review",
         name: "Code Review Playbook",
         kind: CatalogItemKind::Skill,
@@ -1276,6 +1288,17 @@ mod tests {
         assert_eq!(evals.first().map(|s| s.slug), Some("eval-hillclimb"));
         assert!(builtin_skill("eval-hillclimb").is_some());
 
+        let fv = search_specs(Some("formal verify"), None, Some(CatalogItemKind::Skill));
+        assert_eq!(fv.first().map(|s| s.slug), Some("formal-verify"));
+        let fv_z3 = search_specs(Some("z3 invariants"), Some(CatalogCategory::Engineering), Some(CatalogItemKind::Skill));
+        assert_eq!(fv_z3.first().map(|s| s.slug), Some("formal-verify"));
+        let raw_fv = builtin_skill("formal-verify").expect("formal-verify builtin skill must exist");
+        let (fv_name, fv_desc, fv_body) = parse_skill_markdown(raw_fv);
+        assert_eq!(fv_name.as_deref(), Some("formal-verify"));
+        assert!(fv_desc.as_deref().is_some_and(|d| !d.trim().is_empty()));
+        assert!(fv_body.contains("Proven") && fv_body.contains("Tested") && fv_body.contains("Trusted") && fv_body.contains("Not applicable"));
+        assert!(!raw_fv.contains('\u{2014}') && !raw_fv.contains('\u{2728}'));
+
         let none = search_specs(Some("zzzzzzzz"), None, None);
         assert!(none.is_empty());
     }
@@ -1313,6 +1336,7 @@ mod tests {
                 org_id: Some(org_id),
                 look: Value::Null,
                 gear: Value::Null,
+                revoked_powers: None,
             })
             .await?;
         let before = store

@@ -28,12 +28,14 @@ import { attachesByDefault } from "@/lib/terminal-context";
 import { ChatStart } from "./chat-start";
 import Glide from "./glide";
 import { buildMentionCandidates, useMentionPicker } from "./mention-picker";
+import { OutcomeNote, MidReplyHint, StoppedNote } from "./stop-reply";
 import { SpokenMark, VoiceField } from "./voice-ui";
 import { AgentStatus, JobList, Shimmer } from "./work-ui";
 import { LocalPathContext } from "./local-path";
 import { RunCommandContext, useRunCommand, type RunCommand } from "./run-command";
 import { settleCompletedRunsByIds, stableMessageKey, useLiveChatDraft, wasRunStreamed, type LiveChatDraft } from "@/lib/live-stream";
 import { LiveThinkingBlock, SettledThinkingDisclosure, useChatThinkingPref } from "./live-thinking";
+import { failureOutcome, STOPPED } from "@/lib/reply-outcome";
 import { ThoughtMatrix } from "./thought-matrix";
 
 const CHATS = createRetainedCache<QuickChat>(8, 6 * 1024 * 1024);
@@ -275,7 +277,6 @@ export function QuickChatWindow({
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
             <WSelect
               size="sm"
-              icon={<Lightning size={13} weight="bold" />}
               ariaLabel="Quick chat"
               value={sessionId ?? NEW_CHAT}
               onChange={(value) => onNavigate(() => (value === NEW_CHAT ? startNew() : pickChat(value)))}
@@ -625,6 +626,36 @@ function Conversation({
     }
   };
 
+  const replying = !!sessionId && ownsAgent && thinking;
+  const [stopping, setStopping] = useState(false);
+  const stopReply = async () => {
+    if (!sessionId || !agent || stopping) return;
+    setStopping(true);
+    setError(null);
+    try {
+      await worldApi.stopReply(agent.id, { session_id: sessionId });
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not stop the reply. Try again.");
+    } finally {
+      setStopping(false);
+    }
+  };
+  const sendRef = useRef(send);
+  sendRef.current = send;
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const stopAndSend = async () => {
+    await stopReply();
+    await sendRef.current(draftRef.current, true);
+  };
+  const empty = !draft.trim() && files.pending.length === 0;
+  const retryText = (() => {
+    if (!ownsAgent || replying || stopping || sending || !(last?.meta?.stopped || last?.meta?.failed)) return null;
+    const asked = messages.findLast((m) => m.author_kind === "user" && m.author_user_id === meId);
+    return asked?.body && !asked.meta?.attachments?.length ? asked.body : null;
+  })();
+
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
     void send(draft, true);
@@ -696,7 +727,7 @@ function Conversation({
                   >
                     <AgentFace agent={agent} size={20} soft rounded="rounded-md" />
                     <span className="min-w-0 truncate leading-none">{name}</span>
-                    <CaretDown size={11} weight="bold" aria-hidden className="shrink-0 text-w-muted transition-[transform,rotate,color] duration-200 ease-w-out group-hover/pick:text-w-strong group-data-[state=open]:rotate-180 motion-reduce:transition-none" />
+                    <CaretDown size={12} weight="bold" aria-hidden className="shrink-0 text-w-muted transition-[transform,rotate,color] duration-200 ease-w-out group-hover/pick:text-w-strong group-data-[state=open]:rotate-180 motion-reduce:transition-none" />
                   </button>
                 }
               />
@@ -796,6 +827,7 @@ function Conversation({
               onOpenAgent={onOpenAgent}
               busy={answering.has(m.id)}
               onAnswer={(choice) => void answer(m, choice)}
+              onRetry={retryText !== null && m.id === last?.id ? () => void send(retryText, false) : undefined}
             />
           ));
           if (liveDraft && agent) {
@@ -846,13 +878,14 @@ function Conversation({
             )}
           >
             {picker.popover}
-            {!sessionId && agent && (
-              <div className="overflow-hidden rounded-t-[inherit]">
+            <div className="overflow-hidden rounded-t-[inherit]">
+              {!sessionId && agent && (
                 <CollapsibleContent open={composerFocus.focused}>
                   <AsideControls agent={agent} choice={asideChoice.choice} onChange={asideChoice.update} />
                 </CollapsibleContent>
-              </div>
-            )}
+              )}
+              <MidReplyHint open={replying && !stopping && !sending && !empty} busy={files.uploading} onStopAndSend={() => void stopAndSend()} />
+            </div>
             {quote && <QuotePreview quote={quote} onClear={() => setQuote(null)} />}
             {attach && !quote && (
               <div className="mx-2 mt-2 flex">
@@ -875,7 +908,16 @@ function Conversation({
                 composer
                 tools={{
                   start: <AttachButton onFiles={files.add} />,
-                  end: <SendButton busy={sending} disabled={sending || files.uploading || (!draft.trim() && files.ready.length === 0) || !agentId} />,
+                  end: (
+                    <SendButton
+                      busy={sending}
+                      disabled={sending || files.uploading || (!draft.trim() && files.ready.length === 0) || !agentId}
+                      empty={empty}
+                      replying={replying}
+                      stopping={stopping}
+                      onStop={ownsAgent ? () => void stopReply() : undefined}
+                    />
+                  ),
                 }}
                 inputRef={inputRef}
                 mention={picker}
@@ -885,6 +927,7 @@ function Conversation({
                   if (!v) setDictated(false);
                 }}
                 onDictated={() => setDictated(true)}
+                onEscape={replying && !stopping ? () => void stopReply() : undefined}
                 placeholder={`Message ${name}`}
                 ariaLabel="Message"
               />
@@ -910,6 +953,7 @@ function QuickRow({
   onOpenAgent,
   busy,
   onAnswer,
+  onRetry,
 }: {
   fresh?: boolean;
   message?: AgentMessage;
@@ -923,6 +967,7 @@ function QuickRow({
   onOpenAgent: (id: string) => void;
   busy: boolean;
   onAnswer: (choice: string) => void;
+  onRetry?: () => void;
 }) {
   if (liveDraft && !m) {
     const label = agent?.name ?? "Agent";
@@ -970,13 +1015,16 @@ function QuickRow({
         ) : !liveDraft.thinking ? (
           <span className="inline-flex items-center gap-2">
             <ThoughtMatrix mode="badge" badgeVariant="wave" className="size-3.5" />
-            <Shimmer>{`${label} is thinking`}</Shimmer>
+            <Shimmer>Thinking</Shimmer>
           </span>
         ) : null}
       </MessageRow>
     );
   }
   if (!m) return null;
+  if (m.author_kind === "system" && m.meta?.stopped) {
+    return <StoppedNote by={m.meta.stopped_by} onRetry={onRetry} className={cn("-mt-1 mb-1 px-4", MESSAGE_ROW_BODY_PAD)} />;
+  }
   if (m.author_kind === "system") {
     return (
       <p className="my-2 flex items-center gap-2 px-4 text-w-xs text-w-muted">
@@ -1001,6 +1049,7 @@ function QuickRow({
     <PersonAvatar id={m.author_user_id ?? "someone"} name={label} size={36} soft />
   );
   const memory = m.meta?.memory;
+  const outcome = m.meta?.failed ? failureOutcome({ kind: m.meta.failure ?? null, timedOut: false, resetsAt: m.meta.resets_at ?? null }) : null;
   return (
     <MessageRow
       flat
@@ -1044,22 +1093,26 @@ function QuickRow({
           runId={m.run_id}
           agentName={label}
           deviceName={agent?.runner_name}
+          outcome={outcome ?? (m.meta?.stopped ? STOPPED : undefined)}
         />
       )}
       {memory ? (
         <MemoryOffer line={memory.line} answered={m.meta?.memory_answered ?? null} busy={busy} onAnswer={onAnswer} />
+      ) : outcome ? (
+        <OutcomeNote outcome={outcome} hint={m.body.replace(/^I could not answer that:\s*/, "")} onRetry={onRetry} />
       ) : (
         <>
           {m.meta?.quote && <QuotedBlock quote={m.meta.quote} />}
           <div {...(sessionId ? quoteProps(`msg:${m.id}`, you ? "Your message" : `${label}'s message`, `quick:${sessionId}`) : {})}>
             <LocalPathContext.Provider value={agent}>
               <RunCommandContext.Provider value={runner}>
-                <RichText text={m.body} handles={handles} onOpenAgent={onOpenAgent} className={cn("select-text", m.meta?.failed ? "text-w-danger" : "text-w-text")} />
+                <RichText text={m.body} handles={handles} onOpenAgent={onOpenAgent} className="select-text text-w-text" />
               </RunCommandContext.Provider>
             </LocalPathContext.Provider>
           </div>
         </>
       )}
+      {m.meta?.stopped && <StoppedNote by={m.meta.stopped_by} onRetry={onRetry} className="mt-1" />}
       <AttachmentGrid items={m.meta?.attachments ?? []} />
     </MessageRow>
   );

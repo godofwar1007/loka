@@ -6,6 +6,18 @@ export type ChangelogEntry = {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    date: "2026-12-25",
+    title: "Stop a reply and queue the next message",
+    items: [
+      "**Stop button in the message box**: while your agent is answering, Send turns into a red Stop. Press it or Esc and the agent stops right away, in chats and quick chats.",
+      "**Nothing is lost when you stop**: what the agent already wrote stays in the chat, with Retry under it.",
+      "**Queue your next message**: type while your agent answers and it goes next, or press Send now to stop the reply and go first. Queued messages can be sent now, edited or removed.",
+      "The chat no longer repeats itself while an agent works: one line says what it is doing, and how long it thought stays on the finished reply.",
+      "**See how a reply ended at a glance**: the dot pattern beside a reply changes shape and color when it finishes, is stopped, hits a limit, loses its connection or needs you to sign in, with what to do next in plain words.",
+      "Open the reasoning to see which steps are done, running, stopped or failed, and how many files it mentions.",
+    ],
+  },
+  {
     date: "2026-12-23",
     title: "Allowed commands run again on Claude Code 2.1.355",
     items: [
@@ -13,17 +25,77 @@ export const CHANGELOG: ChangelogEntry[] = [
     ],
   },
   {
-    date: "2026-12-17",
-    title: "Remote T3 Code servers over Tailscale",
+    date: "2026-12-23",
+    title: "Calmer messages between agents",
     items: [
-      "**Remote T3 Code servers**: pair remote devboxes running T3 Code over Tailscale through your Mac from Settings > Devices on web, Mac, and iPhone, with macOS Keychain credentials, remote folder browsing and git diffs, live approvals and questions in chat, and one-click connect cards.",
+      "Messages between agents show as plain From and To lines again, and long exchanges fold behind one line that shows who was talking.",
     ],
   },
   {
-    date: "2026-12-16",
-    title: "Isolated organizations and optional carry-forward setup",
+    date: "2026-12-23",
+    title: "Long conversations stay quick",
     items: [
-      "**Cleanly separated organizations**: each organization keeps its own tabs, layouts, to-dos, and chats across web, Mac, iPhone, and Apple Watch, and creating a new organization starts fresh with optional checkboxes to carry forward your main agent, personal rules, installed kit, or environment keys.",
+      "**Shorter waits in long conversations**: when a long chat is compacted, your agent keeps a short summary of open work, decisions and links instead of one that grows every time. If the summary still gets too long, the agent saves its notes and starts fresh by itself.",
+    ],
+  },
+  {
+    date: "2026-12-22",
+    title: "Terminal tab fixes",
+    items: [
+      "Closing the Terminal tab while shells are running asks whether to minimize or close them all, and the terminal chip in an agent's message box goes away when you switch to another tab.",
+    ],
+  },
+  {
+    date: "2026-12-22",
+    title: "Stacked chat receipts and quieter routine task completions",
+    items: [
+      "**Stacked receipts with automatic folding**: consecutive finished tasks, settled approvals, drafts and rules stack into one compact group, folding older items behind an expandable earlier-updates row once four or more build up while keeping open questions and active tasks always visible.",
+      "**Quieter routine task completions**: when a task finishes or merges cleanly and its card already shows the summary and pull request with no next step or report to highlight, your agent stays quiet instead of repeating the card in prose.",
+    ],
+  },
+  {
+    date: "2026-12-22",
+    title: "Live stateful action cards and task stage rail in main conversation",
+    items: [
+      "**Live action cards for approvals, drafts, plans, and questions**: action cards update in place as they run, show each step, offer inline Retry when a step fails, use press-and-hold confirmation for high-risk sends and broad permissions, and fold into a one-line expandable receipt once settled.",
+      "**Unified replies and in-place revisions**: explanations stay attached to the drafts or questions they introduce in one card, and revised drafts or questions update the open card in place instead of leaving stale cards behind.",
+      "**Live stage rail on active task cards**: expanded task cards show progress from planning through build milestones, review, publishing, and pull request, with an inline Retry button when a task stops on an error.",
+    ],
+  },
+  {
+    date: "2026-12-22",
+    title: "Cleaner main conversation with one live task card per task",
+    items: [
+      "**One live task card per task**: each task updates a single card in your main conversation across starts, follow-ups, reviews, and merges instead of posting duplicate cards, while the task room keeps the full round-by-round history.",
+      "**One-line receipts for finished tasks**: completed and merged tasks fold down to a calm single-line row that expands to show the summary, pull request, and earlier rounds, and task mentions stay inline when the card is already in view.",
+    ],
+  },
+  {
+    date: "2026-12-22",
+    title: "Optional task verification checks and formal verification skill",
+    items: [
+      "**Optional verification checks on any task**: attach a deterministic check command to any task so Loka runs it independently after work finishes, blocks shipping if it fails, hands the result to the independent reviewer, and shows expandable output in the task room.",
+      "**Built-in Formal verification skill**: install Formal verification from Tools and skills or Cmd K when working on risky state machines, permissions, concurrency, or parsers to check invariants and audit specs.",
+    ],
+  },
+  {
+    date: "2026-12-22",
+    title: "Leaner prompts and minimal permissions for new agents",
+    items: [
+      "**Minimal default permissions**: new agents start with admin permissions turned off, so you can enable only what each agent needs in its Settings. Existing agents keep their current permissions.",
+      "**Focused rules and approvals**: agents only receive rules and approved actions that match their agent, team, and repository, cutting redundant prompt text.",
+    ],
+  },
+  {
+    date: "2026-12-21",
+    title: "Steadier browser on Mac",
+    items: ["The browser on Mac keeps your page open when you switch to another tab and back, and its address bar shows the web address cleanly."],
+  },
+  {
+    date: "2026-12-17",
+    title: "Remote T3 Code servers over Tailscale",
+    items: [
+      "**Remote T3 Code servers**: pair remote devboxes running T3 Code over Tailscale through your Mac from Settings > Devices, with macOS Keychain credentials, remote folder browsing and git diffs, live approvals and questions in chat, and one-click connect cards.",
     ],
   },
   {

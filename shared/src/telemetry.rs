@@ -16,7 +16,7 @@ const LOG_BATCH: usize = 500;
 const LOG_QUEUE: usize = 20_000;
 const QUIET_TARGETS: [&str; 6] = ["hyper", "reqwest", "h2", "rustls", "tower", "sqlx::query"];
 
-static METRICS_ON: AtomicBool = AtomicBool::new(false);
+pub(crate) static METRICS_ON: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {

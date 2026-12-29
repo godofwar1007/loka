@@ -1314,6 +1314,8 @@ pub struct RunnerCompletion {
     pub transcript_span: Option<crate::transcripts::TranscriptSpan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_result: Option<VerifyResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<crate::context_budget::CompactionStats>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5132,6 +5134,7 @@ mod tests {
             published_head: None,
             transcript_span: None,
             verify_result: None,
+            compaction: None,
         }
     }
 
