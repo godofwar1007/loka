@@ -155,16 +155,43 @@ impl Runner {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+
+    fn kill_and_reap(&mut self) {
+        self.child.kill().unwrap();
+        #[cfg(unix)]
+        {
+            self.child.wait().unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while matches!(self.child.try_wait().unwrap(), None) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                self.child.try_wait().unwrap().is_some(),
+                "killed runner {} did not exit within 5s",
+                self.child.id()
+            );
+        }
+    }
 }
 
 impl Drop for Runner {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
         #[cfg(windows)]
-        self._guard.terminate_force();
-        let _ = self.child.kill();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+        {
+            self._guard.terminate_force();
+            let _ = self.child.kill();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 }
@@ -208,8 +235,7 @@ fn a_killed_worker_counts_as_not_running_and_the_next_one_starts() {
     let api = an_api_without_work();
     let place = Place::new();
     let mut killed = place.runner(&api);
-    killed.child.kill().unwrap();
-    killed.child.wait().unwrap();
+    killed.kill_and_reap();
     assert!(killed.socket.exists(), "nobody cleaned up after it");
     let asked = Instant::now();
     assert_eq!(killed.ask("status"), None);
@@ -657,7 +683,7 @@ mod windows {
             .env("WORLD_RUNNER_DRAIN_SECS", "1")
             .stdin(Stdio::null());
             let host_err = place.0.join("host_err");
-            let (status, host_stderr) = run_bounded_host(&mut cmd, &host_err, Duration::from_secs(90))
+            let (status, host_stderr, _host_guard) = run_bounded_host(&mut cmd, &host_err, Duration::from_secs(90))
                 .unwrap_or_else(|msg| panic!("events={events} {msg}"));
             let pids_text = std::fs::read_to_string(&marker).unwrap_or_default();
             let spawned: Vec<Leftover> = pids_text.split_whitespace().filter_map(|p| p.parse::<u32>().ok()).map(Leftover).collect();
@@ -869,8 +895,7 @@ mod windows {
             killed.text()
         );
         let (starter2, inner2) = (hold2.0.unwrap(), hold2.1.unwrap());
-        killed.child.kill().unwrap();
-        killed.child.wait().unwrap();
+        killed.kill_and_reap();
         assert!(wait_for(|| !is_process_alive(starter2) && !is_process_alive(inner2)), "Git Bash survived runner kill");
     }
 
@@ -925,7 +950,7 @@ mod windows {
         drain_secs: &str,
         delay_ms: &str,
         prompt_body: &str,
-    ) -> (ExitStatus, Value, Option<u32>, String) {
+    ) -> (ExitStatus, Value, Option<u32>, String, ProcessTreeGuard) {
         let (api, place) = (Api::new(), Place::new());
         std::fs::create_dir_all(place.0.join("bin")).unwrap();
         std::fs::copy(fake_bin_dir.join("opencode.exe"), place.0.join("bin").join("opencode.exe")).unwrap();
@@ -965,7 +990,7 @@ mod windows {
             .env("WORLD_TASK_SANDBOX", "off")
             .stdin(Stdio::null());
         let host_err = place.0.join("host_err");
-        let (status, host_stderr) = run_bounded_host(&mut command, &host_err, Duration::from_secs(90))
+        let (status, host_stderr, host_guard) = run_bounded_host(&mut command, &host_err, Duration::from_secs(90))
             .unwrap_or_else(|msg| panic!("ctrl event {event}: {msg}"));
         let logs = format!(
             "{}\n{}\n{}",
@@ -976,7 +1001,7 @@ mod windows {
         assert!(wait_for(|| api.result_of(&lease).is_some()), "no completion after ctrl event {event} (host status={status:?}):\n{logs}");
         let result = api.result_of(&lease).unwrap();
         let cli_pid = std::fs::read_to_string(&marker).ok().and_then(|s| s.trim().parse::<u32>().ok());
-        (status, result, cli_pid, logs)
+        (status, result, cli_pid, logs, host_guard)
     }
 
     #[test]
@@ -985,7 +1010,7 @@ mod windows {
         let host = compile_ctrl_c_host(&dir);
         fake_opencode(&dir);
         for round in 0..10 {
-            let (status, result, cli_pid, logs) =
+            let (status, result, cli_pid, logs, _host_guard) =
                 run_ctrl_event_round(&host, &dir, 0, "1", "150", "sleep_ms: 60000\nsession: ses_ctrl_c\n");
             assert!(status.success(), "ctrl+c round {round} failed ({status:?}):\n{logs}");
             assert_interrupted_completion(&result, "ses_ctrl_c", &format!("ctrl+c round {round}\n{logs}"));
@@ -1001,7 +1026,7 @@ mod windows {
         let host = compile_ctrl_c_host(&dir);
         fake_opencode(&dir);
         for round in 0..10 {
-            let (status, result, cli_pid, logs) =
+            let (status, result, cli_pid, logs, _host_guard) =
                 run_ctrl_event_round(&host, &dir, 1, "1", "150", "sleep_ms: 60000\nsession: ses_ctrl_break\n");
             assert!(status.success(), "ctrl+break round {round} failed ({status:?}):\n{logs}");
             assert_interrupted_completion(&result, "ses_ctrl_break", &format!("ctrl+break round {round}\n{logs}"));
@@ -1055,7 +1080,7 @@ mod windows {
         let dir = std::env::temp_dir().join(format!("loka-shutdown-outcomes-{}", uuid::Uuid::new_v4().simple()));
         let host = compile_ctrl_c_host(&dir);
         fake_opencode(&dir);
-        let (status, result, _, logs) = run_ctrl_event_round(
+        let (status, result, cli_pid, logs, host_guard) = run_ctrl_event_round(
             &host,
             &dir,
             0,
@@ -1067,6 +1092,10 @@ mod windows {
         assert_eq!(result["exit_code"].as_i64(), Some(0), "good end lost during ctrl+c: {result}\n{logs}");
         assert!(result["error"].is_null(), "good end got error: {result}\n{logs}");
         assert_eq!(result["output"].as_str(), Some("finished cleanly"), "{result}\n{logs}");
+        if let Some(pid) = cli_pid {
+            assert!(wait_for(|| !is_process_alive(pid)), "good end fake cli {pid} still alive");
+        }
+        drop(host_guard);
         let _ = std::fs::remove_dir_all(&dir);
 
         let (api, place) = (Api::new(), Place::new());
@@ -1404,8 +1433,7 @@ mod windows {
             wait_pid(&c_srv, &runner.text()),
         ];
         assert!(tracked.iter().all(Leftover::runs));
-        runner.child.kill().unwrap();
-        runner.child.wait().unwrap();
+        runner.kill_and_reap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while tracked.iter().any(Leftover::runs) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
@@ -1500,8 +1528,7 @@ mod windows {
         assert!(wait_for(|| api.result_of(&lease).is_some()), "{}", runner.text());
         assert!(wait_for(|| !quest_server.runs()), "quest server {} survived", quest_server.0);
         assert!(user_server.runs(), "user process {} was touched by quest end", user_server.0);
-        runner.child.kill().unwrap();
-        runner.child.wait().unwrap();
+        runner.kill_and_reap();
         std::thread::sleep(Duration::from_millis(300));
         assert!(user_server.runs(), "user process {} was touched by runner kill", user_server.0);
         drop(user_child);
@@ -1614,8 +1641,7 @@ mod windows {
         std::thread::sleep(Duration::from_millis(800));
         assert!(mcp_srv.runs(), "shared MCP server {} died when quest ended:\n{}", mcp_srv.0, runner.text());
 
-        runner.child.kill().unwrap();
-        runner.child.wait().unwrap();
+        runner.kill_and_reap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while mcp_srv.runs() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
@@ -1643,7 +1669,11 @@ mod windows {
         }
     }
 
-    fn run_bounded_host(command: &mut Command, err_path: &Path, limit: Duration) -> Result<(ExitStatus, String), String> {
+    fn run_bounded_host(
+        command: &mut Command,
+        err_path: &Path,
+        limit: Duration,
+    ) -> Result<(ExitStatus, String, ProcessTreeGuard), String> {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1661,10 +1691,7 @@ mod windows {
         };
         let stderr = std::fs::read_to_string(err_path).unwrap_or_default();
         match status {
-            Some(status) => {
-                drop(guard);
-                Ok((status, stderr))
-            }
+            Some(status) => Ok((status, stderr, guard)),
             None => {
                 guard.terminate_force();
                 let reap = Instant::now() + Duration::from_secs(5);
@@ -1675,6 +1702,64 @@ mod windows {
                 Err(format!("host timed out after {}ms:\n{stderr}", limit.as_millis()))
             }
         }
+    }
+
+    #[test]
+    fn bounded_host_guard_exposes_leaked_child_until_teardown() {
+        let dir = std::env::temp_dir().join(format!("loka-leak-probe-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host_src = dir.join("leaker.rs");
+        let host_bin = dir.join("leaker.exe");
+        std::fs::write(
+            &host_src,
+            r#"use std::process::{Command, Stdio};
+fn main() {
+    let marker = std::env::args_os().nth(1).expect("marker path");
+    let child = Command::new("cmd.exe")
+        .args(["/d", "/c", "ping -n 60 127.0.0.1 >nul"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn child");
+    std::fs::write(marker, child.id().to_string()).expect("write pid");
+}
+"#,
+        )
+        .unwrap();
+        let built = Command::new("rustc").arg("-o").arg(&host_bin).arg(&host_src).output().unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+
+        let marker1 = dir.join("leaked1.pid");
+        let err1 = dir.join("err1");
+        let mut cmd1 = Command::new(&host_bin);
+        cmd1.arg(&marker1);
+        let (status, stderr, host_guard) = run_bounded_host(&mut cmd1, &err1, Duration::from_secs(15)).unwrap();
+        assert!(status.success(), "{stderr}");
+        let leaked1 = read_pid_file(&marker1).expect("leaker wrote child pid");
+        assert!(is_process_alive(leaked1), "observer must see leaked child {leaked1} before teardown");
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(is_process_alive(leaked1), "leaked child {leaked1} died prematurely before guard drop");
+        drop(host_guard);
+        assert!(wait_for(|| !is_process_alive(leaked1)), "leaked child {leaked1} survived teardown");
+
+        let marker2 = dir.join("leaked2.pid");
+        let err2 = dir.join("err2");
+        let host_bin2 = host_bin.clone();
+        let marker2_inner = marker2.clone();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let mut cmd2 = Command::new(&host_bin2);
+            cmd2.arg(&marker2_inner);
+            let (status2, stderr2, _host_guard2) = run_bounded_host(&mut cmd2, &err2, Duration::from_secs(15)).unwrap();
+            assert!(status2.success(), "{stderr2}");
+            let leaked2 = read_pid_file(&marker2_inner).expect("second leaker wrote child pid");
+            assert!(is_process_alive(leaked2), "second leaked child {leaked2} must be visible before unwind");
+            panic!("simulated liveness assertion failure");
+        }));
+        assert!(panicked.is_err());
+        let leaked2 = read_pid_file(&marker2).expect("second leaked pid recorded");
+        assert!(wait_for(|| !is_process_alive(leaked2)), "leaked child {leaked2} survived unwinding teardown");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1771,18 +1856,21 @@ fn main() {
         ])
         .env("STUCK_MARKER", &marker);
         let started = Instant::now();
-        let (status, stderr) = run_bounded_host(&mut cmd, &host_err, Duration::from_secs(15)).unwrap();
+        let (status, stderr, host_guard) = run_bounded_host(&mut cmd, &host_err, Duration::from_secs(15)).unwrap();
         assert!(started.elapsed() < Duration::from_secs(10), "ctrl_c_host waited too long: {:?}", started.elapsed());
         assert_eq!(status.code(), Some(9), "expected timeout exit 9, got {status:?}:\n{stderr}");
         let stuck_pid = read_pid_file(&marker).expect("stuck helper recorded pid");
         assert!(wait_for(|| !is_process_alive(stuck_pid)), "stuck helper {stuck_pid} survived host timeout");
+        drop(host_guard);
 
         let host_err2 = dir.join("host_err2");
         let mut stuck_host = Command::new(&stuck_bin);
         let marker2 = dir.join("marker2.pid");
         stuck_host.env("STUCK_MARKER", &marker2);
         let started2 = Instant::now();
-        let err = run_bounded_host(&mut stuck_host, &host_err2, Duration::from_millis(400)).unwrap_err();
+        let Err(err) = run_bounded_host(&mut stuck_host, &host_err2, Duration::from_millis(400)) else {
+            panic!("expected stuck host timeout");
+        };
         assert!(started2.elapsed() < Duration::from_secs(5), "parent wait took too long: {:?}", started2.elapsed());
         assert!(err.contains("timed out"), "{err}");
         if let Some(pid2) = read_pid_file(&marker2) {
