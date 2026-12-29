@@ -9,6 +9,7 @@ mod windows;
 pub use unix::{
     CLAUDE_NOT_FOUND,
     CLAUDE_PREFLIGHT_HINT,
+    CODEX_INTERRUPT_KEEP,
     HOME_VAR,
     HOST_ENV,
     RESERVED_ENV,
@@ -60,6 +61,7 @@ pub use windows::{StopSignals, is_same_file};
 pub use windows::{
     CLAUDE_NOT_FOUND,
     CLAUDE_PREFLIGHT_HINT,
+    CODEX_INTERRUPT_KEEP,
     HOME_VAR,
     HOST_ENV,
     RESERVED_ENV,

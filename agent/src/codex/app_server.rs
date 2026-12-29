@@ -842,7 +842,7 @@ impl AppServer {
     }
 }
 
-pub(crate) const KEPT_ON_INTERRUPT: &[&str] = &["codex", "node_repl", "cua-repl", "loka-agent mcp", "loka-agent.exe mcp", "loka-agent.exe\" mcp"];
+pub(crate) const KEPT_ON_INTERRUPT: &[&str] = loka_shared::platform::CODEX_INTERRUPT_KEEP;
 
 fn stop_commands(server: Option<&crate::cli::ProcessRoot>, commands: &mut std::collections::HashMap<String, Instant>) {
     let oldest = commands.drain().map(|(_, at)| at.elapsed()).max();
@@ -1463,6 +1463,25 @@ mod tests {
         assert!(!super::uses_outer_sandbox_for(false, Approval::Auto, Mode::Off, true, true));
         assert!(!super::uses_outer_sandbox_for(false, Approval::Auto, Mode::Auto, false, true));
         assert!(!super::uses_outer_sandbox_for(false, Approval::Auto, Mode::Auto, true, false));
+    }
+
+    #[test]
+    fn codex_interrupt_keep_matches_original_unix_list_and_windows_exe_forms() {
+        let kept = |cmd: &str| super::KEPT_ON_INTERRUPT.iter().any(|pattern| cmd.contains(pattern));
+        let unix_filter = "sh -c 'grep \"loka-agent.exe mcp\" log'";
+        let quoted_exe = r#""C:\Program Files\Loka\loka-agent.exe" mcp"#;
+        assert!(kept("/usr/local/bin/loka-agent mcp"));
+        assert!(kept("codex app-server"));
+        assert!(kept("node_repl"));
+        assert!(kept("cua-repl"));
+        if cfg!(windows) {
+            assert!(kept(unix_filter));
+            assert!(kept(quoted_exe));
+        } else {
+            assert_eq!(super::KEPT_ON_INTERRUPT, &["codex", "node_repl", "cua-repl", "loka-agent mcp"]);
+            assert!(!kept(unix_filter));
+            assert!(!kept(quoted_exe));
+        }
     }
 }
 
