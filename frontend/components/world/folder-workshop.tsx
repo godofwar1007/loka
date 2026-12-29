@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ClockCounterClockwise, Desktop, FolderOpen, FolderPlus, Info, Plus, Trash, UsersThree, WifiSlash } from "@phosphor-icons/react";
 import { escapeTaken } from "@/lib/escape";
 import { cn } from "@/lib/utils";
@@ -132,13 +132,21 @@ export function FolderWorkshop({
   const [filter, setFilter] = useState("");
   const sessionsPane = usePaneWidth("folders.sessions", 18, 13, 34);
   const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [sidebarMoving, setSidebarMoving] = useState(false);
+  const sidebarMoveTimer = useRef<number | null>(null);
   useEffect(() => {
     try {
       setSidebarHidden(window.localStorage.getItem("world.folders.sidebar") === "hidden");
     } catch {}
+    return () => {
+      if (sidebarMoveTimer.current !== null) window.clearTimeout(sidebarMoveTimer.current);
+    };
   }, []);
   const toggleSidebar = () => {
     if (sidebarHidden) sessionsPane.set(null);
+    setSidebarMoving(true);
+    if (sidebarMoveTimer.current !== null) window.clearTimeout(sidebarMoveTimer.current);
+    sidebarMoveTimer.current = window.setTimeout(() => setSidebarMoving(false), 360);
     setSidebarHidden((hidden) => {
       try {
         window.localStorage.setItem("world.folders.sidebar", hidden ? "shown" : "hidden");
@@ -348,17 +356,24 @@ export function FolderWorkshop({
               className={cn(
                 SIDEBAR,
                 "flex min-h-0 w-full flex-col overflow-hidden",
-                sidebarHidden ? "@2xl:invisible @2xl:w-0! @2xl:opacity-0" : cn("@2xl:border-r @2xl:border-w-line", sessionsPane.custom ? "@2xl:w-(--pane-w)" : "@2xl:w-72 @5xl:w-80"),
+                sidebarMoving && "transition-[width,opacity,padding,visibility] duration-300 ease-w-drawer motion-reduce:transition-none",
+                sidebarHidden ? "@2xl:invisible @2xl:w-0! @2xl:border-r-0 @2xl:opacity-0" : cn("@2xl:border-r @2xl:border-w-line", sessionsPane.custom ? "@2xl:w-(--pane-w)" : "@2xl:w-72 @5xl:w-80"),
               )}
             >
               <div className={cn(SIDEBAR_BAR, "border-w-line @max-2xl:border-b @2xl:min-w-52")}>
-                <FilterField value={filter} onChange={setFilter} placeholder="Search folders" className={cn(BAR_SEARCH, "@2xl:w-auto @2xl:flex-1")} />
+                <span className="hidden min-w-0 items-center gap-2 text-w-sm font-semibold text-w-strong @2xl:inline-flex">
+                  <span className="truncate">Recent folders</span>
+                  <span className="inline-grid h-5 min-w-5 place-items-center rounded-[0.3rem] bg-w-paper px-1.5 text-w-3xs font-semibold tabular-nums text-w-text2 ring-1 ring-inset ring-w-line">
+                    {shownRecent.length}
+                  </span>
+                </span>
+                <FilterField value={filter} onChange={setFilter} placeholder="Search folders" className={cn(BAR_SEARCH, "flex-1 @2xl:hidden")} />
                 <button type="button" onClick={() => setMode("new")} aria-label="New folder" title="New folder" className={cn(BTN_PRIMARY, "ml-auto w-8 shrink-0 px-0! touch:w-10 @lg:w-auto @lg:px-3! @2xl:hidden")}>
                   <Plus size={14} weight="bold" />
                   <span className="sr-only @lg:not-sr-only">New folder</span>
                 </button>
               </div>
-              <div className="relative min-h-0 flex-1 overflow-y-auto px-2 py-2 @2xl:min-w-52">
+              <div className="relative min-h-0 flex-1 overflow-y-auto scrollbar-gutter-stable px-2 py-2 @2xl:min-w-52">
                 <Glide hover=".folder-row" className="rounded-md bg-w-paper/70" />
                 {shownRecent.length === 0 ? (
                   <ListEmpty search className="m-1">No folders match.</ListEmpty>
@@ -405,6 +420,11 @@ export function FolderWorkshop({
               </button>
             )}
             <h2 className="min-w-0 truncate text-w-sm font-semibold text-w-strong">New folder session</h2>
+            {hasRecent && (
+              <div className="ml-auto hidden items-center gap-2 @2xl:flex">
+                <FilterField value={filter} onChange={setFilter} placeholder="Search folders" className={BAR_SEARCH} />
+              </div>
+            )}
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto">
             <Loaded ready={ready} label="Opening Folders" className="mx-auto grid w-full max-w-3xl gap-7 px-4 py-6 @lg:px-6">

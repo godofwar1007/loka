@@ -32,6 +32,7 @@ const RAIL_TONE: Record<string, string> = {
   K: "text-w-link",
   Q: "text-w-orange",
   G: "text-w-danger",
+  N: "text-w-sky",
   L: "text-w-sky",
   B: "text-w-violet",
   R: "text-w-indigo",

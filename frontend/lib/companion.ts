@@ -1,7 +1,7 @@
 import { orgStorageKey } from "./org-storage.ts";
 export const COMPANION_KINDS = ["main", "view", "report", "quest", "browser", "terminal", "patch", "agent", "channel", "thread", "agentbrowser", "web", "session", "room"] as const;
 
-export const VIEW_IDS = ["home", "chat", "lists", "pages", "workspaces", "quests", "agents", "people", "admin", "settings", "quick", "workshop", "academy", "schedules", "usage", "feeds", "history", "changelog", "marketplace"] as const;
+export const VIEW_IDS = ["home", "inbox", "chat", "lists", "pages", "workspaces", "quests", "agents", "people", "admin", "settings", "quick", "workshop", "academy", "schedules", "usage", "feeds", "history", "changelog", "marketplace"] as const;
 
 export type ViewId = (typeof VIEW_IDS)[number];
 
@@ -81,6 +81,7 @@ const GROUP_ID = /^[0-9a-f]{6,32}$/;
 
 export const VIEW_LABELS: Record<ViewId, string> = {
   home: "Home",
+  inbox: "Inbox",
   chat: "Chat",
   lists: "Lists",
   pages: "Pages",

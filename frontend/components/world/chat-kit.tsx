@@ -999,33 +999,13 @@ function firstVisible(box: HTMLElement, previous?: Element | null): { el: Elemen
   return found;
 }
 
-const REVEAL_MS = 200;
-const REVEAL_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
-const REVEAL_RISE = "0.375rem";
-
 export function useConversationReveal(key: string | null | undefined, ready: boolean, ...targets: RefObject<HTMLElement | null>[]) {
   const shown = useRef<string | null>(null);
-  const mounted = useRef(false);
-  const running = useRef<Animation[]>([]);
   useLayoutEffect(() => {
-    const atMount = !mounted.current;
-    mounted.current = true;
     if (!ready || !key || shown.current === key) return;
-    const els = targets.map((t) => t.current).filter((el): el is HTMLElement => !!el);
-    if (els.length === 0) return;
+    if (!targets.some((t) => t.current)) return;
     shown.current = key;
-    for (const a of running.current) a.cancel();
-    running.current = [];
-    if (atMount || typeof window === "undefined") return;
-    const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const frames: Keyframe[] = still
-      ? [{ opacity: 0 }, { opacity: 1 }]
-      : [{ opacity: 0, transform: `translateY(${REVEAL_RISE})` }, { opacity: 1, transform: "none" }];
-    running.current = els.map((el) => el.animate(frames, { duration: REVEAL_MS, easing: REVEAL_EASE }));
   });
-  useEffect(() => () => {
-    for (const a of running.current) a.cancel();
-  }, []);
 }
 
 const AWAY_SHOW = 1.5;
@@ -1308,8 +1288,7 @@ export function NewMessagesPill({ show, away = false, onClick }: { show: boolean
               type="button"
               onClick={onClick}
               className={cn(
-                "inline-flex h-8 items-center gap-1.5 rounded-lg border border-w-line2 bg-w-card/95 px-3 text-w-xs font-semibold shadow-[0_10px_24px_-12px_rgb(var(--w-ink)/0.5)] backdrop-blur-sm transition-colors duration-150 ease-w-out hover:bg-w-sand motion-reduce:transition-none",
-                show ? "text-w-link" : "text-w-strong",
+                "inline-flex h-8 items-center gap-1.5 rounded-lg border border-w-line2 bg-w-card/95 px-3 text-w-xs font-semibold text-w-strong shadow-[0_10px_24px_-12px_rgb(var(--w-ink)/0.5)] backdrop-blur-sm transition-colors duration-150 ease-w-out hover:bg-w-sand motion-reduce:transition-none",
                 FOCUS,
               )}
             >
@@ -1391,7 +1370,14 @@ export function UnreadPill({ endRef, count }: { endRef: RefObject<HTMLElement | 
       <AnimatePresence>
         {open && (
           <motion.div key="unread" {...TOP_PILL} className="pointer-events-auto origin-top">
-            <button type="button" onClick={jump} className={cn(CHUNKY, "flex h-8 items-center gap-1.5 bg-w-paper px-2.5 text-w-xs font-semibold text-w-ink")}>
+            <button
+              type="button"
+              onClick={jump}
+              className={cn(
+                "inline-flex h-8 items-center gap-1.5 rounded-lg border border-w-line2 bg-w-card/95 px-3 text-w-xs font-semibold text-w-strong shadow-[0_10px_24px_-12px_rgb(var(--w-ink)/0.5)] backdrop-blur-sm transition-colors duration-150 ease-w-out hover:bg-w-sand motion-reduce:transition-none",
+                FOCUS,
+              )}
+            >
               <ArrowUp size={13} weight="bold" />
               {count === 1 ? "1 new message" : `${count} new messages`}
             </button>

@@ -4,7 +4,7 @@ import { useState } from "react";
 import { ArrowsClockwise, Check, GitMerge, Plus, X } from "@phosphor-icons/react";
 import { cn } from "@/lib/utils";
 import { messageTime, worldApi, type Milestone, type MilestoneDraft } from "@/lib/world";
-import { INPUT } from "./styles";
+import { INPUT, INPUT_SM } from "./styles";
 import { Shimmer } from "./shimmer";
 import { ThoughtMatrix } from "./thought-matrix";
 import { Checkbox } from "./controls";
@@ -215,7 +215,7 @@ export function MilestoneList({
             onChange={(e) => setDraft(e.target.value)}
             placeholder="Add a milestone"
             aria-label="New milestone"
-            className={cn(INPUT, "h-7 min-w-0 flex-1 py-0 text-w-xs")}
+            className={cn(INPUT_SM, "min-w-0 flex-1")}
           />
           {!hasMerge && (
             <button

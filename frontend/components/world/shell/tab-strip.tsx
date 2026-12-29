@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { CaretLeft, CaretRight } from "@phosphor-icons/react";
 import { cn } from "@/lib/utils";
+import Glide from "../glide";
 import { slideAfterNewTabs } from "./helpers";
 import { TAB_PILL } from "./types";
 
@@ -10,25 +11,10 @@ export function TabPill() {
   return <span aria-hidden className={cn(TAB_PILL, "bg-w-paper! motion-safe:animate-w-tab-pill")} />;
 }
 
-export function TabLabel({ label, still = false }: { label: string; still?: boolean }) {
-  const titleState = useRef<{ committed: string; animated: string | null }>({ committed: label, animated: null });
-  const [settling, setSettling] = useState(false);
-  const changing = label !== titleState.current.committed;
-  const animate = changing ? !still : titleState.current.animated === label;
-  useEffect(() => {
-    if (titleState.current.committed !== label) {
-      titleState.current = { committed: label, animated: !still ? label : null };
-      if (!still) {
-        setSettling(true);
-        const timer = window.setTimeout(() => setSettling(false), 210);
-        return () => window.clearTimeout(timer);
-      }
-      setSettling(false);
-    }
-  }, [label, still]);
+export function TabLabel({ label }: { label: string; still?: boolean }) {
   return (
     <span className="relative min-w-0 max-w-full flex-1 overflow-hidden text-left">
-      <span key={label} className={cn("block text-left", (changing && !still) || settling ? "whitespace-nowrap" : "truncate", animate && "animate-w-title motion-reduce:animate-none")}>{label}</span>
+      <span className="block truncate text-left">{label}</span>
     </span>
   );
 }
@@ -113,6 +99,9 @@ export function TabStripScroll({
   const nudge = (dir: -1 | 1) => {
     scroller.current?.scrollBy({ left: dir * 180, behavior: "smooth" });
   };
+  const edgeMask = edges.left || edges.right
+    ? `linear-gradient(to right, ${edges.left ? "transparent 0px, transparent 16px, black 44px" : "black 0px"}, ${edges.right ? "black calc(100% - 44px), transparent calc(100% - 16px), transparent 100%" : "black 100%"})`
+    : undefined;
   return (
     <div ref={outer} className="relative flex min-w-0 max-w-full items-center gap-0.5">
       {edges.left && (
@@ -134,9 +123,11 @@ export function TabStripScroll({
         ref={scroller}
         data-tab-scroller=""
         onScroll={sync}
+        style={edgeMask ? { maskImage: edgeMask, WebkitMaskImage: edgeMask } : undefined}
         className="flex min-w-0 items-center overflow-x-auto px-0.5 py-1 scrollbar-none [&::-webkit-scrollbar]:hidden"
       >
         <div ref={inner} className="relative flex items-center gap-1">
+          <Glide target='[data-tab-pill-host][data-selected="true"]' className="z-0 rounded-lg border-2 border-w-ink bg-w-paper shadow-[0_2px_0_rgb(var(--w-ink))] duration-200 ease-w-out" />
           {children}
         </div>
       </div>

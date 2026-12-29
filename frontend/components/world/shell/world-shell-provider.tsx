@@ -398,6 +398,8 @@ function useWorldShellValue({
         ? makeViewTab("chat", chatInitialTitle)
         : nav.windowKey === "lists"
           ? makeViewTab("lists")
+          : nav.windowKey === "inbox"
+            ? makeViewTab("inbox")
           : nav.windowKey === "reports"
             ? makeViewTab(nav.reports?.collection === "workspaces" ? "workspaces" : "pages", reportInitialTitle)
             : nav.windowKey === "browser"
@@ -637,6 +639,7 @@ function useWorldShellValue({
     if (nav.chatOpen && nav.chatChannel) open.add(`channel:${nav.chatChannel}`);
     if (nav.reports) open.add("reports");
     if (nav.listsOpen) open.add("lists");
+    if (nav.inboxOpen) open.add("inbox");
     if (nav.loka?.kind === "academy") open.add("academy");
     if (nav.changelogOpen) open.add("changelog");
     if (nav.marketplaceOpen) open.add("marketplace");
@@ -646,6 +649,7 @@ function useWorldShellValue({
         for (const tab of pane.tabs) {
           if (!tabShown(companion, tab.key)) continue;
           if (tab.key === "view:lists") open.add("lists");
+          else if (tab.key === "view:inbox") open.add("inbox");
           else if (tab.key === "view:pages" || tab.key === "view:workspaces") open.add("reports");
           else if (tab.key === "view:academy") open.add("academy");
           else if (tab.kind === "agent" && tab.id) open.add(`agent:${tab.id}`);
@@ -654,7 +658,7 @@ function useWorldShellValue({
       }
     }
     return open;
-  }, [nav.dialog, nav.chatOpen, nav.chatAgent, nav.chatChannel, nav.reports, nav.listsOpen, nav.loka, nav.changelogOpen, nav.marketplaceOpen, nav.history, tabbed, nav.benchOver, companion]);
+  }, [nav.dialog, nav.chatOpen, nav.chatAgent, nav.chatChannel, nav.reports, nav.listsOpen, nav.inboxOpen, nav.loka, nav.changelogOpen, nav.marketplaceOpen, nav.history, tabbed, nav.benchOver, companion]);
   openTargetsRef.current = openTargets;
   useEffect(() => {
     if (openTargets.size) dismissToasts((t) => !!t.target && openTargets.has(t.target));
@@ -915,7 +919,14 @@ function useWorldShellValue({
   useEffect(() => {
     if (!loaded) return;
     const params = new URLSearchParams(window.location.search);
-    const wanted = params.get("open") || (params.get("view") === "marketplace" ? "marketplace" : null);
+    const rawView = params.get("view")?.trim().toLowerCase() ?? null;
+    const viewAliases: Record<string, ViewTab> = {
+      tasks: "quests",
+      folders: "workshop",
+      todos: "lists",
+    };
+    const resolvedView = rawView ? (viewAliases[rawView] ?? (isViewTab(rawView) ? rawView : null)) : null;
+    const wanted = params.get("open") || resolvedView;
     companionStore.viewRestored.current = true;
     const settle = () => window.requestAnimationFrame(() => window.requestAnimationFrame(() => companionStore.setRestoreSettled(true)));
     if (!wanted) {
@@ -931,9 +942,17 @@ function useWorldShellValue({
       settle();
       return;
     }
-    params.delete("open");
-    const rest = params.toString();
-    window.history.replaceState(null, "", `${window.location.pathname}${rest ? `?${rest}` : ""}${window.location.hash}`);
+    if (params.has("open")) {
+      params.delete("open");
+      const rest = params.toString();
+      window.history.replaceState(null, "", `${window.location.pathname}${rest ? `?${rest}` : ""}${window.location.hash}`);
+    }
+    if (resolvedView) {
+      setCenterHosted(true);
+      nav.openViewRef.current(resolvedView);
+      settle();
+      return;
+    }
     const action = OPEN_ACTIONS[wanted];
     if (action) {
       nav.openActionRef.current(action);
@@ -949,6 +968,19 @@ function useWorldShellValue({
     if (slot?.onClick) slot.onClick();
     settle();
   }, [loaded]);
+
+  useEffect(() => {
+    if (!loaded || !companionStore.restoreSettled) return;
+    if (!focusedView || focusedView.startsWith("agent:")) return;
+    const params = new URLSearchParams(window.location.search);
+    const desired = focusedView === "home" ? null : focusedView;
+    const current = params.get("view");
+    if (current === desired) return;
+    if (desired) params.set("view", desired);
+    else params.delete("view");
+    const rest = params.toString();
+    window.history.replaceState(null, "", `${window.location.pathname}${rest ? `?${rest}` : ""}${window.location.hash}`);
+  }, [loaded, companionStore.restoreSettled, focusedView]);
 
   const callReady = useFeature("live_voice")?.state === "ready";
   const assistantLook = useMemo(() => (assistant ? residentFor(assistant).look : null), [assistant]);
@@ -975,9 +1007,9 @@ function useWorldShellValue({
           ? "Q"
         : nav.windowKey === "chat"
           ? "C"
-          : nav.windowKey === "lists"
-            ? "L"
-            : nav.windowKey === "reports"
+          : nav.windowKey === "inbox"
+          ? "N"
+          : nav.windowKey === "reports"
               ? nav.reports?.collection === "workspaces"
                 ? "B"
                 : "R"
@@ -996,13 +1028,13 @@ function useWorldShellValue({
                               : null;
 
   const taskBadgeCount = useMemo(() => agents.reduce((n, a) => n + dedupeAgentJobs(a.jobs).length, 0), [agents]);
-  const activeTimerCount = useMemo(() => items.filter((i) => i.kind === "timer" && i.status === "active").length, [items]);
   const navRefForSlots = useRef(nav);
   navRefForSlots.current = nav;
   const voiceRefForSlots = useRef(voice);
   voiceRefForSlots.current = voice;
   const dockSlots: Slot[] = useMemo(
     () => [
+      ...(canWrite ? [{ key: "N", label: "Inbox", hint: "Everything waiting on you", group: 0, icon: SLOT_ICONS.Inbox, badge: notes.unread, onClick: () => navRefForSlots.current.openInboxSurface() }] : []),
       { key: "C", label: "Chat", group: 0, icon: SLOT_ICONS.Chat, badge: chatUnread, onClick: () => navRefForSlots.current.openChatSurface() },
       ...(canWrite
         ? [
@@ -1021,7 +1053,6 @@ function useWorldShellValue({
       ...(canWrite ? [{ key: "K", label: "Quick chat", hint: "A side chat with an agent's memory", group: 0, icon: SLOT_ICONS.Quick, onClick: () => navRefForSlots.current.openQuickSurface() }] : []),
       { key: "Q", label: "Tasks", group: 1, icon: SLOT_ICONS.Quests, badge: taskBadgeCount, onClick: () => navRefForSlots.current.openBoardQuestsSurface() },
       { key: "G", label: "Agents", group: 1, icon: SLOT_ICONS.Agents, onClick: () => navRefForSlots.current.openBoardAgentsSurface() },
-      ...(canWrite ? [{ key: "L", label: "Lists", group: 1, icon: SLOT_ICONS.Lists, badge: activeTimerCount, onClick: () => navRefForSlots.current.openListsKeepSurface() }] : []),
       { key: "B", label: "Workspaces", hint: SOLO ? "Boards with a room for your agents" : "Shared boards with a room for your people and agents", group: 4, icon: SLOT_ICONS.Workspace, onClick: () => window.dispatchEvent(new CustomEvent(OPEN_WORKSPACE, { detail: { keepConversations: false } })) },
       { key: "R", label: "Pages", group: 4, icon: SLOT_ICONS.Reports, onClick: () => void navRefForSlots.current.navigate({ kind: "report", id: null, loaded: true, keepConversations: false }) },
       ...(canWrite ? [{ key: "O", label: "Folders", group: 2, icon: SLOT_ICONS.Workshop, onClick: () => navRefForSlots.current.openFolderShopSurface() }] : []),
@@ -1083,7 +1114,7 @@ function useWorldShellValue({
       assistant,
       assistantPortrait,
       taskBadgeCount,
-      activeTimerCount,
+      notes.unread,
       nav.terminalFeature?.state,
       nav.terminalOpen,
       nav.terminalsRunning,
@@ -1094,9 +1125,11 @@ function useWorldShellValue({
   openSlotsRef.current = dockSlots;
 
   const workspaceDetailOpen = nav.inWorkspace || (focusedView === "workspaces" && Boolean(nav.workspacesReport.id));
+  const taskDetailOpen = Boolean(nav.questsTask) || nav.questRoomInMain;
+  const pageDetailOpen = focusedView === "pages" && Boolean(nav.pagesReport.id);
   const talkSlot = useMemo(() => dockSlots.find((slot) => slot.group === 3) ?? null, [dockSlots]);
-  const railStateRef = useRef({ windowOpen: nav.windowOpen, railActive, workspaceDetailOpen });
-  railStateRef.current = { windowOpen: nav.windowOpen, railActive, workspaceDetailOpen };
+  const railStateRef = useRef({ windowOpen: nav.windowOpen, railActive, workspaceDetailOpen, taskDetailOpen, pageDetailOpen });
+  railStateRef.current = { windowOpen: nav.windowOpen, railActive, workspaceDetailOpen, taskDetailOpen, pageDetailOpen };
   const shellSlots = useMemo(
     () =>
       dockSlots
@@ -1105,7 +1138,11 @@ function useWorldShellValue({
           ...slot,
           onClick: () => {
             const state = railStateRef.current;
-            if (state.windowOpen && state.railActive === slot.key && !(slot.key === "B" && state.workspaceDetailOpen)) {
+            const detailOpen =
+              (slot.key === "B" && state.workspaceDetailOpen) ||
+              (slot.key === "Q" && state.taskDetailOpen) ||
+              (slot.key === "R" && state.pageDetailOpen);
+            if (state.windowOpen && state.railActive === slot.key && !detailOpen) {
               navRefForSlots.current.railNavigation.current = false;
               return;
             }

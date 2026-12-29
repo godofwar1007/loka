@@ -106,7 +106,13 @@ export function ApiTokensSection({ canWrite }: { canWrite: boolean }) {
   const active = tokens.filter((t) => !t.revoked_at && new Date(t.expires_at) > new Date());
 
   return (
-    <Loaded ready={tokensQuery.data !== undefined || tokensQuery.isError} label="Loading your tokens" className="space-y-8">
+    <Loaded
+      ready={tokensQuery.data !== undefined}
+      error={tokensQuery.isError ? "Could not load your API tokens" : tokensQuery.fetchStatus === "paused" && tokensQuery.data === undefined ? "You appear to be offline" : null}
+      onRetry={() => void tokensQuery.refetch()}
+      label="Loading your tokens"
+      className="space-y-8"
+    >
       <div className="space-y-3">
         <form onSubmit={create} className="space-y-2.5 rounded-xl border-2 border-w-line bg-w-card/70 p-3">
           <input className={cn(INPUT, "w-full")} value={name} maxLength={60} placeholder="Name it, like laptop or cursor" onChange={(e) => setName(e.target.value)} aria-label="Token name" />

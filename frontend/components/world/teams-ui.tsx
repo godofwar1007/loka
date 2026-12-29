@@ -15,7 +15,7 @@ import { BTN_DANGER, BTN_PRIMARY, BTN_PRIMARY_SM, BTN_SECONDARY, BTN_SECONDARY_S
 import { Shimmer } from "./work-ui";
 import { AgentFace, PersonAvatar } from "./channel-ui";
 import { EmptyStage, EmptyState, GHOST_ICON_BTN, InfoNote } from "./settings-shell";
-import { StatusIcon, statusLabel } from "./quest-ui";
+import { StatusBadge, StatusIcon } from "./quest-ui";
 import { StarterTeamCard } from "./starter-team-ui";
 
 const OPEN = new Set(["todo", "planning", "plan_review", "in_progress", "review"]);
@@ -284,7 +284,7 @@ function TeamCard({
               <span className="max-w-28 truncate">{assignee.name}</span>
             </span>
           )}
-          <span className={cn(PILL_NEUTRAL, "shrink-0")}>{statusLabel(q.status)}</span>
+          <StatusBadge status={q.status} size={11} />
           <CaretRight size={12} weight="bold" className="shrink-0 text-w-faint opacity-0 transition-opacity group-hover/row:opacity-100" />
         </button>
       </li>

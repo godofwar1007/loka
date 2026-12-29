@@ -3,9 +3,11 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
+import { Question, WarningCircle } from "@phosphor-icons/react";
 import { cn } from "@/lib/utils";
 import { MODAL_MOTION, SCRIM_MOTION } from "./motion";
-import { BTN_DANGER, BTN_PRIMARY, BTN_SECONDARY, MODAL, PIXEL, SCRIM } from "./styles";
+import { CloseButton } from "./settings-shell";
+import { BTN_DANGER, BTN_PRIMARY, BTN_SECONDARY, MODAL, SCRIM } from "./styles";
 
 export type ConfirmRequest = {
   title: string;
@@ -36,6 +38,7 @@ function Dialog({ request, onDone }: { request: ConfirmRequest; onDone: () => vo
       if (previous?.isConnected) previous.focus({ preventScroll: true });
     };
   }, [onDone]);
+  const Glyph = request.danger ? WarningCircle : Question;
   return (
     <motion.div {...SCRIM_MOTION} className={cn(SCRIM, "z-160")} onPointerDown={(e) => e.target === e.currentTarget && onDone()}>
       <motion.div
@@ -44,11 +47,25 @@ function Dialog({ request, onDone }: { request: ConfirmRequest; onDone: () => vo
         aria-labelledby={titleId}
         aria-describedby={request.body ? bodyId : undefined}
         {...MODAL_MOTION}
-        className={cn(MODAL, "max-w-sm origin-bottom p-5 sm:p-6")}
+        className={cn(MODAL, "flex max-w-md origin-bottom flex-col overflow-hidden")}
       >
-        <h2 id={titleId} className={cn(PIXEL, "text-balance text-w-lg leading-tight text-w-strong")}>{request.title}</h2>
-        {request.body && <div id={bodyId} className="mt-1.5 text-pretty text-w-sm leading-relaxed text-w-text2">{request.body}</div>}
-        <div className="mt-5 flex justify-end gap-2">
+        <header className="flex shrink-0 items-start gap-3 border-b border-w-line px-5 py-4">
+          <span
+            aria-hidden
+            className={cn(
+              "grid size-10 shrink-0 place-items-center rounded-xl border-2 border-w-ink shadow-[0_2px_0_rgb(var(--w-ink))]",
+              request.danger ? "bg-w-rose text-w-danger" : "bg-w-aqua text-w-link",
+            )}
+          >
+            <Glyph size={19} weight="duotone" />
+          </span>
+          <div className="min-w-0 flex-1 pt-0.5">
+            <h2 id={titleId} className="text-balance text-w-lg font-semibold leading-tight text-w-strong">{request.title}</h2>
+            {request.body && <div id={bodyId} className="mt-1 text-pretty text-w-sm leading-relaxed text-w-text2">{request.body}</div>}
+          </div>
+          <CloseButton onClose={onDone} />
+        </header>
+        <div className="flex flex-wrap items-center justify-end gap-2 border-t-2 border-dashed border-w-line2 bg-w-sand/30 px-5 py-3.5">
           <button ref={keep} type="button" onClick={onDone} className={BTN_SECONDARY}>
             {request.cancel ?? "Cancel"}
           </button>

@@ -22,14 +22,18 @@ export const BTN_SECONDARY = `${BTN} ${BTN_MD} bg-w-card text-w-text hover:bg-w-
 export const BTN_PRIMARY_SM = `${BTN} ${BTN_SM} bg-w-action text-w-onaction hover:bg-w-action-hover`;
 export const BTN_SECONDARY_SM = `${BTN} ${BTN_SM} bg-w-card text-w-text hover:bg-w-sand`;
 export const BTN_DANGER = `${BTN} ${BTN_MD} bg-w-rose text-w-danger hover:bg-w-coral/30`;
-export const BTN_GHOST = `inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-w-sm text-w-text2 transition-[transform,opacity] ${EASE} active:scale-[0.98] motion-reduce:active:scale-100 hover:bg-w-sand hover:text-w-text disabled:pointer-events-none disabled:opacity-50 ${FOCUS}`;
+export const BTN_DANGER_SM = `${BTN} ${BTN_SM} bg-w-rose text-w-danger hover:bg-w-coral/30`;
+export const BTN_GHOST = `inline-flex h-8 items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-w-sm font-medium text-w-text2 transition-[transform,opacity,background-color,color] ${EASE} active:scale-[0.98] motion-reduce:active:scale-100 hover:bg-w-sand hover:text-w-text disabled:pointer-events-none disabled:opacity-50 touch:h-10 ${FOCUS}`;
+export const BTN_GHOST_SM = `inline-flex h-7 items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2 text-w-xs font-medium text-w-text2 transition-[transform,opacity,background-color,color] ${EASE} active:scale-[0.98] motion-reduce:active:scale-100 hover:bg-w-sand hover:text-w-text disabled:pointer-events-none disabled:opacity-50 touch:h-9 ${FOCUS}`;
 export const BTN_SECONDARY_DANGER = `${BTN} ${BTN_MD} bg-w-card text-w-danger hover:bg-w-rose`;
-export const BTN_DANGER_GHOST = `inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-w-sm text-w-danger transition-[transform,opacity] ${EASE} active:scale-[0.98] motion-reduce:active:scale-100 hover:bg-w-rose disabled:pointer-events-none disabled:opacity-50 ${FOCUS}`;
+export const BTN_SECONDARY_DANGER_SM = `${BTN} ${BTN_SM} bg-w-card text-w-danger hover:bg-w-rose`;
+export const BTN_DANGER_GHOST = `inline-flex h-8 items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-w-sm font-medium text-w-danger transition-[transform,opacity,background-color,color] ${EASE} active:scale-[0.98] motion-reduce:active:scale-100 hover:bg-w-rose disabled:pointer-events-none disabled:opacity-50 touch:h-10 ${FOCUS}`;
+export const BTN_DANGER_GHOST_SM = `inline-flex h-7 items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2 text-w-xs font-medium text-w-danger transition-[transform,opacity,background-color,color] ${EASE} active:scale-[0.98] motion-reduce:active:scale-100 hover:bg-w-rose disabled:pointer-events-none disabled:opacity-50 touch:h-9 ${FOCUS}`;
 export const ICON_BTN_MD = `${CHUNKY} grid h-8 w-8 shrink-0 place-items-center bg-w-card text-w-text hover:bg-w-sand touch:h-10 touch:w-10`;
 export const ICON_BTN = `${CHUNKY} grid h-7 w-7 shrink-0 place-items-center bg-w-card text-w-text hover:bg-w-sand touch:h-10 touch:w-10`;
 
 export const VIEW_BAR = "relative flex h-12 shrink-0 items-center gap-2 border-b border-w-line px-3";
-export const BAR_SEARCH = "w-44 min-w-24 shrink";
+export const BAR_SEARCH = "w-44 min-w-24 shrink @4xl:w-52";
 export const SIDEBAR_BAR = "sticky top-0 z-10 flex h-12 shrink-0 items-center gap-2 bg-w-paper px-3 shadow-[inset_0_0_0_100vmax_rgb(var(--w-sand)/0.5)]";
 export const TABS =
   "relative flex h-12 shrink-0 items-center gap-1 overflow-x-auto border-b border-w-line bg-w-sand/25 px-3 scrollbar-none [&::-webkit-scrollbar]:hidden [&:has(>[data-glide=tabs])>[aria-selected=true]]:after:bg-transparent";
@@ -40,12 +44,12 @@ export const TAB_OFF = "text-w-muted after:bg-transparent hover:bg-w-paper/40 ho
 export const TAB_LABEL = "sr-only @xl:not-sr-only";
 export const TAB_COUNT = "grid h-4.5 min-w-4.5 place-items-center rounded-[0.3rem] bg-w-sand px-1.5 text-w-3xs font-semibold tabular-nums text-w-text2";
 
-export const SEGMENT = `inline-flex rounded-md bg-w-field p-0.5 ${LIFT}`;
+export const SEGMENT = "inline-flex rounded-md border-2 border-w-ink bg-w-field p-0.5 shadow-[0_2px_0_rgb(var(--w-ink))] ring-1 ring-inset ring-w-line2/45";
 export const SEGMENT_ITEM = `whitespace-nowrap rounded-md px-2.5 py-1 text-w-xs font-semibold ${FOCUS} focus-visible:ring-offset-0`;
 export const SEGMENT_ON = "bg-w-invert text-w-oninvert";
 export const SEGMENT_OFF = "text-w-text2 hover:bg-w-sand hover:text-w-text";
 
-export const PILL = "inline-flex items-center gap-1 rounded-[0.3rem] border px-1.5 py-0.75 text-w-2xs font-semibold leading-none [&_svg]:shrink-0";
+export const PILL = "inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-[0.3rem] border px-1.5 py-0.75 text-w-2xs font-semibold leading-none [&_svg]:shrink-0";
 export const PILL_NEUTRAL = `${PILL} border-w-line2 bg-w-field text-w-text2`;
 export const PILL_INK = `${PILL} border-w-ink bg-w-invert text-w-oninvert`;
 export const PILL_OK = `${PILL} border-w-ok/55 bg-w-mint text-w-ok`;
@@ -66,7 +70,8 @@ export const TITLE = "truncate text-w-lg font-semibold leading-tight text-w-stro
 export const FIELD = "rounded-md border border-w-line2 bg-w-field text-w-text shadow-[inset_0_1px_1px_rgb(var(--w-ink)/0.05)] transition-[border-color,box-shadow] duration-150 ease-w-out hover:border-w-faint/70";
 export const FIELD_FOCUS = "focus-visible:border-w-teal focus-visible:shadow-[0_0_0_3px_rgb(var(--w-teal)/0.2)] focus-visible:hover:border-w-teal";
 export const FIELD_FOCUS_WITHIN = "focus-within:border-w-teal focus-within:shadow-[0_0_0_3px_rgb(var(--w-teal)/0.2)] focus-within:hover:border-w-teal";
-export const INPUT = `min-h-8 min-w-0 flex-1 px-2.5 py-1 text-w-sm leading-5 outline-hidden placeholder:text-w-faint disabled:opacity-60 ${FIELD} ${FIELD_FOCUS}`;
+export const INPUT = `h-8 min-h-8 min-w-0 flex-1 px-2.5 py-1 text-w-sm leading-5 outline-hidden placeholder:text-w-faint disabled:opacity-60 touch:h-10 ${FIELD} ${FIELD_FOCUS}`;
+export const INPUT_SM = `h-7 min-h-7 min-w-0 flex-1 px-2 py-0.5 text-w-xs leading-4 outline-hidden placeholder:text-w-faint disabled:opacity-60 touch:h-9 ${FIELD} ${FIELD_FOCUS}`;
 export const CARD = `rounded-lg bg-w-card transition-[transform,opacity] ${EASE} ${LIFT}`;
 
 export const SURFACE = "rounded-xl border border-w-line bg-w-card/70";

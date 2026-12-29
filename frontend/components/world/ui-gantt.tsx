@@ -3,7 +3,7 @@
 import { useMemo, useState } from "react";
 import { cn } from "@/lib/utils";
 import { Segmented } from "./controls";
-import { PILL_DANGER, PILL_NEUTRAL, PILL_OK } from "./styles";
+import { StatusBadge } from "./quest-ui";
 
 export type GanttStatus = "planned" | "in-progress" | "done" | "blocked";
 
@@ -28,10 +28,24 @@ const STATUS_LABEL: Record<GanttStatus, string> = {
 };
 
 const STATUS_BAR: Record<GanttStatus, string> = {
-  planned: "border-w-line2 bg-w-sand text-w-strong",
-  "in-progress": "border-w-teal bg-w-aqua text-w-strong",
-  done: "border-w-ok bg-w-mint text-w-strong",
-  blocked: "border-w-danger bg-w-rose text-w-strong",
+  planned: "border-w-line2 bg-w-sand/85 text-w-strong",
+  "in-progress": "border-w-teal/65 bg-w-aqua text-w-strong",
+  done: "border-w-ok/65 bg-w-mint text-w-strong",
+  blocked: "border-w-danger/65 bg-w-rose text-w-strong",
+};
+
+const STATUS_ACCENT: Record<GanttStatus, string> = {
+  planned: "bg-w-faint/80",
+  "in-progress": "bg-w-teal",
+  done: "bg-w-ok",
+  blocked: "bg-w-danger",
+};
+
+const STATUS_QUEST: Record<GanttStatus, string> = {
+  planned: "todo",
+  "in-progress": "in_progress",
+  done: "done",
+  blocked: "failed",
 };
 
 function ordinal(value: string): number {
@@ -43,13 +57,6 @@ function dateLabel(value: string): string {
   return DATE.format(new Date(ordinal(value) * DAY));
 }
 
-function statusPill(status: GanttStatus): string {
-  if (status === "done") return PILL_OK;
-  if (status === "blocked") return PILL_DANGER;
-  if (status === "in-progress") return "inline-flex items-center rounded-md border border-w-teal bg-w-aqua px-2 py-0.5 text-w-2xs font-semibold text-w-strong";
-  return PILL_NEUTRAL;
-}
-
 function DependencyText({ row, labels }: { row: GanttRow; labels: Map<string, string> }) {
   if (!row.dependsOn?.length) return null;
   return <p className="mt-0.5 truncate text-w-3xs text-w-faint" title={row.dependsOn.map((id) => labels.get(id) ?? id).join(", ")}>After {row.dependsOn.map((id) => labels.get(id) ?? id).join(", ")}</p>;
@@ -58,8 +65,8 @@ function DependencyText({ row, labels }: { row: GanttRow; labels: Map<string, st
 function RowMeta({ row }: { row: GanttRow }) {
   const status = row.status ?? "planned";
   return (
-    <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
-      <span className={statusPill(status)}>{STATUS_LABEL[status]}</span>
+    <div className="mt-1 flex min-w-0 items-center gap-1.5">
+      <StatusBadge status={STATUS_QUEST[status]} label={STATUS_LABEL[status]} size={11} />
       {row.owner && <span className="min-w-0 truncate text-w-2xs text-w-muted">{row.owner}</span>}
     </div>
   );
@@ -77,6 +84,7 @@ export function GanttView({ title, rows }: { title: string; rows: GanttRow[] }) 
       }
     : null;
   const total = range ? Math.max(1, range.last - range.first + 1) : 1;
+  const guideColumns = Math.min(Math.max(total, 2), 8);
   return (
     <section className="@container/gantt min-w-0 max-w-full overflow-hidden rounded-xl border border-w-line2 bg-w-card shadow-[0_1px_0_rgb(var(--w-ink)/0.1)] in-data-ui-card:rounded-lg in-data-ui-card:border-transparent in-data-ui-card:bg-w-sand/45 in-data-ui-card:shadow-none" aria-label={title}>
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-dashed border-w-line2 bg-w-paper/45 px-3 py-2">
@@ -90,9 +98,9 @@ export function GanttView({ title, rows }: { title: string; rows: GanttRow[] }) 
         <div className="min-w-0 max-w-full max-h-[min(25rem,56dvh)] overflow-auto scrollbar-thin" role="region" aria-label={`${title} timeline`} tabIndex={0}>
           {range ? (
             <div className="min-w-[28rem] @xl/gantt:min-w-0">
-              <div className="sticky top-0 z-3 grid grid-cols-[minmax(9rem,12rem)_minmax(16rem,1fr)] border-b border-w-line bg-w-card text-w-2xs font-semibold text-w-muted @2xl/gantt:grid-cols-[minmax(11rem,13.5rem)_minmax(18rem,1fr)]">
-                <div className="sticky left-0 z-4 border-r border-w-line bg-w-card px-2.5 py-1.5">Work</div>
-                <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 tabular-nums">
+              <div className="sticky top-0 z-3 grid grid-cols-[minmax(9.5rem,12.5rem)_minmax(16rem,1fr)] border-b border-w-line bg-w-card text-w-2xs font-semibold text-w-muted @2xl/gantt:grid-cols-[minmax(11rem,14rem)_minmax(18rem,1fr)]">
+                <div className="sticky left-0 z-4 border-r border-w-line bg-w-card px-2.5 py-2">Work</div>
+                <div className="flex items-center justify-between gap-2 px-2.5 py-2 tabular-nums">
                   <span className="truncate">Planned: {DATE.format(new Date(range.first * DAY))}</span>
                   <span className="shrink-0">{DATE.format(new Date(range.last * DAY))}</span>
                 </div>
@@ -106,19 +114,28 @@ export function GanttView({ title, rows }: { title: string; rows: GanttRow[] }) 
                   const width = ((end - start + 1) / total) * 100;
                   const dates = `${dateLabel(row.start)} to ${dateLabel(row.end)}`;
                   return (
-                    <div key={row.id} role="listitem" className="grid min-h-11 grid-cols-[minmax(9rem,12rem)_minmax(16rem,1fr)] border-b border-w-line/70 transition-colors hover:bg-w-sand/20 last:border-b-0 @2xl/gantt:grid-cols-[minmax(11rem,13.5rem)_minmax(18rem,1fr)]">
-                      <div className="sticky left-0 z-2 min-w-0 border-r border-w-line bg-w-card px-2.5 py-1.5">
+                    <div key={row.id} role="listitem" className="grid min-h-14 grid-cols-[minmax(9.5rem,12.5rem)_minmax(16rem,1fr)] items-center border-b border-w-line/70 transition-colors hover:bg-w-sand/20 last:border-b-0 @2xl/gantt:grid-cols-[minmax(11rem,14rem)_minmax(18rem,1fr)]">
+                      <div className="sticky left-0 z-2 flex h-full min-w-0 flex-col justify-center border-r border-w-line bg-w-card px-2.5 py-2">
                         <p className="truncate text-w-xs font-semibold leading-tight text-w-strong" title={row.label}>{row.label}</p>
                         <RowMeta row={row} />
                         <DependencyText row={row} labels={labels} />
                       </div>
-                      <div className="relative my-1.5 mx-2 rounded-md bg-w-paper/85" aria-label={`${row.label}, ${dates}, ${STATUS_LABEL[status]}`} role="img">
+                      <div className="relative mx-2 my-2 flex h-8 items-center rounded-[0.3rem] bg-w-paper/75" aria-label={`${row.label}, ${dates}, ${STATUS_LABEL[status]}`} role="img">
+                        <div aria-hidden className="pointer-events-none absolute inset-0 grid" style={{ gridTemplateColumns: `repeat(${guideColumns}, minmax(0, 1fr))` }}>
+                          {Array.from({ length: guideColumns }, (_, i) => (
+                            <span key={i} className={cn("h-full", i > 0 && "border-l border-dashed border-w-line/55")} />
+                          ))}
+                        </div>
                         <div
-                          className={cn("absolute top-1/2 flex h-6 min-w-2 -translate-y-1/2 items-center overflow-hidden rounded-md border px-2 text-w-2xs font-semibold transition-[filter] hover:brightness-110", STATUS_BAR[status])}
+                          className={cn(
+                            "absolute top-1/2 flex h-6.5 min-w-2.5 -translate-y-1/2 items-center overflow-hidden rounded-[0.3rem] border pl-2.5 pr-2 text-w-2xs font-semibold shadow-[0_1px_0_rgb(var(--w-ink)/0.08)] transition-[filter,border-color] hover:brightness-105",
+                            STATUS_BAR[status],
+                          )}
                           style={{ left: `${left}%`, width: `${width}%` }}
                           title={`${row.label}: ${dates}`}
                         >
-                          <span className="truncate">{row.label}</span>
+                          <span aria-hidden className={cn("absolute inset-y-0 left-0 w-1", STATUS_ACCENT[status])} />
+                          <span className="truncate leading-none">{row.label}</span>
                         </div>
                       </div>
                     </div>

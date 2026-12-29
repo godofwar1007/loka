@@ -219,12 +219,17 @@ export function StorageSection() {
   useEffect(load, [load]);
   const names = new Map((report?.agents ?? []).map((a) => [a.agent_id, a.name]));
   return (
-    <Loaded ready={report !== null || error !== null} label="Measuring your storage" className="space-y-8">
+    <Loaded
+      ready={report !== null}
+      error={error}
+      onRetry={load}
+      label="Measuring your storage"
+      className="space-y-8"
+    >
       <SettingsGroup
         title="What your agents keep"
         description={report ? `About ${size(report.total_bytes)} across ${report.agents.length} agents in this organization.` : "Measuring your agents' chats, runs and activity."}
       >
-        {error && <InfoNote>{error}</InfoNote>}
         {report && report.agents.length === 0 && <EmptyState icon={Database} title="What your agents keep will show up here" description="Once they chat and work, you can see how much space each one uses." />}
         {report && report.agents.length > 0 && (
           <SettingsCard rows>

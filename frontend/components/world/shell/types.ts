@@ -77,7 +77,7 @@ export type BoardView = "residents" | "quests" | "teams";
 export type Gate = { checked: boolean; me: Me | null };
 export type WorldAgentRead = { identity: WorldScopeIdentity; seq: number; patches: WorldAgentLivePatches; invalidated: boolean };
 export type WorldLoadEntry = WorldAgentRead & { request: Promise<WorldAgent[] | null> };
-export type OpenAction = "settings" | "notes" | "search" | "devices" | "marketplace" | ProfileAction;
+export type OpenAction = "settings" | "notes" | "search" | "devices" | "marketplace" | "inbox" | ProfileAction;
 
 export const OPEN_ACTIONS: Record<string, OpenAction> = {
   settings: "settings",
@@ -85,6 +85,7 @@ export const OPEN_ACTIONS: Record<string, OpenAction> = {
   search: "search",
   devices: "devices",
   marketplace: "marketplace",
+  inbox: "inbox",
   status: "status",
   appearance: "appearance",
   shortcuts: "shortcuts",
@@ -170,6 +171,7 @@ export const TAB_LEAVE = {
 
 export const WINDOW_NAMES: Record<string, string> = {
   home: "Home",
+  inbox: "Inbox",
   create: "New agent",
   you: "Settings",
   workshop: "Folders",

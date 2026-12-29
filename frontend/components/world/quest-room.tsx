@@ -3,7 +3,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
-import { ArrowRight, ArrowSquareOut, Article, CaretDown, CaretRight, Check, CheckCircle, Clock, ClockCounterClockwise, GitMerge, GitPullRequest, HandPalm, Hourglass, Info, Link as LinkIcon, ListChecks, Note, Play, Robot, Scales, SidebarSimple, SquaresFour, TerminalWindow, UsersThree, WarningCircle, type Icon } from "@phosphor-icons/react";
+import { ArrowLeft, ArrowRight, ArrowSquareOut, Article, CaretDown, CaretRight, Check, CheckCircle, Clock, ClockCounterClockwise, GitMerge, GitPullRequest, HandPalm, Hourglass, Info, Link as LinkIcon, ListChecks, Note, Play, Robot, Scales, SidebarSimple, SquaresFour, TerminalWindow, UsersThree, WarningCircle, type Icon } from "@phosphor-icons/react";
 import { AgentFace, PersonAvatar } from "./channel-ui";
 import { AgentProfileAvatar } from "./profile-card";
 import { CliMark } from "./runtime-controls";
@@ -33,7 +33,7 @@ import { extractSourceChips, parseThoughtSteps } from "@/lib/thought-steps";
 import { PhaseText, RaySpinner } from "./agentic-ui";
 import { ThoughtMatrix } from "./thought-matrix";
 import { useThinkingPref } from "./live-thinking";
-import { ChatSkeleton } from "./skeleton";
+import { ChatSkeleton, StateReveal } from "./skeleton";
 import { VoiceField } from "./voice-ui";
 import { CollapsibleContent, CollapsibleDisclosure, MENU, ProgressBar, WSelect, Checkbox } from "./controls";
 import { takeEscape } from "@/lib/escape";
@@ -1247,6 +1247,7 @@ export function QuestRoom({
   focus,
   rail,
   pane = false,
+  backLabel,
   onTitle,
 }: {
   taskId: string;
@@ -1261,6 +1262,7 @@ export function QuestRoom({
   sideToggle?: React.ReactNode;
   focus?: string | null;
   pane?: boolean;
+  backLabel?: string;
   rail?: QuestRail;
   onTitle?: (title: string) => void;
 }) {
@@ -2147,10 +2149,11 @@ export function QuestRoom({
     [board.needsYou, inlineDecisionIds],
   );
 
+  const feedLoading = (!task || task.id !== taskId) && !gone && !failed;
   const feedList = (
-    <div className="space-y-3">
+    <StateReveal stateKey={feedLoading ? "loading" : failed ? "error" : "ready"} className="space-y-3">
       {failed && <p className="text-w-sm text-w-danger">{failed}</p>}
-      {(!task || task.id !== taskId) && !gone && !failed && <ChatSkeleton rows={3} label="Opening the room" className="px-0" />}
+      {feedLoading && <ChatSkeleton rows={3} label="Opening the room" className="px-0" />}
       {task && task.id === taskId && entries.length === 0 && !clarification && (
         <EmptyState
           size="lg"
@@ -2262,7 +2265,7 @@ export function QuestRoom({
         </div>
       )}
       <div ref={endRef} />
-    </div>
+    </StateReveal>
   );
   const composerBody = (
     <>
@@ -2614,10 +2617,10 @@ export function QuestRoom({
                 <button type="button" onClick={() => openQuest(part)} className="min-w-0 flex-1 truncate text-left font-medium text-w-link underline underline-offset-4 decoration-w-link/30 hover:decoration-w-link">
                   {part.title}
                 </button>
-                <span className="shrink-0 text-w-2xs text-w-muted">
-                  {statusLabel(part.status)}
-                  {part.assigned_agent_id && byId.get(part.assigned_agent_id) ? ` · ${byId.get(part.assigned_agent_id)?.name}` : ""}
-                </span>
+                <StatusBadge status={part.status} size={11} />
+                {part.assigned_agent_id && byId.get(part.assigned_agent_id) && (
+                  <span className="hidden shrink-0 text-w-2xs text-w-muted sm:inline">{byId.get(part.assigned_agent_id)?.name}</span>
+                )}
                 {part.pr_url && <PrChip url={part.pr_url} />}
               </li>
             ))}
@@ -2760,7 +2763,7 @@ export function QuestRoom({
                     <div key={part.id} className="flex w-full items-center gap-3 px-4 py-3">
                       <StatusIcon status={part.status} size={13} />
                       <button type="button" onClick={() => openQuest(part)} className={cn("min-w-0 flex-1 truncate text-left text-w-sm font-medium text-w-strong hover:text-w-link", FOCUS)}>{part.title}</button>
-                      <span className="shrink-0 text-w-xs text-w-muted">{statusLabel(part.status)}</span>
+                      <StatusBadge status={part.status} size={11} />
                       {part.pr_url && <PrChip url={part.pr_url} />}
                     </div>
                   ))}
@@ -2825,7 +2828,18 @@ export function QuestRoom({
   const resumeText = resumeNote ?? (task?.resume?.mode === "fresh" ? "Its session is gone. Resuming opens a fresh one on the same branch and hands over the last report." : "Resuming carries on in the same session and task folder.");
   return (
     <div role={pane ? "region" : "dialog"} aria-modal={pane ? undefined : true} aria-label="Task room" className={cn(WINDOW, "@container/room pointer-events-auto flex h-full w-full min-w-0 flex-col overflow-hidden", pane && "border-0 shadow-none ring-0")}>
-      <header className={cn("@container/room-head flex shrink-0 items-center gap-4 border-b border-w-line bg-w-paper", pane ? "min-h-14 px-3 py-2" : "min-h-16 px-4 py-2.5 @xl/room:px-5")}>
+      <header className={cn("@container/room-head flex shrink-0 items-center gap-3 border-b border-w-line bg-w-paper", pane ? "min-h-14 px-3 py-2" : "min-h-16 px-4 py-2.5 @xl/room:px-5")}>
+        {(backLabel || !pane) && (
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={backLabel ?? "Back"}
+            title={backLabel ?? "Back"}
+            className={ICON_BTN}
+          >
+            <ArrowLeft size={15} weight="bold" />
+          </button>
+        )}
         <div className="min-w-0 flex-1">
           <h2 title={task?.title} data-tip-full className={cn("line-clamp-2 font-semibold leading-tight tracking-[-0.01em] text-w-strong wrap-break-word", pane ? "text-w-base" : "text-w-lg")}>
             {gone ? "Task unavailable" : task?.title ?? <span className="inline-block motion-safe:animate-[w-fade_150ms_ease-out_150ms_both]"><Shimmer>Opening the room</Shimmer></span>}

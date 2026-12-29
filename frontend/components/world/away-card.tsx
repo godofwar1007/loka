@@ -7,7 +7,8 @@ import { cn } from "@/lib/utils";
 import { Shimmer } from "./shimmer";
 import { worldApi, type WorldAgent } from "@/lib/world";
 import { AWAY_AFTER_MS, LAST_SEEN_PREFIX, awayFor, awaySince, awayWorthShowing, questLine, routineLine, suggestedTodos, type AwaySummary, type SuggestedTodo } from "@/lib/away";
-import { BTN_PRIMARY, BTN_PRIMARY_SM, BTN_SECONDARY_SM, FOCUS, MODAL, PILL_DANGER, PILL_INFO, PILL_NEUTRAL, PILL_OK, PIXEL, SCRIM } from "./styles";
+import { BTN_PRIMARY, BTN_PRIMARY_SM, BTN_SECONDARY_SM, FOCUS, MODAL, PIXEL, SCRIM } from "./styles";
+import { StatusBadge } from "./quest-ui";
 import { AgentFace } from "./channel-ui";
 import { CloseButton } from "./settings-shell";
 import { escapeTaken, takeEscape } from "@/lib/escape";
@@ -201,7 +202,7 @@ export function AwayCard({ meId, agents, ready, hold, onAway, openRequest = 0 }:
                       onClick={() => go("world:open-quest", { taskId: q.id, agentId: q.agent_id })}
                       lead={<QuestMark status={q.status} />}
                       title={q.title}
-                      tag={<span className="hidden @md/away:flex"><span className={questTag(q.status)}>{questLabel(q.status)}</span></span>}
+                      tag={<span className="hidden @md/away:flex"><StatusBadge status={q.status} label={questLabel(q.status)} size={11} /></span>}
                       sub={<span className={cn("@md/away:hidden", q.status === "failed" ? "text-w-danger" : q.status === "done" ? "text-w-ok" : "text-w-link")}>{questLabel(q.status)}</span>}
                       action={q.pr_url ? <a href={q.pr_url} target="_blank" rel="noopener noreferrer" className={cn(BTN_PRIMARY_SM, "h-7! w-14! gap-1 px-0!")}>PR<ArrowSquareOut size={12} weight="bold" /></a> : anyPr ? <span aria-hidden className="block w-14" /> : undefined}
                     />
@@ -284,10 +285,6 @@ function questRank(status: string): number {
 
 function questLabel(status: string): string {
   return status === "review" ? "Ready for review" : status === "failed" ? "Needs a look" : status === "done" ? "Finished" : questLine(status);
-}
-
-function questTag(status: string): string {
-  return cn(status === "review" ? PILL_INFO : status === "failed" ? PILL_DANGER : status === "done" ? PILL_OK : PILL_NEUTRAL, "shrink-0");
 }
 
 function Section({ index, title, count, rows, children }: { index: number; title: string; count?: number; rows?: boolean; children: ReactNode }) {

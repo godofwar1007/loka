@@ -1044,14 +1044,15 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
       if (added.length === 1 && removed.length === 1 && keys.indexOf(added[0]) === prev.keys.indexOf(removed[0])) {
         at = now;
         key = added[0];
+        tabSeenAt.current.set(`${groupKey}:${added[0]}`, 0);
       }
     }
     stripSwap.current.set(groupKey, { at, key, keys });
-    return now - at < TAB_GROW_MS ? key : null;
+    return now - at < TAB_POP_HOLD_MS ? key : null;
   };
   const swappedIn = (groupKey: string | number) => {
     const swap = stripSwap.current.get(groupKey);
-    return swap && performance.now() - swap.at < TAB_GROW_MS ? swap.key : null;
+    return swap && performance.now() - swap.at < TAB_POP_HOLD_MS ? swap.key : null;
   };
 
   const setGroupCollapsed = (id: string, collapsed: boolean, scope: ParentNode = document) => {

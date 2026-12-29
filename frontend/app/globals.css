@@ -202,7 +202,7 @@
   --animate-w-tab-in: w-tab-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
   --animate-w-tab-out: w-tab-out 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
   --animate-w-tab-pill: w-tab-pill 160ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
-  --animate-w-view-in: w-view-in 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  --animate-w-view-in: w-view-in 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
   --animate-w-title: w-title 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
   --animate-tip-text: tip-text 160ms ease-out both;
   --animate-w-menu-in: w-menu-in 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
@@ -387,8 +387,8 @@
   @keyframes w-view-in {
     from {
       opacity: 0;
-      translate: 0 5px;
-      scale: 0.993;
+      translate: 0 4px;
+      scale: 0.996;
     }
     to {
       opacity: 1;

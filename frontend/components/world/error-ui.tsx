@@ -25,7 +25,7 @@ function RetryButton({ onRetry, label = "Try again", size = "md" }: { onRetry: (
       onClick={() => void run()}
       disabled={busy}
       aria-busy={busy}
-      className={cn(size === "md" ? cn(BTN_SECONDARY_SM, "sm:h-10 sm:px-4 sm:text-w-sm") : BTN_SECONDARY_SM, size === "xs" ? "h-7 gap-1 px-2.5" : "min-w-24")}
+      className={cn(size === "md" ? BTN_SECONDARY : BTN_SECONDARY_SM, size === "xs" ? "h-7 gap-1 px-2.5" : "min-w-24")}
     >
       {busy ? (
         <Shimmer>{size === "xs" ? "Retrying" : "Trying again"}</Shimmer>
@@ -68,11 +68,11 @@ export function ErrorState({
   const said = !online && !description ? "You are offline. This loads again once you are back." : description;
   if (size === "lg")
     return (
-      <div role="alert" className={cn("flex flex-col items-center px-4 py-8 text-center motion-safe:animate-w-fade sm:px-6 sm:py-12", className)}>
+      <div role="alert" className={cn("flex flex-col items-center px-4 py-8 text-center motion-safe:animate-w-view-in sm:px-6 sm:py-12", className)}>
         <span aria-hidden className="relative h-15 w-22 sm:h-18 sm:w-26">
           <span className="absolute bottom-1 left-1.5 h-10 w-12 rounded-lg border-2 border-w-danger/30 bg-w-rose/70 rotate-[-9deg] sm:h-12 sm:w-14" />
           <span className="absolute bottom-1 right-1.5 h-10 w-12 rounded-lg border-2 border-dashed border-w-line2 bg-w-paper rotate-[8deg] sm:h-12 sm:w-14" />
-          <span className="absolute left-1/2 top-0 grid h-12 w-12 -translate-x-1/2 place-items-center rounded-lg border-2 border-w-ink bg-w-card text-w-danger shadow-[0_3px_0_rgb(var(--w-ink))] -rotate-2 motion-safe:animate-[w-pop_380ms_cubic-bezier(0.3,1.3,0.55,1)_80ms_both] sm:h-14 sm:w-14">
+          <span className="absolute left-1/2 top-0 grid h-12 w-12 -translate-x-1/2 place-items-center rounded-lg border-2 border-w-ink bg-w-card text-w-danger shadow-[0_3px_0_rgb(var(--w-ink))] -rotate-2 motion-safe:animate-[w-pop_260ms_cubic-bezier(0.22,1,0.36,1)_40ms_both] sm:h-14 sm:w-14">
             <Glyph size={22} weight="duotone" />
           </span>
         </span>
@@ -86,7 +86,7 @@ export function ErrorState({
       </div>
     );
   return (
-    <div role="alert" className={cn("flex items-center gap-3 rounded-xl border-2 border-w-danger/35 bg-w-rose/40 px-3 py-2.5 motion-safe:animate-w-fade sm:px-4 sm:py-3", className)}>
+    <div role="alert" className={cn("flex items-center gap-3 rounded-xl border-2 border-w-danger/35 bg-w-rose/40 px-3 py-2.5 motion-safe:animate-w-view-in sm:px-4 sm:py-3", className)}>
       <span aria-hidden className="grid h-8 w-8 shrink-0 -rotate-3 place-items-center rounded-lg border-2 border-w-ink bg-w-paper text-w-danger shadow-[0_2px_0_rgb(var(--w-ink))] sm:h-9 sm:w-9">
         <Glyph size={17} weight="duotone" />
       </span>

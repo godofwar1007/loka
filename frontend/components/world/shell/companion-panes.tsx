@@ -37,7 +37,7 @@ import { SEGMENT_SPRING } from "../motion";
 import { SplitHandle } from "../split-handle";
 import { FOCUS, PANE_TAB_STRIP } from "../styles";
 import { keepsAlive } from "./helpers";
-import { TabLabel, TabPill, TabStripScroll } from "./tab-strip";
+import { TabLabel, TabStripScroll } from "./tab-strip";
 import { DOCK_HINT, INACTIVE_KEEP_ALIVE, KEEP_ALIVE, PANE_SEP, TAB_DRAG, TAB_ENTER, TAB_LEAVE, TAB_POP_HOLD_MS, TAB_SHOWN } from "./types";
 import { useSurfaceRenderers } from "./surface-renderers";
 import {
@@ -103,7 +103,7 @@ export const CompanionPanes = memo(function CompanionPanes({ panel }: { panel: R
     tabEntering,
   } = companionStore;
 
-  const mainTitle = nav.windowKey === "history" ? "Task" : "Main";
+  const mainTitle = nav.questRoomInMain || nav.windowKey === "history" ? "Task" : "Main";
 
   const allowTabDrop = (e: React.DragEvent) => {
     const tab = e.dataTransfer.types.includes(TAB_DRAG);
@@ -143,7 +143,14 @@ export const CompanionPanes = memo(function CompanionPanes({ panel }: { panel: R
   const companionTabButton = (tab: CompanionTab, pane: number, on: boolean, rawIndex = -1, rawCount = 0, groupKey: string | number = pane, visibleCount = rawCount) => {
     const Icon = tabIconOf(tab);
     const threadAgentId = tab.kind === "thread" && tab.target?.startsWith("agent:") ? tab.target.slice("agent:".length) : null;
-    const tabAgent = tab.kind === "agent" && tab.id ? allAgents.find((a) => a.id === tab.id) : threadAgentId ? allAgents.find((a) => a.id === threadAgentId) : tab.kind === "main" ? nav.dialogAgent ?? undefined : undefined;
+    const tabAgent =
+      tab.kind === "agent" && tab.id
+        ? allAgents.find((a) => a.id === tab.id)
+        : threadAgentId
+          ? allAgents.find((a) => a.id === threadAgentId)
+          : tab.kind === "main" && !nav.questRoomInMain && nav.windowKey.startsWith("agent:")
+            ? nav.dialogAgent ?? undefined
+            : undefined;
     const label = tab.kind === "main" ? liveTitles[MAIN_TAB] ?? mainTitle : tab.kind === "terminal" && nav.terminalCount > 1 ? `${nav.terminalCount} terminals` : liveTitles[tab.key] ?? tabLabel(tab);
     const swapped = swappedIn(groupKey);
     const entering = tabEntering(groupKey, tab.key);
@@ -165,11 +172,11 @@ export const CompanionPanes = memo(function CompanionPanes({ panel }: { panel: R
     const singleOnly = visibleCount <= 1;
     const canClose = canCloseTab(companion, tab.key);
     const widthCap = singleOnly
-      ? "w-32 min-w-0 shrink max-w-full @[34rem]/strip:w-36"
+      ? "w-32 min-w-24 shrink max-w-full @[34rem]/strip:w-36"
       : "w-32 min-w-28 shrink-0 @[34rem]/strip:w-36";
     const popping = swapped !== tab.key && tabEntering(groupKey, tab.key, TAB_POP_HOLD_MS);
     return (
-      <span key={tab.key} data-tab-shell="" data-entering={popping ? "" : undefined} className={cn("relative inline-grid grid-cols-[1fr]", singleOnly ? "min-w-0 shrink" : "shrink-0")}>
+      <span key={tab.key} data-tab-shell="" data-entering={popping ? "" : undefined} className={cn("relative z-1 inline-grid grid-cols-[1fr]", singleOnly ? "min-w-0 shrink" : "shrink-0")}>
         <span className={cn("-mx-0.5 -mb-1 min-w-0 overflow-hidden px-0.5 pb-1", popping && "motion-safe:animate-w-tab-in")}>
           <span
             draggable
@@ -229,12 +236,13 @@ export const CompanionPanes = memo(function CompanionPanes({ panel }: { panel: R
               e.preventDefault();
               shutTab(e.currentTarget, tab.key);
             }}
-            className={cn("group/tab relative isolate flex h-7 cursor-grab touch:h-9 items-center rounded-md [-webkit-user-drag:element] active:cursor-grabbing", widthCap, !on && "hover:bg-w-card/60", groupHint === tab.key && "bg-w-card/80 ring-1 ring-inset ring-w-teal")}
+            data-tab-pill-host=""
+            data-selected={on ? "true" : undefined}
+            className={cn("group/tab relative flex h-7 cursor-grab touch:h-9 items-center rounded-md [-webkit-user-drag:element] active:cursor-grabbing", widthCap, !on && "hover:bg-w-card/60", groupHint === tab.key && "bg-w-card/80 ring-1 ring-inset ring-w-teal")}
           >
             {tabGroup && <span aria-hidden className={cn("pointer-events-none absolute -inset-x-0.5 -bottom-0.5 z-10 h-0.5", GROUP_BAR[tabGroup.color])} />}
             {showBefore && <motion.span initial={{ opacity: 0, scaleY: 0.5 }} animate={{ opacity: 1, scaleY: 1 }} transition={{ duration: 0.12 }} aria-hidden className="pointer-events-none absolute -left-0.5 inset-y-1 z-20 w-0.75 rounded-full bg-w-teal shadow-[0_0_8px_rgb(var(--w-teal)/0.65)]" />}
             {showAfter && <motion.span initial={{ opacity: 0, scaleY: 0.5 }} animate={{ opacity: 1, scaleY: 1 }} transition={{ duration: 0.12 }} aria-hidden className="pointer-events-none absolute -right-0.5 inset-y-1 z-20 w-0.75 rounded-full bg-w-teal shadow-[0_0_8px_rgb(var(--w-teal)/0.65)]" />}
-            {on && <TabPill />}
             {on && paneHint?.pane === pane && (
               <span
                 key={`tab-hint:${paneHint.seq}`}
@@ -242,30 +250,32 @@ export const CompanionPanes = memo(function CompanionPanes({ panel }: { panel: R
                 className="pointer-events-none absolute inset-0 z-10 rounded-[inherit] bg-w-link/18 ring-2 ring-inset ring-w-link shadow-[inset_0_0_10px_rgb(var(--w-link)/0.24)] animate-w-pane-hint motion-reduce:animate-none"
               />
             )}
-            <button type="button" role="tab" data-companion-tab={tab.key} aria-selected={on} title={label} onClick={() => changeCompanion((c) => showTab(c, pane, tab.key))} className={cn("inline-flex h-full min-w-0 flex-1 items-center gap-1.5 pl-2.5 text-w-xs font-medium", canClose ? "pr-1" : "pr-2.5", on ? "font-semibold text-w-strong" : "text-w-text2")}>
-              {tabAgent ? <AgentFace agent={tabAgent} size={14} /> : <Icon size={12} weight={on ? "fill" : "bold"} className="shrink-0" />}
-              <TabLabel label={label} still={entering} />
-            </button>
-            <button
-              type="button"
-              disabled={!canClose}
-              tabIndex={canClose ? 0 : -1}
-              aria-hidden={!canClose || undefined}
-              onClick={(e) => {
-                e.stopPropagation();
-                if (canClose) shutTab(e.currentTarget, tab.key);
-              }}
-              aria-label={`Close ${label}`}
-              title="Close tab"
-              className={cn(
-                "grid h-5 shrink-0 place-items-center overflow-hidden rounded text-w-muted touch:h-7 transition-opacity duration-150 ease-w-out hover:bg-w-sand hover:text-w-text",
-                canClose
-                  ? cn("mr-1 w-5 touch:w-7", on ? "opacity-100" : "pointer-events-none opacity-0 group-hover/tab:pointer-events-auto group-hover/tab:opacity-100 group-focus-within/tab:pointer-events-auto group-focus-within/tab:opacity-100")
-                  : "pointer-events-none mr-0 w-0 opacity-0",
-              )}
-            >
-              <X size={10} weight="bold" />
-            </button>
+            <span className="flex h-full min-w-0 flex-1 items-center overflow-hidden rounded-[inherit]">
+              <button type="button" role="tab" data-companion-tab={tab.key} aria-selected={on} title={label} onClick={() => changeCompanion((c) => showTab(c, pane, tab.key))} className={cn("inline-flex h-full min-w-0 flex-1 items-center gap-1.5 overflow-hidden pl-2.5 text-w-xs font-medium", canClose ? "pr-1" : "pr-2.5", on ? "font-semibold text-w-strong" : "text-w-text2")}>
+                {tabAgent ? <AgentFace agent={tabAgent} size={14} /> : <Icon size={12} weight={on ? "fill" : "bold"} className="shrink-0" />}
+                <TabLabel label={label} still={entering} />
+              </button>
+              <button
+                type="button"
+                disabled={!canClose}
+                tabIndex={canClose ? 0 : -1}
+                aria-hidden={!canClose || undefined}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (canClose) shutTab(e.currentTarget, tab.key);
+                }}
+                aria-label={`Close ${label}`}
+                title="Close tab"
+                className={cn(
+                  "grid h-5 shrink-0 place-items-center overflow-hidden rounded text-w-muted touch:h-7 transition-opacity duration-150 ease-w-out hover:bg-w-sand hover:text-w-text",
+                  canClose
+                    ? cn("mr-1.5 w-5 touch:w-7", on ? "opacity-100" : "pointer-events-none opacity-0 group-hover/tab:pointer-events-auto group-hover/tab:opacity-100 group-focus-within/tab:pointer-events-auto group-focus-within/tab:opacity-100")
+                    : "pointer-events-none mr-0 w-0 opacity-0",
+                )}
+              >
+                <X size={10} weight="bold" />
+              </button>
+            </span>
           </span>
         </span>
       </span>
@@ -532,7 +542,7 @@ export const CompanionPanes = memo(function CompanionPanes({ panel }: { panel: R
                           initial={TAB_ENTER}
                           animate={TAB_SHOWN}
                           exit={TAB_LEAVE}
-                          className="group/split inline-flex h-7 shrink-0 items-center rounded-md border border-w-line2 bg-w-paper/70 text-w-xs font-semibold text-w-text2 hover:border-w-ink/30 hover:text-w-strong motion-safe:animate-w-fade"
+                          className="group/split inline-flex h-7 max-w-52 shrink-0 items-center overflow-hidden rounded-md border border-w-line2 bg-w-paper/70 text-w-xs font-semibold text-w-text2 hover:border-w-ink/30 hover:text-w-strong motion-safe:animate-w-fade"
                         >
                           <button
                             type="button"
@@ -541,7 +551,7 @@ export const CompanionPanes = memo(function CompanionPanes({ panel }: { panel: R
                               changeCompanion((c) => rehomeHiddenMain(restoreSplit(c, split)));
                             }}
                             aria-label={`Open the split view ${label}`}
-                            className={cn("flex h-full min-w-0 max-w-52 items-center gap-1.5 pl-2 pr-1", FOCUS, "focus-visible:ring-offset-0")}
+                            className={cn("flex h-full min-w-0 flex-1 items-center gap-1.5 pl-2 pr-1", FOCUS, "focus-visible:ring-offset-0")}
                           >
                             <SquareSplitHorizontal size={13} weight="bold" className="shrink-0" />
                             <span className="truncate">{label}</span>

@@ -5,7 +5,8 @@ import { AnimatePresence, LayoutGroup, motion, useAnimate, useReducedMotion, typ
 import * as SelectPrimitive from "@radix-ui/react-select";
 import { CaretRight, CaretUpDown, Check, Trash } from "@phosphor-icons/react";
 import { cn } from "@/lib/utils";
-import { CHUNKY, FIELD, FIELD_FOCUS, FOCUS, MENU, SEGMENT, SEGMENT_ITEM, SEGMENT_OFF } from "./styles";
+import { CHUNKY, BTN_DANGER, BTN_DANGER_SM, FIELD, FIELD_FOCUS, FOCUS, MENU, SEGMENT, SEGMENT_ITEM, SEGMENT_OFF } from "./styles";
+import { Shimmer } from "./shimmer";
 import { COLLAPSIBLE_CLOSE, COLLAPSIBLE_OPEN, EASE_COLLAPSIBLE, SEGMENT_SPRING } from "./motion";
 import Glide from "./glide";
 import { SearchPicker, type SearchPickerGroup } from "./search-picker";
@@ -192,7 +193,7 @@ export function WSelect({
   const sentinel = "__none__";
   return (
     <SelectPrimitive.Root disabled={disabled} value={value === "" ? (options.some((o) => o.value === "") ? sentinel : "") : value} onValueChange={(v) => onChange(v === sentinel ? "" : v)}>
-      <SelectPrimitive.Trigger disabled={disabled} aria-label={ariaLabel} className={cn(TRIGGER, size === "sm" ? "h-7 px-2 text-w-xs" : "h-8", className)}>
+      <SelectPrimitive.Trigger disabled={disabled} aria-label={ariaLabel} className={cn(TRIGGER, size === "sm" ? "h-7 px-2 text-w-xs touch:h-9" : "h-8 touch:h-10", className)}>
         <span className={cn("flex min-w-0 items-center", size === "sm" ? "gap-1.5" : "gap-2")}>
           {icon && <span aria-hidden className="grid shrink-0 place-items-center text-w-muted">{icon}</span>}
           <span className="flex min-w-0 items-center truncate leading-none">
@@ -671,5 +672,115 @@ export function ProgressBar({
     <div {...aria} className={cn(BAR_TRACK, height, "w-full", className)}>
       <span className={cn(BAR_FILL, fill)} style={{ transform: `translateX(${(ratio - 1) * 100}%)` }} />
     </div>
+  );
+}
+
+export function HoldToDeleteButton({
+  onConfirm,
+  label = "Hold to delete",
+  holdingLabel = "Keep holding",
+  busyLabel = "Deleting",
+  busy = false,
+  disabled = false,
+  holdMs = 1500,
+  size = "md",
+  className,
+}: {
+  onConfirm: () => void;
+  label?: string;
+  holdingLabel?: string;
+  busyLabel?: string;
+  busy?: boolean;
+  disabled?: boolean;
+  holdMs?: number;
+  size?: "sm" | "md";
+  className?: string;
+}) {
+  const [holding, setHolding] = useState(false);
+  const timerRef = useRef<number | null>(null);
+  const firedRef = useRef(false);
+  const blocked = disabled || busy;
+
+  const cancel = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    setHolding(false);
+  }, []);
+
+  const start = useCallback(() => {
+    if (blocked || timerRef.current !== null) return;
+    firedRef.current = false;
+    setHolding(true);
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      firedRef.current = true;
+      setHolding(false);
+      onConfirm();
+    }, holdMs);
+  }, [blocked, holdMs, onConfirm]);
+
+  useEffect(() => {
+    if (blocked) cancel();
+  }, [blocked, cancel]);
+
+  useEffect(() => () => cancel(), [cancel]);
+
+  const iconSize = size === "sm" ? 13 : 14;
+  const text = busy ? <Shimmer>{busyLabel}</Shimmer> : holding ? holdingLabel : label;
+
+  return (
+    <button
+      type="button"
+      disabled={blocked}
+      aria-busy={busy}
+      aria-label={`${label}. Press and hold to confirm.`}
+      onPointerDown={(e) => {
+        if (e.button !== 0) return;
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+        start();
+      }}
+      onPointerUp={cancel}
+      onPointerCancel={cancel}
+      onLostPointerCapture={cancel}
+      onKeyDown={(e) => {
+        if ((e.key === " " || e.key === "Enter") && !e.repeat) {
+          e.preventDefault();
+          start();
+        }
+      }}
+      onKeyUp={(e) => {
+        if (e.key === " " || e.key === "Enter") {
+          e.preventDefault();
+          cancel();
+        }
+      }}
+      onBlur={cancel}
+      className={cn(
+        size === "sm" ? BTN_DANGER_SM : BTN_DANGER,
+        "relative overflow-hidden select-none touch-none",
+        holding && "translate-y-0.5 shadow-[inset_0_1px_0_var(--w-lift-pressed-highlight)]",
+        className,
+      )}
+    >
+      <span className="relative z-1 inline-flex items-center gap-1.5">
+        <Trash size={iconSize} weight="bold" aria-hidden />
+        <span>{text}</span>
+      </span>
+      <span
+        aria-hidden
+        style={{
+          clipPath: holding ? "inset(0 0% 0 0)" : "inset(0 100% 0 0)",
+          transitionProperty: "clip-path",
+          transitionDuration: holding ? `${holdMs}ms` : "180ms",
+          transitionTimingFunction: holding ? "linear" : "cubic-bezier(0.22, 1, 0.36, 1)",
+        }}
+        className="pointer-events-none absolute inset-0 z-2 inline-flex items-center justify-center gap-1.5 bg-w-danger font-semibold text-w-paper motion-reduce:transition-none"
+      >
+        <Trash size={iconSize} weight="bold" />
+        <span>{holdingLabel}</span>
+      </span>
+    </button>
   );
 }

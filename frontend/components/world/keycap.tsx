@@ -3,9 +3,9 @@ import { cn } from "@/lib/utils";
 export const COARSE_HIDE = "max-md:hidden! [@media(hover:none)]:hidden! pointer-coarse:hidden!";
 
 const TONES = {
-  paper: "border-w-line2 border-b-w-ink/50 bg-w-card text-w-text2",
-  scrim: "border-w-onscrim/25 border-b-w-onscrim/45 bg-w-onscrim/10 text-w-onscrim",
-  invert: "border-w-oninvert/20 border-b-w-oninvert/40 bg-w-oninvert/10 text-w-oninvert",
+  paper: "border-w-line2 bg-w-card text-w-text2 shadow-[0_1.5px_0_rgb(var(--w-line2)/0.9)]",
+  scrim: "border-w-onscrim/30 bg-w-onscrim/10 text-w-onscrim shadow-[0_1.5px_0_rgb(var(--w-onscrim)/0.35)]",
+  invert: "border-w-oninvert/25 bg-w-oninvert/10 text-w-oninvert shadow-[0_1.5px_0_rgb(var(--w-oninvert)/0.3)]",
 } as const;
 
 const SIZES = {
@@ -17,7 +17,7 @@ export function Keycap({ children, tone = "paper", size = "md", className }: { c
   return (
     <kbd
       className={cn(
-        "inline-grid shrink-0 place-items-center rounded-md border border-b-[3px] font-sans font-semibold not-italic leading-none tracking-normal",
+        "inline-grid shrink-0 place-items-center rounded-md border font-sans font-semibold not-italic leading-none tracking-normal",
         TONES[tone],
         SIZES[size],
         className,

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
-import { Bell, Globe, BellRinging, BookOpenText, CaretDown, ChatsTeardrop, ClockCounterClockwise, CrownSimple, FolderOpen, Keyboard, Lightning, Microphone, Newspaper, Notepad, Palette, Scroll, SquaresFour, TerminalWindow, UsersThree, X, type Icon } from "@phosphor-icons/react";
+import { Bell, Globe, BellRinging, BookOpenText, CaretDown, ChatsTeardrop, ClockCounterClockwise, CrownSimple, FolderOpen, Keyboard, Lightning, Microphone, Newspaper, Notepad, Palette, Scroll, SquaresFour, Storefront, TerminalWindow, Tray, UsersThree, X, type Icon } from "@phosphor-icons/react";
 import { cn } from "@/lib/utils";
 import type { Progress } from "@/lib/loka";
 import { PlayerAvatar, usePortrait, type Portrait } from "./channel-ui";
@@ -496,4 +496,4 @@ export function Toasts({
   );
 }
 
-export const SLOT_ICONS = { Quick: Lightning, Quests: Scroll, Agents: UsersThree, Chat: ChatsTeardrop, History: ClockCounterClockwise, Workshop: FolderOpen, Main: CrownSimple, Talk: Microphone, Lists: Notepad, Reports: BookOpenText, Terminal: TerminalWindow, Workspace: SquaresFour, Browser: Globe };
+export const SLOT_ICONS = { Inbox: Tray, Marketplace: Storefront, Quick: Lightning, Quests: Scroll, Agents: UsersThree, Chat: ChatsTeardrop, History: ClockCounterClockwise, Workshop: FolderOpen, Main: CrownSimple, Talk: Microphone, Lists: Notepad, Reports: BookOpenText, Terminal: TerminalWindow, Workspace: SquaresFour, Browser: Globe };

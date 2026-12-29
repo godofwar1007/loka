@@ -18,7 +18,7 @@ import { RelativeTime } from "../relative-time";
 import { ownsAgent, ScopeToggle, useEveryone } from "../scope";
 import { CLOSE_BTN, EmptyStage, EmptyState, WindowHeader } from "../settings-shell";
 import { StarterTeamCard, prefetchStarterPlan } from "../starter-team-ui";
-import { BAR_SEARCH, BTN_PRIMARY, BTN_SECONDARY, FOCUS, ITEM_CARD, PANEL, PILL_NEUTRAL, SECTION_TITLE, TAB, TAB_COUNT, TAB_LABEL, TAB_OFF, TAB_ON, VIEW_TABS, WINDOW } from "../styles";
+import { BAR_SEARCH, BTN_PRIMARY, BTN_SECONDARY, FOCUS, ICON_BTN_MD, ITEM_CARD, PANEL, PILL_NEUTRAL, SECTION_TITLE, TAB, TAB_COUNT, TAB_LABEL, TAB_OFF, TAB_ON, VIEW_TABS, WINDOW } from "../styles";
 import { TeamsView } from "../teams-ui";
 import { Shimmer, STATUS_LABEL, StatusMark } from "../work-ui";
 import { useEscape } from "./helpers";
@@ -284,8 +284,8 @@ export function Board({
                   {filteredAgents.length} of {agents.length}
                 </span>
               )}
-              <FilterField value={agentFilter} onChange={setAgentFilter} placeholder="Filter agents" className={BAR_SEARCH} />
               <ScopeToggle view="agents" others={othersAgents} labelClassName="sr-only @4xl:not-sr-only" />
+              <FilterField value={agentFilter} onChange={setAgentFilter} placeholder="Filter agents" className={BAR_SEARCH} />
             </>
           )}
           {showHeaderCreate && (
@@ -302,7 +302,7 @@ export function Board({
           )}
         </div>
       </div>
-      <div key={view} className="flex min-h-0 flex-1 animate-[fade-in_160ms_ease-out] flex-col motion-reduce:animate-none">
+      <div key={view} className="flex min-h-0 flex-1 flex-col motion-safe:animate-w-view-in">
         {view === "teams" ? (
           <TeamsView
             teams={effectiveTeams}
@@ -398,58 +398,59 @@ export function Board({
                           <span className="rounded-[0.25rem] bg-w-sand px-1.5 py-px text-w-3xs font-semibold tabular-nums text-w-text2">{group.agents.length}</span>
                         </h3>
                       )}
-                      <ul className="grid grid-cols-1 gap-2.5 @xl/agents:grid-cols-2 @4xl/agents:grid-cols-3 @7xl/agents:grid-cols-4">
+                      <ul className="grid grid-cols-1 gap-3 @lg/agents:grid-cols-2 @4xl/agents:grid-cols-3 @7xl/agents:grid-cols-4">
                         {group.agents.map((a) => {
                           const agentJobs = dedupeAgentJobs(a.jobs);
                           const agentSpend = a.cost_usd > 0 ? formatUsage(a.cost_usd, a.tokens, false) : "";
                           return (
                             <li key={`${group.key}:${a.id}`} className="flex">
-                              <button
-                                type="button"
-                                onClick={() => onOpen(a.id)}
-                                {...prefetchers.agentProps(a)}
-                                aria-label={`Message ${a.name}`}
-                                title={`Message ${a.name}`}
-                                className={cn(ITEM_CARD, FOCUS, "group flex w-full flex-col gap-2.5 p-3 text-left")}
-                              >
-                              <span className="flex items-center gap-2.5">
-                                <AgentFace agent={a} size="2.5rem" tall rounded="rounded-md" />
-                                <span className="min-w-0 flex-1">
-                                  <span className="flex items-center gap-1.5">
-                                    <span className="truncate text-w-sm font-semibold text-w-strong">{a.name}</span>
-                                    <StatusMark status={a.status} working={agentJobs.length > 0} size={12} />
-                                  </span>
-                                  <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-w-2xs text-w-muted">
-                                    <span className="shrink-0">{runtimeName(a.cli, a.model)}</span>
-                                    {agentSpend && <span className="min-w-0 truncate font-mono text-w-3xs tabular-nums">· {agentSpend}</span>}
-                                  </span>
-                                </span>
-                                <span aria-hidden className="inline-flex h-7 shrink-0 items-center gap-1.5 self-start rounded-md border border-w-line2 bg-w-paper px-2 text-w-xs font-semibold text-w-text2 transition-colors duration-150 group-hover:border-w-ink group-hover:bg-w-card group-hover:text-w-strong group-focus-visible:border-w-ink">
-                                  <ChatCircleDots size={14} weight="bold" />
-                                  Message
-                                </span>
-                              </span>
-                              <span className="block min-h-[2lh] text-w-xs leading-snug text-w-text2">
-                                {agentJobs.length > 0 && a.status === "idle" ? (
-                                  <Shimmer className="block line-clamp-2 font-medium wrap-break-word">
-                                    {TRADES.find((t) => t.id === tradeFor(a))?.verb}: {agentJobs[0].title ?? "a task"}
-                                    {agentJobs.length > 1 ? ` +${agentJobs.length - 1}` : ""}
-                                  </Shimmer>
-                                ) : (
-                                  <span className="line-clamp-2 wrap-break-word" title={a.status_detail ?? undefined}>
-                                    {STATUS_LABEL[a.status]}
-                                    {a.status_detail ? `: ${a.status_detail}` : ""}
-                                  </span>
+                              <article className="flex w-full flex-col gap-2 rounded-xl border border-w-line2 bg-w-card/85 p-3 text-left shadow-[0_1px_2px_rgb(var(--w-ink)/0.06)] transition-colors duration-150 hover:border-w-faint/60 hover:bg-w-card">
+                                <div className="flex items-center gap-2.5">
+                                  <AgentFace agent={a} size="2.25rem" tall rounded="rounded-lg" />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="truncate text-w-sm font-semibold text-w-strong">{a.name}</span>
+                                      <StatusMark status={a.status} working={agentJobs.length > 0} size={12} />
+                                    </div>
+                                    <p className="mt-0.5 truncate text-w-xs text-w-muted">{runtimeName(a.cli, a.model)}</p>
+                                  </div>
+                                </div>
+                                <div className="text-w-xs leading-snug text-w-text2">
+                                  {agentJobs.length > 0 && a.status === "idle" ? (
+                                    <Shimmer className="block line-clamp-2 font-medium wrap-break-word">
+                                      {TRADES.find((t) => t.id === tradeFor(a))?.verb}: {agentJobs[0].title ?? "a task"}
+                                      {agentJobs.length > 1 ? ` +${agentJobs.length - 1}` : ""}
+                                    </Shimmer>
+                                  ) : (
+                                    <p className="line-clamp-2 wrap-break-word">
+                                      {STATUS_LABEL[a.status]}
+                                      {a.status_detail ? `: ${a.status_detail}` : ""}
+                                    </p>
+                                  )}
+                                </div>
+                                {agentSpend && (
+                                  <p className="inline-flex w-fit max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-md bg-w-sand/55 px-2 py-0.5 font-mono text-w-3xs tabular-nums text-w-muted">
+                                    {agentSpend}
+                                  </p>
                                 )}
-                              </span>
-                              {a.tags?.length > 0 && (
-                                <span className="flex flex-wrap gap-1">
-                                  {a.tags.slice(0, 5).map((t) => (
-                                    <span key={t} className={PILL_NEUTRAL}>#{t}</span>
-                                  ))}
-                                </span>
-                              )}
-                              </button>
+                                <div className="mt-auto flex items-end justify-between gap-2 pt-0.5">
+                                  <div className="flex min-w-0 flex-1 flex-wrap gap-1">
+                                    {a.tags?.slice(0, 5).map((t) => (
+                                      <span key={t} className={PILL_NEUTRAL}>#{t}</span>
+                                    ))}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpen(a.id)}
+                                    {...prefetchers.agentProps(a)}
+                                    aria-label={`Message ${a.name}`}
+                                    title={`Message ${a.name}`}
+                                    className={cn(ICON_BTN_MD, "shrink-0")}
+                                  >
+                                    <ChatCircleDots size={15} weight="bold" />
+                                  </button>
+                                </div>
+                              </article>
                             </li>
                           );
                         })}

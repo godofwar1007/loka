@@ -43,6 +43,7 @@ export function FileTree({
   sessionKey,
   rootEntries,
   changes,
+  changesReady = true,
   active,
   refresh,
   expanded,
@@ -56,6 +57,7 @@ export function FileTree({
   sessionKey: string;
   rootEntries?: WbEntry[];
   changes: WbChange[];
+  changesReady?: boolean;
   active: string | null;
   refresh: { nonce: number; paths: string[] };
   expanded: string[];
@@ -297,7 +299,7 @@ export function FileTree({
         </button>
         <CollapsibleContent open={showChanges}>
           <ul className="mb-1">
-            {changes.length === 0 && <li className="px-4 py-1 text-w-xs text-w-term-dim">No changes against the base branch.</li>}
+            {changesReady && changes.length === 0 && <li className="px-4 py-1 text-w-xs text-w-term-dim">No changes against the base branch.</li>}
             {changes.map((change) => (
               <li key={change.path}>
                 <button

@@ -28,7 +28,7 @@ import { useMarkConversationRead } from "@/lib/use-mark-conversation-read";
 import { cn } from "@/lib/utils";
 import { useTabTitle } from "./tab-title";
 import { Shimmer, StatusMark } from "./work-ui";
-import { ChatSkeleton, ListSkeleton } from "./skeleton";
+import { ChatSkeleton, ListSkeleton, LoadingState, StateReveal } from "./skeleton";
 import {
   matchesQuery,
   worldApi,
@@ -47,6 +47,7 @@ import { MODAL_MOTION, SCRIM_MOTION } from "./motion";
 import Glide from "./glide";
 import { EntityPicker } from "./entity-picker";
 import { FilterField } from "./filter-field";
+import { ChatSearchDrawer, ChatSearchTrigger, useChatSearch } from "./chat-search";
 import { SpokenMark, VoiceField } from "./voice-ui";
 import { expectSpokenReply } from "./speech";
 import { useDraft, useDraftKeys } from "./drafts";
@@ -319,7 +320,7 @@ export function ChatPanel({
   initialAgent?: string | null;
   talkable?: WorldAgent[];
   mainId?: string | null;
-  renderAgent?: (agent: WorldAgent, nav: { back: () => void; open: (id: string) => void; foreground: ConversationForeground }) => ReactNode;
+  renderAgent?: (agent: WorldAgent, nav: { back: () => void; open: (id: string) => void; foreground: ConversationForeground; headerSearch?: ReactNode }) => ReactNode;
   onClose: () => void;
   onOpenAgent: (id: string) => void;
   onCreateAgent?: () => void;
@@ -339,6 +340,7 @@ export function ChatPanel({
   const [channels, setChannelState] = useState<ChannelSummary[]>(() => initialCachedChannels ?? []);
   const [people, setPeopleState] = useState<Person[]>(() => initialCachedPeople ?? []);
   const [channelsLoaded, setChannelsLoaded] = useState(() => initialCachedChannels !== undefined);
+  const [peopleLoaded, setPeopleLoaded] = useState(() => initialCachedPeople !== undefined);
   const [channelsFailed, setChannelsFailed] = useState(false);
   const setChannels = useCallback((list: ChannelSummary[]) => {
     queryClient.setQueryData<ChannelSummary[]>(qk.scoped(getWorldScopeTag()).channels(), list);
@@ -348,6 +350,7 @@ export function ChatPanel({
   const setPeople = useCallback((list: Person[]) => {
     queryClient.setQueryData<Person[]>(qk.scoped(getWorldScopeTag()).people(), list);
     setPeopleState(list);
+    setPeopleLoaded(true);
   }, [queryClient]);
   const [current, setCurrentChannel] = useState<string | null>(initialChannel ?? null);
   const [agentId, setAgentId] = useState<string | null>(initialChannel ? null : initialAgent);
@@ -504,7 +507,7 @@ export function ChatPanel({
   const listedChannel = current && !detail ? channels.find((channel) => channel.id === current) : undefined;
   const shown: (ChannelDetail & { peers?: string | null; peer_id?: string | null }) | null = detail
     ?? (listedChannel ? { id: listedChannel.id, name: listedChannel.name, topic: listedChannel.topic, kind: listedChannel.kind, members: [], peers: listedChannel.peers, peer_id: listedChannel.peer_id } : null);
-  const channelLoaded = readChannel === current || cachedChannel?.messages !== undefined;
+  const channelLoaded = readChannel === current || cachedChannel?.messages !== undefined || queryCachedMessages !== undefined;
   const focusedSnapshot = focusChannel && focusChannel.id === detail?.id ? focusChannel.message : undefined;
   const channelHead = useRef<HTMLElement>(null);
   const channelBody = useRef<HTMLDivElement>(null);
@@ -627,7 +630,7 @@ export function ChatPanel({
 
   useEffect(() => {
     loadChannels();
-    worldApi.people().then(setPeople).catch(() => {});
+    worldApi.people().then(setPeople).catch(() => setPeopleLoaded(true));
     return () => {
       channelLists.begin();
       if (channelListTimer.current !== null) window.clearTimeout(channelListTimer.current);
@@ -1257,11 +1260,12 @@ export function ChatPanel({
     const unread = !on ? agentUnread[a.id] ?? 0 : 0;
     const questJobs = dedupeAgentJobs(a.jobs);
     const working = questJobs.length > 0;
+    const showUnread = unread > 0 && !(on && (!listShown || !compact));
     const dot = a.status === "error" || a.status === "waiting" || working;
     const state = a.status === "error" ? "Needs a fix" : a.status === "waiting" ? "Needs you" : a.status === "thinking" ? "Thinking" : working ? `${questJobs.length > 1 ? `${questJobs.length} tasks` : "On a task"}` : "Free";
     return (
       <li key={a.id}>
-        <button type="button" onClick={() => selectAgent(a.id)} {...prefetchers.agentProps(a)} title={`${a.name}, ${state.toLowerCase()}`} data-chat-item data-current={on || undefined} data-unread={unread > 0 || undefined} className={cn(NAV_ITEM, on ? NAV_ON : NAV_OFF)}>
+        <button type="button" onClick={() => selectAgent(a.id)} {...prefetchers.agentProps(a)} title={`${a.name}, ${state.toLowerCase()}`} data-chat-item data-current={on || undefined} data-unread={showUnread || undefined} className={cn(NAV_ITEM, on ? NAV_ON : NAV_OFF)}>
           <span className="relative shrink-0">
             <AgentFace agent={a} size={22} />
             {dot && (
@@ -1270,12 +1274,12 @@ export function ChatPanel({
               </span>
             )}
           </span>
-          <span className={cn("min-w-0 flex-1 truncate", (a.status === "waiting" || unread > 0) && "font-semibold text-w-strong")}>
+          <span className={cn("min-w-0 flex-1 truncate", (a.status === "waiting" || showUnread) && "font-semibold text-w-strong")}>
             {a.status === "thinking" ? <Shimmer>{a.name}</Shimmer> : a.name}
           </span>
           {draftMark(`agent:${a.id}:talk`, on)}
           {a.id === mainId && <Star size={12} weight="fill" className="shrink-0 text-w-warn" aria-label="Main agent" />}
-          {unread > 0 ? (
+          {showUnread ? (
             <span className={UNREAD} aria-label={`${unread} unread`}>{unread > 99 ? "99+" : unread}</span>
           ) : a.status === "waiting" ? (
             <span className="shrink-0 text-w-3xs font-semibold text-w-alert">Needs you</span>
@@ -1340,6 +1344,11 @@ export function ChatPanel({
   const threadItem = (m: ChannelMessage): ThreadItem => channelThreadItem(m, agents, people, portraits, runners, canPost, meId, selectAgent, (p) => void dm(p));
   const dmTitle = (c: { id: string; peers?: string | null }) => formatDmTitle(c, detail, meId);
   const dmAvatarId = (c: { id: string; peers?: string | null; peer_id?: string | null }) => dmPeerId(c, detail, meId, people);
+  const chatSearch = useChatSearch();
+  const threadVisible = !listShown || !compact;
+  const searchInHeader = !compact;
+  const chatSearchBar = searchInHeader ? <ChatSearchTrigger search={chatSearch} /> : null;
+  const noSidebarMatches = Boolean(filter.trim()) && channelsOnly.length === 0 && teamChannels.length === 0 && shownAgents.length === 0 && dms.length === 0;
   useTabTitle(agentId ? undefined : current && detail && detail.id === current ? (detail.kind === "dm" ? dmTitle(detail) : `#${detail.name}`) : current ? undefined : null);
 
   const presenceKey = agentId
@@ -1390,7 +1399,7 @@ export function ChatPanel({
           }}
           style={listPane.style}
           className={cn(
-            "min-h-0 shrink-0 flex-col overflow-y-auto overflow-x-hidden border-r border-w-line px-2.5 pb-4 text-w-sm sm:[&>*:not(.absolute)]:min-w-55",
+            "min-h-0 shrink-0 flex-col overflow-y-auto overflow-x-hidden scrollbar-gutter-stable border-r border-w-line px-2.5 pb-4 text-w-sm sm:[&>*:not(.absolute)]:min-w-55",
             listMoving && "transition-[width,opacity,padding,visibility] duration-300 ease-w-drawer motion-reduce:transition-none",
             !compact && "sm:flex",
             !compact && (listHidden ? "sm:invisible sm:w-0! sm:border-r-0 sm:px-0 sm:opacity-0" : listPane.custom ? "sm:w-(--pane-w)" : "sm:w-60 xl:w-64"),
@@ -1401,20 +1410,30 @@ export function ChatPanel({
         >
           <Glide hover=".nav-off" className={NAV_PILL} />
           <div className={cn(SIDEBAR_BAR, "-mx-2.5 mb-1 px-2.5")}>
+            {searchInHeader && (
+              <span className="hidden min-w-0 flex-1 items-center gap-2 text-w-sm font-semibold text-w-strong sm:inline-flex">
+                <span className="truncate">Conversations</span>
+              </span>
+            )}
             <FilterField
               value={filter}
               onChange={setFilter}
               placeholder="Find a chat"
-              className="w-full"
+              shortcut={!searchInHeader}
+              className={cn("w-full", searchInHeader && "sm:hidden")}
               onEnter={() => asideRef.current?.querySelector<HTMLButtonElement>("button[data-chat-item]")?.click()}
               onArrowDown={() => asideRef.current?.querySelector<HTMLButtonElement>("button[data-chat-item]")?.focus()}
             />
           </div>
           {!channelsLoaded ? (
             <ListSkeleton rows={6} compact label="Loading chats" />
+          ) : noSidebarMatches ? (
+            <div className="px-1 pt-2">
+              <ListEmpty search>No conversations match &ldquo;{filter.trim()}&rdquo;.</ListEmpty>
+            </div>
           ) : (
           <div className="flex flex-col">
-          <ChatSection id="channels" unread={channelsOnly.reduce((n, c) => n + c.unread, 0)} title="Channels" count={channelsOnly.length} collapsed={folded("channels")} onToggle={toggleSection} action={
+          <ChatSection id="channels" unread={channelsOnly.reduce((n, c) => n + ((!agentId && current === c.id && threadVisible) ? 0 : c.unread), 0)} title="Channels" count={channelsOnly.length} collapsed={folded("channels")} onToggle={toggleSection} action={
             <button type="button" onClick={() => { onBeginNavigation?.(); setCreateError(null); setCreating(true); }} aria-label="New channel" title="New channel" className="grid h-6 w-6 place-items-center rounded-md border border-transparent text-w-muted transition-colors hover:border-w-line2 hover:bg-w-paper hover:text-w-strong touch:h-9 touch:w-9">
               <Plus size={13} weight="bold" />
             </button>
@@ -1425,18 +1444,22 @@ export function ChatPanel({
             </InlineError>
           )}
           <ul className="space-y-0.5">
-            {channelsOnly.map((c) => (
+            {channelsOnly.map((c) => {
+              const activeRow = !agentId && current === c.id;
+              const showUnread = c.unread > 0 && !(activeRow && threadVisible);
+              return (
               <li key={c.id}>
-                <button type="button" onClick={() => onNavigate ? onNavigate({ kind: "channel", id: c.id, loaded: true }) : setCurrent(c.id)} {...prefetchers.channelProps(c.id)} data-chat-item data-current={(!agentId && current === c.id) || undefined} data-unread={c.unread > 0 || undefined} className={cn(NAV_ITEM, !agentId && current === c.id ? NAV_ON : NAV_OFF)}>
+                <button type="button" onClick={() => onNavigate ? onNavigate({ kind: "channel", id: c.id, loaded: true }) : setCurrent(c.id)} {...prefetchers.channelProps(c.id)} data-chat-item data-current={activeRow || undefined} data-unread={showUnread || undefined} className={cn(NAV_ITEM, activeRow ? NAV_ON : NAV_OFF)}>
                   <span className="grid h-5.5 w-5.5 shrink-0 place-items-center text-w-muted">
                     <Hash size={15} weight="bold" />
                   </span>
-                  <span className={cn("min-w-0 flex-1 truncate", c.unread > 0 && "font-semibold text-w-strong")}>{c.name}</span>
-                  {draftMark(`channel:${c.id}`, !agentId && current === c.id)}
-                  {c.unread > 0 && <span className={UNREAD}>{c.unread}</span>}
+                  <span className={cn("min-w-0 flex-1 truncate", showUnread && "font-semibold text-w-strong")}>{c.name}</span>
+                  {draftMark(`channel:${c.id}`, activeRow)}
+                  {showUnread && <span className={UNREAD}>{c.unread}</span>}
                 </button>
               </li>
-            ))}
+              );
+            })}
           </ul>
           {channelsOnly.length === 0 && !creating && !channelsFailed && (
             <ListEmpty search={!!filter} className="mt-1">
@@ -1445,20 +1468,24 @@ export function ChatPanel({
           )}
           </ChatSection>
           {teamChannels.length > 0 && (
-            <ChatSection id="teams" unread={teamChannels.reduce((n, c) => n + c.unread, 0)} title="Teams" count={teamChannels.length} collapsed={folded("teams")} onToggle={toggleSection}>
+            <ChatSection id="teams" unread={teamChannels.reduce((n, c) => n + ((!agentId && current === c.id && threadVisible) ? 0 : c.unread), 0)} title="Teams" count={teamChannels.length} collapsed={folded("teams")} onToggle={toggleSection}>
             <ul className="space-y-0.5">
-              {teamChannels.map((c) => (
+              {teamChannels.map((c) => {
+                const activeRow = !agentId && current === c.id;
+                const showUnread = c.unread > 0 && !(activeRow && threadVisible);
+                return (
                 <li key={c.id}>
-                  <button type="button" onClick={() => onNavigate ? onNavigate({ kind: "channel", id: c.id, loaded: true }) : setCurrent(c.id)} {...prefetchers.channelProps(c.id)} data-chat-item data-current={(!agentId && current === c.id) || undefined} data-unread={c.unread > 0 || undefined} className={cn(NAV_ITEM, !agentId && current === c.id ? NAV_ON : NAV_OFF)}>
+                  <button type="button" onClick={() => onNavigate ? onNavigate({ kind: "channel", id: c.id, loaded: true }) : setCurrent(c.id)} {...prefetchers.channelProps(c.id)} data-chat-item data-current={activeRow || undefined} data-unread={showUnread || undefined} className={cn(NAV_ITEM, activeRow ? NAV_ON : NAV_OFF)}>
                     <span className="grid h-5.5 w-5.5 shrink-0 place-items-center text-w-muted">
                       <UsersThree size={15} weight="bold" />
                     </span>
-                    <span className={cn("min-w-0 flex-1 truncate", c.unread > 0 && "font-semibold text-w-strong")}>{c.name}</span>
-                    {draftMark(`channel:${c.id}`, !agentId && current === c.id)}
-                    {c.unread > 0 && <span className={UNREAD}>{c.unread}</span>}
+                    <span className={cn("min-w-0 flex-1 truncate", showUnread && "font-semibold text-w-strong")}>{c.name}</span>
+                    {draftMark(`channel:${c.id}`, activeRow)}
+                    {showUnread && <span className={UNREAD}>{c.unread}</span>}
                   </button>
                 </li>
-              ))}
+                );
+              })}
             </ul>
             </ChatSection>
           )}
@@ -1466,7 +1493,7 @@ export function ChatPanel({
             <ChatSection
               id="agents"
               title="Agents"
-              unread={shownAgents.reduce((n, a) => n + (agentUnread[a.id] ?? 0), 0)}
+              unread={shownAgents.reduce((n, a) => n + ((agentId === a.id && threadVisible) ? 0 : (agentUnread[a.id] ?? 0)), 0)}
               count={shownAgents.length}
               collapsed={folded("agents")}
               onToggle={toggleSection}
@@ -1488,7 +1515,9 @@ export function ChatPanel({
               }
             >
               {shownAgents.length === 0 ? (
-                <ListEmpty className="mt-1">No agents yet. Tap + to create one.</ListEmpty>
+                <ListEmpty search={!!filter} className="mt-1">
+                  {filter ? "No agents match." : "No agents yet. Tap + to create one."}
+                </ListEmpty>
               ) : (
                 <>
                   <ul className="mb-2 space-y-0.5">{ownAgents.map(agentRow)}</ul>
@@ -1521,10 +1550,11 @@ export function ChatPanel({
         )}
         </div>
 
-        <section className={cn("@container/thread min-w-0 flex-1 flex-col", listShown ? cn("hidden", !compact && "sm:flex") : "flex")}>
+        <section className={cn("@container/thread relative min-w-0 flex-1 flex-row overflow-hidden", listShown ? cn("hidden", !compact && "sm:flex") : "flex")}>
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           {selectedAgent && renderAgent ? (
             <div key={selectedAgent.id} className="flex min-h-0 flex-1 flex-col">
-              {renderAgent(selectedAgent, { back: backToChats, open: selectAgent, foreground: conversationForeground })}
+              {renderAgent(selectedAgent, { back: backToChats, open: selectAgent, foreground: conversationForeground, headerSearch: chatSearchBar })}
             </div>
           ) : shown ? (
             <>
@@ -1543,10 +1573,9 @@ export function ChatPanel({
                 )}
                 <div className="flex min-w-0 flex-1 items-center gap-2">
                   <h2
-                    key={shown.id}
                     title={shown.kind === "dm" ? dmTitle(shown) : shown.name}
                     className={cn(
-                      "min-w-0 truncate motion-safe:animate-w-title text-w-sm font-semibold leading-none text-w-strong @sm/thread:text-w-base",
+                      "min-w-0 truncate text-w-sm font-semibold leading-none text-w-strong @sm/thread:text-w-base",
                       shown.topic && "@md/thread:max-w-[50%] @md/thread:shrink-0",
                     )}
                   >
@@ -1635,7 +1664,7 @@ export function ChatPanel({
                             type="button"
                             aria-label={`Show all ${shown.members.length} ${shown.members.length === 1 ? "member" : "members"}`}
                             className={cn(
-                              "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-w-line2 bg-w-field/85 px-1.5 touch:h-10 touch:px-2.5 text-w-xs font-semibold tabular-nums text-w-text2 transition-colors hover:border-w-ink/50 hover:bg-w-sand hover:text-w-strong @lg/thread:hidden",
+                              "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-w-line2 bg-w-field/85 px-2 touch:h-10 touch:px-2.5 text-w-xs font-semibold tabular-nums text-w-text2 transition-colors hover:border-w-ink/50 hover:bg-w-sand hover:text-w-strong @lg/thread:hidden",
                               FOCUS,
                               "focus-visible:ring-offset-0",
                             )}
@@ -1660,6 +1689,7 @@ export function ChatPanel({
                   )}
                   {shown.kind === "channel" && (
                     <EntityPicker
+                      size="md"
                       ariaLabel="Add to channel"
                       disabled={!!adding || !detail}
                       emptyMessage="Everyone is already in this channel."
@@ -1672,10 +1702,12 @@ export function ChatPanel({
                         .map((person) => ({ value: `user:${person.id}`, person, label: personName(person) }))}
                     />
                   )}
+                  {chatSearchBar}
                 </div>
               </header>
-              <div className="relative flex min-h-0 flex-1 flex-col">
-                <div ref={channelBody} className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-5 pt-4 *:first:mt-auto">
+              <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+                <div className="relative flex min-h-0 flex-1 flex-col">
+                  <div ref={channelBody} className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-5 pt-4 *:first:mt-auto">
                   {!channelLoaded && visibleMessages.length === 0 && <ChatSkeleton rows={4} label="Loading the conversation" />}
                   {visibleMessages.length === 0 && !sending.some((item) => item.targetKey === current) && channelLoaded && (
                   <ChatStart
@@ -1886,8 +1918,9 @@ export function ChatPanel({
                   />
                 </div>
               )}
+              </div>
             </>
-          ) : current || agentId ? (
+          ) : !channelsLoaded || current || agentId ? (
             <div className="flex-1 overflow-hidden">
               <ChatSkeleton rows={4} label="Loading the conversation" />
             </div>
@@ -1906,6 +1939,15 @@ export function ChatPanel({
               />
             </EmptyStage>
           )}
+          </div>
+          <ChatSearchDrawer
+            search={chatSearch}
+            channels={channels}
+            agents={agents}
+            people={people}
+            onSelectChannel={(id) => (onNavigate ? onNavigate({ kind: "channel", id, loaded: true }) : setCurrent(id))}
+            onSelectAgent={selectAgent}
+          />
         </section>
         {openThread !== null && current && detail && !compact && <PaneResizer pane={threadPane} edge="left" label="Resize the thread" className="hidden @4xl/chat:block" onCollapse={closeThread} />}
         <AnimatePresence initial={false}>
@@ -2112,7 +2154,10 @@ export function ChatPanel({
                       </div>
                     )}
                     <div className="min-h-0 flex-1 overflow-y-auto p-3">
-                      {otherPeople.length === 0 ? (
+                      <StateReveal stateKey={!peopleLoaded ? "loading" : otherPeople.length === 0 ? "empty" : matchingPeople.length === 0 ? "no-match" : "ready"}>
+                      {!peopleLoaded ? (
+                        <LoadingState label="Loading teammates" rows={3} />
+                      ) : otherPeople.length === 0 ? (
                         <EmptyState
                           icon={UsersThree}
                           title="No teammates to message yet"
@@ -2147,6 +2192,7 @@ export function ChatPanel({
                           ))}
                         </ul>
                       )}
+                      </StateReveal>
                     </div>
                   </motion.div>
                 </motion.div>

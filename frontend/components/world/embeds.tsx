@@ -36,7 +36,7 @@ import { ExternalLink } from "./external-link";
 import { EMBED_ARROW_CLASS, EMBED_CARD_CLASS, plainReportExcerpt, ReportEmbedContent } from "./report-embed-content";
 import { milestoneProgress } from "./milestones-ui";
 import { companionSourceProps, companionWebSource, type CompanionSource } from "./companion-source";
-import { BTN_SECONDARY_SM, MEDIA_FRAME_INTERACTIVE, PILL_NEUTRAL } from "./styles";
+import { BTN_SECONDARY_SM, MEDIA_FRAME_INTERACTIVE, PILL_DANGER, PILL_INFO, PILL_NEUTRAL, PILL_OK, PILL_WARN } from "./styles";
 import { parseLinkSite, PlainSiteCard, PREVIEW_CARD_SURFACE, RichLinkCard, type LinkDetail } from "./link-preview-card";
 import { ConnectionMark, deviceConnection } from "./connection-mark";
 import { quoteProps } from "./quote";
@@ -487,12 +487,20 @@ function TodoEmbed({ refId, label, card }: { refId: string; label?: string; card
 function QuestBadge({ quest, progress }: { quest: TaskBrief; progress?: string | null }) {
   const stage = questStage(quest);
   const text = QUEST_STAGE_LABEL[stage];
-  const color = stage === "needs_you" ? "text-w-alert" : stage === "stuck" ? "text-w-danger" : stage === "done" ? "text-w-ok" : stage === "working" ? "text-w-link" : stage === "in_review" ? "text-w-warn" : undefined;
+  const pill =
+    stage === "needs_you" || stage === "in_review"
+      ? PILL_WARN
+      : stage === "stuck"
+        ? PILL_DANGER
+        : stage === "done"
+          ? PILL_OK
+          : stage === "working"
+            ? PILL_INFO
+            : PILL_NEUTRAL;
   return (
     <span className="flex min-w-0 flex-1 items-center gap-1.5">
       <span className="shrink-0">Task</span>
-      <span aria-hidden className="text-w-faint">·</span>
-      <span className={cn("shrink-0", color)}>
+      <span className={cn(pill, "shrink-0")}>
         {stage === "working" ? <Shimmer>{text}</Shimmer> : text}
       </span>
       {quest.repo && (

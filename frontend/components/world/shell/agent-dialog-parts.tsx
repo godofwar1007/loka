@@ -48,12 +48,13 @@ import { HIGHLIGHT, LinkButton } from "../message-links";
 import { MessageAuthor, MessageRow } from "../message-row";
 import { draftsFrom, MilestoneDraftEditor, MilestoneList, milestoneProgress } from "../milestones-ui";
 import { OmpModelsSection } from "../omp-models";
-import { AssigneeBadge, assigneeName, paceLabel, SelectionBar, StatusIcon, statusLabel, useQuestControls, type QuestViewer } from "../quest-ui";
+import { AssigneeBadge, assigneeName, paceLabel, SelectionBar, StatusBadge, StatusIcon, statusLabel, statusTone, useQuestControls, type QuestViewer } from "../quest-ui";
 import { runCommandFor, useRunCommand } from "../run-command";
 import { CliPicker, ModelPicker, cliModelsFor, useAgentEfforts, useOmpAgentModels } from "../runtime-controls";
+import { LoadingState, StateReveal } from "../skeleton";
 import { Disclose, EmptyState, InfoNote, SettingsGroup } from "../settings-shell";
 import { speech, voiceFor, VOICES } from "../speech";
-import { BTN_PRIMARY, BTN_SECONDARY, CHUNKY, FOCUS, INPUT, NAV_GLIDE, NAV_OFF, NAV_ON, NAV_PILL, SIDEBAR } from "../styles";
+import { BTN_PRIMARY, BTN_SECONDARY, CHUNKY, FOCUS, INPUT, NAV_GLIDE, NAV_OFF, NAV_ON, NAV_PILL, PILL_WARN, SIDEBAR } from "../styles";
 import { ThreadPanel, type ThreadItem } from "../thread-panel";
 import type { Accessory, Trade } from "../types";
 import { VoiceField } from "../voice-ui";
@@ -849,6 +850,7 @@ export function AgentSettingsPanel({
 export function AgentQuestList({
   active,
   tasks,
+  loading = false,
   setTasks,
   agents,
   viewer,
@@ -858,6 +860,7 @@ export function AgentQuestList({
 }: {
   active: boolean;
   tasks: TaskBrief[];
+  loading?: boolean;
   setTasks: (update: (prev: TaskBrief[]) => TaskBrief[]) => void;
   agents: WorldAgent[];
   viewer: QuestViewer | null;
@@ -868,6 +871,10 @@ export function AgentQuestList({
   const order = useMemo(() => tasks.map((t) => t.id), [tasks]);
   const q = useQuestControls({ active, tasks, setTasks, agents, viewer, order });
   return (
+    <StateReveal stateKey={loading ? "loading" : tasks.length === 0 ? "empty" : "ready"}>
+      {loading ? (
+        <LoadingState label="Loading tasks" rows={3} />
+      ) : (
     <div className="relative">
       <ul className="space-y-2">
         {tasks.length === 0 && (
@@ -911,14 +918,14 @@ export function AgentQuestList({
                     }}
                     title={canEdit ? `${statusLabel(t.status)}. Change status (S)` : statusLabel(t.status)}
                     aria-label={`Status: ${statusLabel(t.status)}`}
-                    className="flex items-center gap-1 rounded-md border border-w-line2 bg-w-field/70 px-1.5 py-0.5 text-w-2xs font-semibold text-w-text2 transition-colors enabled:hover:border-w-ink disabled:cursor-default"
+                    className={cn(statusTone(t.status), "shrink-0 transition-colors enabled:hover:border-w-ink disabled:cursor-default")}
                   >
                     <StatusIcon status={t.status} size={11} />
                     {statusLabel(t.status)}
                   </button>
                   <span className="min-w-0 flex-1 font-medium">{t.title}</span>
                   {questNeedsYou(t) ? (
-                    <span className="rounded-md bg-w-warn/20 px-1.5 py-0.5 text-w-2xs font-semibold text-w-warn" title="This task is waiting for you">Needs you</span>
+                    <StatusBadge status="review" label="Needs you" size={11} title="This task is waiting for you" />
                   ) : t.plan_first && t.status !== "done" ? (
                     <span className="text-w-2xs text-w-muted">Plan first</span>
                   ) : null}
@@ -974,6 +981,8 @@ export function AgentQuestList({
       />
       {q.overlay}
     </div>
+      )}
+    </StateReveal>
   );
 }
 
@@ -984,6 +993,7 @@ export function AgentWorkTab({
   setBusy,
   setError,
   tasks,
+  tasksLoading = false,
   setTasks,
   agents,
   viewer,
@@ -997,6 +1007,7 @@ export function AgentWorkTab({
   setBusy: (busy: boolean) => void;
   setError: (error: string | null) => void;
   tasks: TaskBrief[];
+  tasksLoading?: boolean;
   setTasks: (update: (prev: TaskBrief[]) => TaskBrief[]) => void;
   agents: WorldAgent[];
   viewer: QuestViewer | null;
@@ -1097,6 +1108,7 @@ export function AgentWorkTab({
       <AgentQuestList
         active={active}
         tasks={tasks}
+        loading={tasksLoading}
         setTasks={setTasks}
         agents={agents}
         viewer={viewer}

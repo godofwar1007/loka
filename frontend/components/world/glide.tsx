@@ -5,6 +5,23 @@ import { cn } from "@/lib/utils";
 
 const WATCHED = ["data-selected", "data-highlighted", "aria-selected", "aria-current", "data-state"];
 
+function boxLayoutRect(el: HTMLElement, box: HTMLElement): { x: number; y: number; width: number; height: number } | null {
+  let x = el.offsetLeft;
+  let y = el.offsetTop;
+  let parent = el.offsetParent as HTMLElement | null;
+  while (parent && parent !== box) {
+    x += parent.offsetLeft + parent.clientLeft;
+    y += parent.offsetTop + parent.clientTop;
+    parent = parent.offsetParent as HTMLElement | null;
+  }
+  if (parent !== box) return null;
+  for (let cur = el.parentElement; cur && cur !== box; cur = cur.parentElement) {
+    x -= cur.scrollLeft;
+    y -= cur.scrollTop;
+  }
+  return { x, y, width: el.offsetWidth, height: el.offsetHeight };
+}
+
 export default function Glide({ target, hover, className, marker }: { target?: string; hover?: string; className?: string; marker?: string }) {
   const ref = useRef<HTMLSpanElement>(null);
 
@@ -14,26 +31,46 @@ export default function Glide({ target, hover, className, marker }: { target?: s
     if (!pill || !box) return;
     let shown = false;
     let hovered: HTMLElement | null = null;
+    let observed: HTMLElement | null = null;
     let raf = 0;
 
     const place = () => {
       raf = 0;
       const el = hovered ?? (target ? box.querySelector<HTMLElement>(target) : null);
+      if (el !== observed) {
+        if (observed) resize.unobserve(observed);
+        observed = el;
+        if (observed) resize.observe(observed);
+      }
       if (!el || !el.isConnected || el.offsetParent === null) {
         pill.style.opacity = "0";
         shown = false;
         return;
       }
-      const b = box.getBoundingClientRect();
-      const r = el.getBoundingClientRect();
-      const sx = box.offsetWidth ? b.width / box.offsetWidth : 1;
-      const sy = box.offsetHeight ? b.height / box.offsetHeight : 1;
-      const x = (r.left - b.left) / (sx || 1) + box.scrollLeft - box.clientLeft;
-      const y = (r.top - b.top) / (sy || 1) + box.scrollTop - box.clientTop;
+      const layout = boxLayoutRect(el, box);
+      let x: number;
+      let y: number;
+      let width: number;
+      let height: number;
+      if (layout) {
+        x = layout.x;
+        y = layout.y;
+        width = layout.width;
+        height = layout.height;
+      } else {
+        const b = box.getBoundingClientRect();
+        const r = el.getBoundingClientRect();
+        const sx = box.offsetWidth ? b.width / box.offsetWidth : 1;
+        const sy = box.offsetHeight ? b.height / box.offsetHeight : 1;
+        x = (r.left - b.left) / (sx || 1) + box.scrollLeft - box.clientLeft;
+        y = (r.top - b.top) / (sy || 1) + box.scrollTop - box.clientTop;
+        width = r.width / (sx || 1);
+        height = r.height / (sy || 1);
+      }
       if (!shown) pill.style.transition = "opacity 150ms ease";
       pill.style.transform = `translate3d(${x}px, ${y}px, 0)`;
-      pill.style.width = `${r.width / (sx || 1)}px`;
-      pill.style.height = `${r.height / (sy || 1)}px`;
+      pill.style.width = `${width}px`;
+      pill.style.height = `${height}px`;
       if (!shown) {
         void pill.offsetWidth;
         pill.style.transition = "";

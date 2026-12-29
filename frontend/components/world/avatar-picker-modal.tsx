@@ -23,7 +23,7 @@ import type { Me } from "./hud";
 import { EASE_SMOOTH, MODAL_MOTION, POPOVER_MOTION, SCRIM_MOTION, SEGMENT_SPRING, SWAP_MOTION } from "./motion";
 import { CloseButton } from "./settings-shell";
 import { Shimmer } from "./shimmer";
-import { BTN_DANGER_GHOST, BTN_PRIMARY, BTN_SECONDARY, BTN_SECONDARY_SM, FOCUS, MODAL, PIXEL, SCRIM, SEGMENT, SEGMENT_ITEM, SEGMENT_OFF, SEGMENT_ON } from "./styles";
+import { BTN_DANGER_GHOST, BTN_PRIMARY, BTN_SECONDARY, BTN_SECONDARY_SM, FOCUS, MODAL, SCRIM, SEGMENT, SEGMENT_ITEM, SEGMENT_OFF, SEGMENT_ON } from "./styles";
 
 type TabMode = "presets" | "upload";
 
@@ -194,7 +194,7 @@ export function AvatarPickerModal({
                     <UserCircle size={18} weight="duotone" />
                   </span>
                   <div className="min-w-0">
-                    <h2 id={titleId} className={cn(PIXEL, "truncate text-w-lg leading-tight text-w-strong")}>
+                    <h2 id={titleId} className="truncate text-w-lg font-semibold leading-tight text-w-strong">
                       Profile picture
                     </h2>
                     <p className="truncate text-w-xs text-w-muted">Pick a character or upload a picture.</p>

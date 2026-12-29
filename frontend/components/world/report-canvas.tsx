@@ -75,9 +75,10 @@ import { Lightbox } from "./media-view";
 import { UiCard } from "./lazy";
 import { MAIN_TARGET, sendQuote } from "./quote";
 import { openInTerminal, RunCommandContext, useRunCommand, type RunCommand } from "./run-command";
-import { BTN_PRIMARY, BTN_SECONDARY_SM, BTN_GHOST, BTN_DANGER_GHOST, BTN_SM, EASE, FOCUS, LIFT, MEDIA_FRAME, VIEW_BAR } from "./styles";
+import { BTN_PRIMARY, BTN_SECONDARY_SM, BTN_GHOST, BTN_DANGER_GHOST, BTN_SM, EASE, FOCUS, LIFT, MEDIA_FRAME, MENU, VIEW_BAR } from "./styles";
 import { TOAST_CARD, TOAST_INNER, TOAST_TILE } from "./toast-kit";
 import { BOTTOM_TOAST_MOTION, NOTICE_MOTION, POPOVER_MOTION } from "./motion";
+import Glide from "./glide";
 import { useCopy } from "@/lib/copy";
 import { commitMarkDelete, commitMarkDeleteOnExit, hideMarkDeletes, MARK_UNDO_MS, planMarkDelete, pruneMarkDeletes, settleMarkDelete, type MarkDelete, type MarkDeleteApi } from "@/lib/canvas-marks";
 import { takeEscape } from "@/lib/escape";
@@ -1665,32 +1666,37 @@ function Board({ detail, agents, meId, handles, focus, known, onWiki, onOpenAgen
             {tool === "pin" ? "Click an item or empty space to pin a mark" : "Click anywhere to place a note"}
           </p>
         )}
-        {chosen.length > 0 && !arrowFrom && (
-          <SelectionBar count={chosen.length} agents={agents} actions={guide} channelHint={inWorkspace && workspaceChannel ? "in the open channel" : null} />
-        )}
+        <AnimatePresence>
+          {chosen.length > 0 && !arrowFrom && (
+            <SelectionBar key="selection-bar" count={chosen.length} agents={agents} actions={guide} channelHint={inWorkspace && workspaceChannel ? "in the open channel" : null} />
+          )}
+        </AnimatePresence>
 
         <div role="toolbar" aria-label="Workspace tools" className={cn("absolute bottom-3 left-3 z-20 flex max-w-[calc(100%-1.5rem)] items-center gap-0.5 rounded-lg bg-w-paper p-0.5 @3xl/board:left-1/2 @3xl/board:-translate-x-1/2", LIFT)}>
-          {keyTools.map((t) => (
-            <ClusterButton key={t.tool} icon={t.icon} label={t.tool === "sticky" ? "Note" : t.tool === "pin" ? "Pin" : t.label} hint={t.key} active={t.tool === tool} showLabel onClick={() => pick(t.tool)} />
-          ))}
-          {advancedTools.length > 0 && (
-            <div ref={toolBox} className="relative" onKeyDown={(event) => { if (event.key === "Escape") setToolsOpen(false); }}>
-              <ClusterButton icon={DotsThree} label="More tools" active={toolsOpen || advancedTools.some((item) => item.tool === tool)} expanded={toolsOpen} onClick={() => setToolsOpen((open) => !open)} />
-              <AnimatePresence>
-                {toolsOpen && (
-                  <motion.div {...POPOVER_MOTION} className={cn("absolute bottom-full left-0 mb-2 w-56 space-y-0.5 rounded-lg bg-w-paper p-1", LIFT)}>
-                    {advancedTools.map((item) => (
-                      <button key={item.tool} type="button" onClick={() => { setToolsOpen(false); pick(item.tool); }} className={cn("flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-w-sm font-medium hover:bg-w-sand", FOCUS, item.tool === tool && "bg-w-invert text-w-oninvert")}>
-                        <item.icon size={15} weight={item.tool === tool ? "fill" : "bold"} />
-                        <span className="min-w-0 flex-1 truncate">{item.label}</span>
-                        <Keycap>{item.key}</Keycap>
-                      </button>
-                    ))}
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
-          )}
+          <div className="relative flex items-center gap-0.5">
+            <Glide target='[data-canvas-tool][aria-pressed="true"]' className="rounded-md bg-w-invert duration-200 ease-w-out" />
+            {keyTools.map((t) => (
+              <ClusterButton key={t.tool} icon={t.icon} label={t.tool === "sticky" ? "Note" : t.tool === "pin" ? "Pin" : t.label} hint={t.key} active={t.tool === tool} glided onClick={() => pick(t.tool)} />
+            ))}
+            {advancedTools.length > 0 && (
+              <div ref={toolBox} className="relative" onKeyDown={(event) => { if (event.key === "Escape") setToolsOpen(false); }}>
+                <ClusterButton icon={DotsThree} label="More tools" active={toolsOpen || advancedTools.some((item) => item.tool === tool)} expanded={toolsOpen} glided onClick={() => setToolsOpen((open) => !open)} />
+                <AnimatePresence>
+                  {toolsOpen && (
+                    <motion.div {...POPOVER_MOTION} className={cn(MENU, "absolute bottom-full left-0 mb-2 w-56 space-y-0.5")}>
+                      {advancedTools.map((item) => (
+                        <button key={item.tool} type="button" onClick={() => { setToolsOpen(false); pick(item.tool); }} className={cn("flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-w-sm font-medium transition-colors duration-150 hover:bg-w-sand", FOCUS, item.tool === tool && "bg-w-invert text-w-oninvert")}>
+                          <item.icon size={15} weight={item.tool === tool ? "fill" : "bold"} />
+                          <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                          <Keycap>{item.key}</Keycap>
+                        </button>
+                      ))}
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+            )}
+          </div>
           {canEdit && (
             <>
               <span aria-hidden className="mx-0.5 h-5 w-0.5 rounded-sm bg-w-line2" />
@@ -1701,12 +1707,12 @@ function Board({ detail, agents, meId, handles, focus, known, onWiki, onOpenAgen
           <input ref={fileInput} type="file" accept="image/*,video/mp4,video/webm,video/quicktime,.glb,model/gltf-binary" multiple hidden onChange={(e) => void addFiles(e.target.files)} />
         </div>
 
-        <div className={cn("absolute bottom-16 right-3 z-20 flex items-center gap-0.5 rounded-lg bg-w-paper p-0.5 @3xl/board:bottom-3", LIFT)}>
+        <div className={cn("absolute bottom-16 right-3 z-20 flex items-center gap-0.5 rounded-lg bg-w-paper p-0.5 @xl/board:bottom-3", LIFT)}>
           <ClusterButton icon={MapTrifold} label={minimap ? "Hide minimap" : "Show minimap"} active={minimap} onClick={() => setMinimap((v) => !v)} />
           <ClusterButton icon={Minus} label="Zoom out" onClick={() => void flow.zoomOut({ duration: reduced() ? 0 : 180 })} />
           <ZoomPercent />
           <ClusterButton icon={Plus} label="Zoom in" onClick={() => void flow.zoomIn({ duration: reduced() ? 0 : 180 })} />
-          <ClusterButton icon={CornersOut} label="Fit" showLabel onClick={fit} />
+          <ClusterButton icon={CornersOut} label="Fit to view" onClick={fit} />
         </div>
       </div>
       </EmbedStage>
@@ -1764,7 +1770,11 @@ function ThingPicker({ onPick, onClose }: { onPick: (targets: string[]) => void;
         <input
           autoFocus
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setFound(null);
+            setFailed(false);
+          }}
           onKeyDown={(e) => {
             if (e.key === "Escape") {
               e.preventDefault();
@@ -1831,7 +1841,8 @@ function SelectionBar({ count, agents, actions, channelHint }: { count: number; 
   const close = () => setOpen(null);
   const row = cn("flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-w-sm hover:bg-w-sand", EASE, FOCUS);
   return (
-    <div
+    <motion.div
+      {...POPOVER_MOTION}
       role="toolbar"
       aria-label="Selected items"
       onKeyDown={(e) => {
@@ -1894,24 +1905,28 @@ function SelectionBar({ count, agents, actions, channelHint }: { count: number; 
           </motion.div>
         )}
       </AnimatePresence>
-    </div>
+    </motion.div>
   );
 }
 
-function ClusterButton({ icon: Icon, label, hint, active, disabled, expanded, showLabel = false, onClick }: { icon: PhosphorIcon; label: string; hint?: string; active?: boolean; disabled?: boolean; expanded?: boolean; showLabel?: boolean; onClick: () => void }) {
+function ClusterButton({ icon: Icon, label, hint, active, disabled, expanded, glided = false, onClick }: { icon: PhosphorIcon; label: string; hint?: string; active?: boolean; disabled?: boolean; expanded?: boolean; glided?: boolean; onClick: () => void }) {
   return (
     <button
       type="button"
       disabled={disabled}
       onClick={onClick}
+      data-canvas-tool={glided ? "" : undefined}
       aria-label={label}
       aria-pressed={active}
       aria-expanded={expanded}
       title={hint ? `${label} (${hint})` : label}
-      className={cn("flex h-8 items-center justify-center gap-1.5 rounded-md px-2 transition-opacity duration-150 disabled:pointer-events-none disabled:opacity-35", !showLabel && "w-8 px-0!", FOCUS, active ? "bg-w-invert text-w-oninvert" : "text-w-text2 hover:bg-w-sand hover:text-w-strong")}
+      className={cn(
+        "relative z-1 grid h-8 w-8 place-items-center rounded-md transition-[background-color,color,opacity,transform] duration-150 ease-w-press active:scale-[0.94] disabled:pointer-events-none disabled:opacity-35 motion-reduce:transform-none",
+        FOCUS,
+        active ? (glided ? "text-w-oninvert" : "bg-w-invert text-w-oninvert") : "text-w-text2 hover:bg-w-sand hover:text-w-strong",
+      )}
     >
       <Icon size={16} weight={active ? "fill" : "bold"} />
-      {showLabel && <span className="hidden text-w-xs font-semibold @xl/board:inline">{label}</span>}
     </button>
   );
 }

@@ -101,18 +101,24 @@ export function EquipSecretsDialog({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <motion.div {...MODAL_MOTION} role="dialog" aria-modal="true" aria-label="Equip keys" className={cn(MODAL, "flex max-h-full max-w-md flex-col gap-3 p-4")}>
-        <div className="flex items-center justify-between gap-2">
-          <p className="flex items-center gap-2 text-w-sm font-semibold text-w-strong">
-            <Key size={18} weight="bold" />
-            Equip keys
-          </p>
+      <motion.div {...MODAL_MOTION} role="dialog" aria-modal="true" aria-label="Equip keys" className={cn(MODAL, "flex max-h-full max-w-md flex-col overflow-hidden")}>
+        <header className="flex shrink-0 items-start gap-3 border-b border-w-line px-5 py-4">
+          <span aria-hidden className="grid size-10 shrink-0 place-items-center rounded-xl border-2 border-w-ink bg-w-aqua text-w-link shadow-[0_2px_0_rgb(var(--w-ink))]">
+            <Key size={19} weight="duotone" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <h2 className="text-w-lg font-semibold leading-tight text-w-strong">Equip keys</h2>
+            <p className="mt-0.5 text-w-xs leading-relaxed text-w-muted">
+              Found {secrets.length === 1 ? "this key" : "these keys"} in {agentName}&apos;s omp config.
+            </p>
+          </div>
           <button type="button" onClick={onClose} aria-label="Close" className={CLOSE_BTN}>
             <X size={16} weight="bold" />
           </button>
-        </div>
+        </header>
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-5">
         <p className="text-w-sm text-w-text2">
-          We found {secrets.length === 1 ? "this key" : "these keys"} in {agentName}&apos;s omp config: {secrets.map((s) => s.name).join(", ")}. Equip {secrets.length === 1 ? "it" : "them"} to {agentName}?
+          Equip {secrets.map((s) => s.name).join(", ")} to {agentName}?
         </p>
         <ul className="space-y-1.5">
           {secrets.map((s) => (
@@ -155,7 +161,8 @@ export function EquipSecretsDialog({
         )}
         {blocked && <p className="text-w-sm text-w-warn">{blocked}</p>}
         {error && <p role="alert" className="text-w-sm text-w-danger">{error}</p>}
-        <div className="flex justify-end gap-2">
+        </div>
+        <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t-2 border-dashed border-w-line2 bg-w-sand/30 px-5 py-3.5">
           <button type="button" onClick={onClose} className={BTN_SECONDARY}>
             {pendingNames(status, only).length ? "Not now" : "Done"}
           </button>

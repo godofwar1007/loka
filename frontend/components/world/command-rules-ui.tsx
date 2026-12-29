@@ -7,14 +7,15 @@ import { qk } from "@/lib/query-keys";
 import { cn } from "@/lib/utils";
 import { worldApi, type CommandRule, type WorldAgent } from "@/lib/world";
 import { WSelect } from "./controls";
+import { ErrorState, errorText } from "./error-ui";
 import { EmptyState, InfoNote } from "./settings-shell";
-import { BTN_PRIMARY_SM, INPUT } from "./styles";
+import { BTN_PRIMARY_SM, INPUT_SM, PILL_DANGER, PILL_OK, PILL_WARN } from "./styles";
 
 const EMPTY_AGENTS: WorldAgent[] = [];
 const EVERYONE = "all";
 
 const KIND_LABEL: Record<CommandRule["kind"], string> = { allow: "Allow", deny: "Block" };
-const KIND_STYLE: Record<CommandRule["kind"], string> = { allow: "bg-w-mint text-w-ok", deny: "bg-w-coral text-w-strong" };
+const KIND_STYLE: Record<CommandRule["kind"], string> = { allow: PILL_OK, deny: PILL_DANGER };
 
 export function CommandRulesPanel({ ownerId }: { ownerId: string }) {
   const queryClient = useQueryClient();
@@ -80,7 +81,7 @@ export function CommandRulesPanel({ ownerId }: { ownerId: string }) {
           ]}
         />
         <input
-          className={cn(INPUT, "min-w-40 flex-1 font-mono text-w-sm")}
+          className={cn(INPUT_SM, "min-w-40 flex-1 font-mono")}
           aria-label="Command"
           placeholder="git push"
           autoComplete="off"
@@ -106,19 +107,22 @@ export function CommandRulesPanel({ ownerId }: { ownerId: string }) {
           </p>
         )}
       </form>
+      {rulesQuery.isError && (
+        <ErrorState title="Could not load command rules" description={errorText(rulesQuery.error)} onRetry={() => void rulesQuery.refetch()} />
+      )}
       {rules.length === 0 && rulesQuery.isSuccess && (
         <EmptyState icon={Terminal} title="No command rules" description="Block a command like git push, or allow only the ones you list. Until then each CLI follows its own settings." />
       )}
       {groups.map((group) => (
         <div key={group.id} className="rounded-xl border-2 border-w-line bg-w-card/70 p-3">
-          <p className="mb-2 text-w-sm font-semibold text-w-strong">
-            {nameOf(group.id === EVERYONE ? null : group.id)}
-            {allowOnly.has(group.id) && <span className="ml-2 rounded-md bg-w-lemon px-1.5 py-0.5 text-w-2xs font-normal text-w-text2">allow only</span>}
+          <p className="mb-2 flex items-center gap-2 text-w-sm font-semibold text-w-strong">
+            <span>{nameOf(group.id === EVERYONE ? null : group.id)}</span>
+            {allowOnly.has(group.id) && <span className={PILL_WARN}>Allow only</span>}
           </p>
           <ul className="flex flex-col gap-1.5">
             {group.rules.map((r) => (
               <li key={r.id} className="flex items-center gap-2 text-w-xs">
-                <span className={cn("rounded-md px-1.5 py-0.5 text-w-2xs", KIND_STYLE[r.kind])}>{KIND_LABEL[r.kind]}</span>
+                <span className={cn(KIND_STYLE[r.kind], "shrink-0")}>{KIND_LABEL[r.kind]}</span>
                 <span className="min-w-0 flex-1 truncate font-mono">{r.rule}</span>
                 {r.created_by !== "person" && <span className="text-w-2xs text-w-muted">added by {r.created_by.replace(/^agent:/, "")}</span>}
                 <button type="button" disabled={busy} onClick={() => void remove(r.id)} title="Remove this rule" aria-label={`Remove ${r.rule}`} className="text-w-muted hover:text-w-strong">

@@ -346,7 +346,7 @@ export function QuickChatWindow({
         <div
           style={listPane.style}
           className={cn(
-            "absolute inset-y-0 left-0 z-20 flex min-h-0 shrink-0 @2xl:relative @2xl:inset-auto @2xl:z-auto @2xl:overflow-hidden",
+            "absolute inset-y-0 left-0 z-20 flex min-h-0 shrink-0 @2xl:relative @2xl:inset-auto @2xl:z-auto",
             listMoving && "transition-[transform,translate,scale,rotate,width,min-width,opacity,visibility] duration-300 ease-w-drawer motion-reduce:transition-none",
             listHidden
               ? "w-[min(16rem,82cqw)] -translate-x-full @2xl:invisible @2xl:w-0! @2xl:min-w-0! @2xl:translate-x-0 @2xl:opacity-0"

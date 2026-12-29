@@ -4,7 +4,7 @@ import { memo, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ChatCircleDots, X } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
-import { MAIN_TAB } from "@/lib/companion";
+import { closeTab, MAIN_TAB, makeTab, openTab, paneOf } from "@/lib/companion";
 import { presenceMounted } from "@/lib/terminal-close";
 import { cn } from "@/lib/utils";
 import { ChatPanel } from "../chat";
@@ -23,6 +23,7 @@ import {
   YouPanel,
 } from "../lazy";
 import { MarketplacePanel } from "../marketplace-panel";
+import { InboxPanel } from "../inbox-view";
 import { AcademySheet, NpcTalkSheet, TravelSheet } from "../loka-ui";
 import { scrimMotion } from "../motion";
 import { HistoryPanel } from "../panels";
@@ -156,6 +157,21 @@ export const SurfaceHost = memo(function SurfaceHost() {
     </>
   ) : undefined;
 
+  const dismissTerminalTab = (mode: "close" | "minimize") => {
+    const state = companionStore.companionRef.current;
+    const hasTerminalTab = tabbed && paneOf(state, "terminal") >= 0;
+    if (hasTerminalTab) {
+      if (companionStore.canCloseTab(state, "terminal")) {
+        companionStore.closeCompanionTabs(["terminal"]);
+      } else {
+        const homeTab = makeTab("view", "home", "Home");
+        if (homeTab) companionStore.changeCompanion((current) => closeTab(openTab(current, homeTab), "terminal"));
+      }
+    }
+    if (mode === "close") nav.closeTerminalForeground();
+    else nav.minimizeTerminalForeground();
+  };
+
   return (
     <>
       <AnimatePresence>
@@ -239,7 +255,7 @@ export const SurfaceHost = memo(function SurfaceHost() {
                                 talkable={chatAgents}
                                 mainId={mainId}
                                 renderAgent={(agent, navArg) =>
-                                  renderAgentDialog(agent, { key: `chat:${agent.id}`, embedded: true, foreground: navArg.foreground, surface: "chat", onClose: navArg.back, onOpenAgent: navArg.open })
+                                  renderAgentDialog(agent, { key: `chat:${agent.id}`, embedded: true, foreground: navArg.foreground, surface: "chat", onClose: navArg.back, onOpenAgent: navArg.open, headerSearch: navArg.headerSearch })
                                 }
                                 foreground={conversationForeground}
                                 onClose={nav.closeChat}
@@ -339,6 +355,17 @@ export const SurfaceHost = memo(function SurfaceHost() {
                               withSide(<ChangelogPanel onClose={nav.closeChangelog} />)
                             ) : nav.marketplaceOpen ? (
                               withSide(<MarketplacePanel canWrite={canWrite} onClose={nav.closeMarketplace} />)
+                            ) : nav.inboxOpen ? (
+                              withSide(
+                                <InboxPanel
+                                  notes={notes}
+                                  agents={agents}
+                                  canWrite={canWrite}
+                                  onOpenAgent={nav.openAgent}
+                                  onChanged={() => void loadNotes()}
+                                  onClose={nav.closeInbox}
+                                />,
+                              )
                             ) : nav.loka?.kind === "academy" ? (
                               withSide(
                                 <AcademySheet
@@ -581,6 +608,7 @@ export const SurfaceHost = memo(function SurfaceHost() {
             key={me?.org?.id ?? "default"}
             meId={me?.id ?? null}
             orgId={me?.org?.id ?? null}
+            inPane={terminalInPane}
             front={nav.terminalFront || terminalInPane}
             command={nav.terminalCommand}
             readerRef={nav.terminalReader}
@@ -588,8 +616,8 @@ export const SurfaceHost = memo(function SurfaceHost() {
             request={nav.terminalRequest}
             notice={terminalTalkNote}
             onTyped={nav.onTerminalTyped}
-            onMinimize={nav.minimizeTerminalForeground}
-            onClose={nav.closeTerminalForeground}
+            onMinimize={() => dismissTerminalTab("minimize")}
+            onClose={() => dismissTerminalTab("close")}
           />,
           nav.terminalNode,
         )}

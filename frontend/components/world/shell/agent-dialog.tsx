@@ -53,6 +53,7 @@ import {
   useTurnOptions,
 } from "../chat-kit";
 import { ChatStart } from "../chat-start";
+import { ChatSkeleton } from "../skeleton";
 import { confirmAction } from "../confirm-dialog";
 import { CollapsibleContent, CollapsibleSwap } from "../controls";
 import { ContextButton, useAgentContext } from "../context-control";
@@ -373,6 +374,7 @@ export const AgentDialog = memo(function AgentDialog({
   onClearMessageFocus,
   requestedTab,
   onRequestedTabApplied,
+  headerSearch,
 }: {
   foreground: ConversationForeground;
   surface: ConversationSurface;
@@ -380,6 +382,7 @@ export const AgentDialog = memo(function AgentDialog({
   messageFocus?: AgentMessageFocus;
   requestedTab?: { nonce: number; tab: "work" | "history" };
   onRequestedTabApplied?: (nonce: number) => void;
+  headerSearch?: ReactNode;
   attach?: { on: string; off: string; read: () => MessageQuote | null };
   embedded?: boolean;
   compact?: boolean;
@@ -645,7 +648,7 @@ export const AgentDialog = memo(function AgentDialog({
     return cached ? dismissalTombstones.filterAnchors(cached) : [];
   });
   const [dismissedAnchors, setDismissedAnchors] = useState<Set<string>>(() => new Set());
-  const [dockOpen, setDockOpen] = useState(true);
+  const [dockOpen, setDockOpen] = useState(false);
   const [hiddenNextFor, setHiddenNextFor] = useState<string | null>(null);
   const focusQuestionRef = useRef<(id: string) => void>(() => {});
   const dialogRootRef = useRef<HTMLDivElement>(null);
@@ -1682,7 +1685,8 @@ export const AgentDialog = memo(function AgentDialog({
             ),
           )}
         </div>
-        <div className="ml-auto flex shrink-0 items-center gap-0.5 pl-1">
+        <div className="ml-auto flex shrink-0 items-center gap-1.5 pl-1">
+          {headerSearch}
           {statusIcon}
           {headerActions}
         </div>
@@ -1794,8 +1798,8 @@ export const AgentDialog = memo(function AgentDialog({
           onClose={onClose}
         />
       )}
-      <div key={tab} className={cn("relative flex min-h-0 flex-1 animate-[fade-in_160ms_ease-out] flex-col motion-reduce:animate-none [@media(max-height:500px)]:min-h-28", ((tab === "quick" && renderQuick) || ((tab === "history" || tab === "settings") && (access.read || access.use))) && "hidden")}>
-        <div ref={chatBody} className={cn("min-h-0 flex-1 overflow-y-auto px-4 pt-4 @lg:px-5 @lg:pt-5 [@media(max-height:500px)]:pt-2", (tab === "talk" || tab === "aside") ? "flex flex-col pb-5" : "pb-2", tab === "talk" && ownsAgent && openAnchors.length > 0 && "@md:pr-8")}>
+      <div key={tab} className={cn("relative flex min-h-0 flex-1 flex-col [@media(max-height:500px)]:min-h-28", ((tab === "quick" && renderQuick) || ((tab === "history" || tab === "settings") && (access.read || access.use))) && "hidden")}>
+        <div ref={chatBody} className={cn("min-h-0 flex-1 overflow-y-auto px-4 pt-4 @lg:px-5 @lg:pt-5 [@media(max-height:500px)]:pt-2", (tab === "talk" || tab === "aside") ? "flex flex-col pb-5" : "pb-2", tab === "talk" && ownsAgent && "@md:pr-8")}>
           {!access.read && !access.use ? (
             <p className="text-w-md text-w-text2">You can watch {agent.name} around Loka. Ask an admin for more access to see their tasks or talk to them.</p>
           ) : tab === "work" ? (
@@ -1806,6 +1810,7 @@ export const AgentDialog = memo(function AgentDialog({
               setBusy={setBusy}
               setError={setError}
               tasks={tasks}
+              tasksLoading={liveTasks === undefined}
               setTasks={setTasks}
               agents={agents}
               viewer={viewer}
@@ -2064,9 +2069,9 @@ export const AgentDialog = memo(function AgentDialog({
               {`Ask ${agent.name} something on the side. A copy of their memory answers, and whatever they are working on keeps going.`}
             </p>
           ) : access.use && historyFor !== agent.id ? (
-            <p className="text-w-md leading-relaxed text-w-text2">
-              <Shimmer>Loading the conversation</Shimmer>
-            </p>
+            <div className="mt-auto">
+              <ChatSkeleton rows={4} label="Loading the conversation" />
+            </div>
           ) : null}
           {!visible.length && tab === "talk" && access.use && historyFor === agent.id && !outgoing && !waiting && (
             <ChatStart

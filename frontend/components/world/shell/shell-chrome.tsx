@@ -1,7 +1,7 @@
 "use client";
 
 import { memo } from "react";
-import { ArrowsIn, Bell, GearSix, House, MagnifyingGlass, MapPin, Microphone, Scroll, X } from "@phosphor-icons/react";
+import { ArrowsIn, Bell, GearSix, House, MagnifyingGlass, MapPin, Microphone, Scroll, Storefront, X } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
 import { cn } from "@/lib/utils";
 import { AppHeader, AppRail, PHONE_HIDE, TalkButton } from "../app-rail";
@@ -49,6 +49,20 @@ export const ShellChrome = memo(function ShellChrome() {
 
   const bellButton = <BellButton unread={notes.unread} open={nav.notesOpen} onClick={nav.openNotes} />;
   const profileMenu = <ProfileMenu me={me} progress={record} onAction={nav.profileAction} popAvatar={engine.onboardingRevealing} />;
+  const marketplaceActive = nav.windowKey === "marketplace" || nav.marketplaceOpen || railActive === "M";
+  const marketplaceButton = (className?: string) =>
+    canRead ? (
+      <button
+        type="button"
+        onClick={() => nav.openMarketplaceSurface()}
+        aria-label="Marketplace"
+        aria-current={marketplaceActive ? "page" : undefined}
+        title="Marketplace"
+        className={cn(BAR_ICON, marketplaceActive && "bg-w-aqua! hover:bg-w-aqua!", className)}
+      >
+        <Storefront size={17} weight="duotone" className="text-w-link" />
+      </button>
+    ) : null;
   const settingsButton = (className?: string) => (
     <button type="button" onClick={() => nav.profileAction("settings")} aria-label="Settings" title="Settings (Y)" className={cn(BAR_ICON, className)}>
       <GearSix size={17} weight="bold" className="text-w-violet" />
@@ -79,6 +93,7 @@ export const ShellChrome = memo(function ShellChrome() {
             ...(talkSlot
               ? [{ id: "talk", label: talkSlot.label === "Call" ? "Call your agent" : "Voice chat", icon: Microphone, iconClass: "text-w-link", keys: talkSlot.key, onSelect: () => talkSlot.onClick?.() }]
               : []),
+            ...(canRead ? [{ id: "marketplace", label: "Marketplace", icon: Storefront, iconClass: "text-w-link", onSelect: () => nav.openMarketplaceSurface() }] : []),
             { id: "settings", label: "Settings", icon: GearSix, iconClass: "text-w-violet", keys: "Y", onSelect: () => nav.profileAction("settings") },
           ]}
         />
@@ -110,6 +125,7 @@ export const ShellChrome = memo(function ShellChrome() {
             <span aria-hidden className="mx-1 h-5 w-px shrink-0 bg-w-line" />
           </div>
           {bellButton}
+          {marketplaceButton(PHONE_HIDE)}
           {settingsButton(PHONE_HIDE)}
           {profileMenu}
         </AppHeader>
@@ -140,6 +156,7 @@ export const ShellChrome = memo(function ShellChrome() {
             hidden={chromeHidden}
             extra={[
               { key: "notes", label: "Notifications", icon: Bell, badge: notes.unread, active: nav.notesOpen, onClick: nav.openNotes },
+              ...(canRead ? [{ key: "marketplace", label: "Marketplace", icon: Storefront, active: marketplaceActive, onClick: () => nav.openMarketplaceSurface() }] : []),
               { key: "settings", label: "Settings", icon: GearSix, active: nav.windowKey === "you", onClick: () => nav.profileAction("settings") },
             ]}
             head={(close) => (

@@ -3,6 +3,7 @@ import type { QuestStage } from "@/lib/quest-status";
 import { cn } from "@/lib/utils";
 import type { ReactNode } from "react";
 import { ProgressBar } from "./controls";
+import { PILL_DANGER, PILL_INFO, PILL_NEUTRAL, PILL_OK, PILL_WARN } from "./styles";
 
 export interface QuestCardProgress {
   done: number;
@@ -18,6 +19,16 @@ const STAGE_TEXT: Record<QuestStage, string> = {
   done: "text-w-ok",
   stuck: "text-w-danger",
   cancelled: "text-w-muted",
+};
+
+const STAGE_PILL: Record<QuestStage, string> = {
+  needs_you: PILL_WARN,
+  working: PILL_INFO,
+  in_review: PILL_WARN,
+  waiting: PILL_NEUTRAL,
+  done: PILL_OK,
+  stuck: PILL_DANGER,
+  cancelled: PILL_NEUTRAL,
 };
 
 const STAGE_BAR: Record<QuestStage, string> = {
@@ -57,6 +68,7 @@ export function QuestCardFrame({
 }) {
   const pct = progress && progress.total > 0 ? Math.min(100, Math.round((progress.done / progress.total) * 100)) : null;
   const labelColor = stage ? STAGE_TEXT[stage] : failed ? "text-w-danger" : started ? "text-w-link" : "text-w-ok";
+  const labelPill = stage ? STAGE_PILL[stage] : failed ? PILL_DANGER : started ? PILL_INFO : PILL_OK;
   const barColor = stage ? STAGE_BAR[stage] : failed ? "bg-w-danger" : started ? "bg-w-teal" : "bg-w-ok";
 
   return (
@@ -77,8 +89,7 @@ export function QuestCardFrame({
           <span className="flex min-w-0 flex-1 items-center gap-1.5 font-semibold text-w-muted">
             <span className="shrink-0">{icon ?? <Scroll size={13} weight="bold" className={labelColor} />}</span>
             <span className="shrink-0 text-w-muted">Task</span>
-            <span aria-hidden className="text-w-faint">·</span>
-            <span className={cn("shrink-0", labelColor)}>{label}</span>
+            <span className={cn(labelPill, "shrink-0")}>{label}</span>
             {repo && (
               <>
                 <span aria-hidden className="text-w-faint">·</span>

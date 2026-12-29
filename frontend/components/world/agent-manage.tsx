@@ -521,7 +521,8 @@ const EVENT_TYPE = /^[a-z0-9_]+(\.[a-z0-9_]+)*\.?$/;
 
 export function SubscriptionsSection({ agentId, agentName, canChange }: { agentId: string; agentName: string; canChange: boolean }) {
   const queryClient = useQueryClient();
-  const subs: string[] = useQuery({ queryKey: qk.agent.subscriptions(agentId), queryFn: () => worldApi.subscriptions(agentId) }).data ?? EMPTY_STRINGS;
+  const subsQuery = useQuery({ queryKey: qk.agent.subscriptions(agentId), queryFn: () => worldApi.subscriptions(agentId) });
+  const subs: string[] = subsQuery.data ?? EMPTY_STRINGS;
   const setSubs = (next: string[]) => queryClient.setQueryData(qk.agent.subscriptions(agentId), next);
   const [custom, setCustom] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -550,7 +551,7 @@ export function SubscriptionsSection({ agentId, agentName, canChange }: { agentI
     if (!subs.includes(t)) void save([...subs, t]);
   };
   return (
-    <section className={SECTION}>
+    <Loaded ready={subsQuery.data !== undefined} label="Loading subscriptions" error={subsQuery.isError ? "Could not load subscriptions." : null} onRetry={() => void subsQuery.refetch()} className={SECTION}>
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
           <p className="text-w-sm font-semibold text-w-strong">Subscriptions</p>
@@ -617,7 +618,7 @@ export function SubscriptionsSection({ agentId, agentName, canChange }: { agentI
       )}
       <WatchList agentId={agentId} canChange={canChange} />
       {error && <p role="alert" className="text-w-xs text-w-danger">{error}</p>}
-    </section>
+    </Loaded>
   );
 }
 
@@ -1065,9 +1066,9 @@ export function FeedsSection({ agentId, agentName, canChange, focusId }: { agent
     }, failure);
   return (
     <Loaded
-      ready={!feedsQuery.isPending}
+      ready={feedsQuery.data !== undefined}
       label="Loading feeds"
-      error={feedsQuery.isError ? "Could not load feeds" : null}
+      error={feedsQuery.isError ? "Could not load feeds" : feedsQuery.fetchStatus === "paused" && feedsQuery.data === undefined ? "You appear to be offline" : null}
       onRetry={() => void feedsQuery.refetch()}
     >
       <SettingsGroup
@@ -1848,9 +1849,9 @@ export function SchedulesSection({ agentId, agentName, focusId }: { agentId: str
 
   return (
     <Loaded
-      ready={!schedulesQuery.isPending}
+      ready={schedulesQuery.data !== undefined}
       label="Loading schedules"
-      error={schedulesQuery.isError ? "Could not load schedules" : null}
+      error={schedulesQuery.isError ? "Could not load schedules" : schedulesQuery.fetchStatus === "paused" && schedulesQuery.data === undefined ? "You appear to be offline" : null}
       onRetry={() => void schedulesQuery.refetch()}
     >
       <div className="space-y-6">
@@ -2425,9 +2426,9 @@ export function UsageSection({ agent, canChange, onUpdated }: { agent: WorldAgen
     : "";
   return (
     <Loaded
-      ready={!usageQuery.isPending}
+      ready={usageQuery.data !== undefined}
       label="Loading usage"
-      error={failed ? "Could not load usage" : null}
+      error={failed ? "Could not load usage" : usageQuery.fetchStatus === "paused" && usageQuery.data === undefined ? "You appear to be offline" : null}
       onRetry={() => void usageQuery.refetch()}
     >
       <div className="space-y-6">
@@ -2498,9 +2499,14 @@ function describeServer(s: McpServer): string {
 
 export function KitSection({ agentId, agentName, canInstall, focus }: { agentId: string; agentName: string; canInstall: boolean; focus?: { id?: string; kind?: "skill" | "mcp"; catalogSlug?: string } }) {
   const queryClient = useQueryClient();
-  const kit: { mcp_servers: McpServer[]; skills: Skill[] } = useQuery({ queryKey: qk.agent.kit(agentId), queryFn: () => worldApi.kit(agentId) }).data ?? EMPTY_KIT;
-  const servers: McpServer[] = useQuery({ queryKey: qk.mcpLibrary(), queryFn: () => worldApi.mcpLibrary() }).data ?? EMPTY_SERVERS;
-  const skills: Skill[] = useQuery({ queryKey: qk.skillLibrary(), queryFn: () => worldApi.skillLibrary() }).data ?? EMPTY_SKILLS;
+  const kitQuery = useQuery({ queryKey: qk.agent.kit(agentId), queryFn: () => worldApi.kit(agentId) });
+  const serversQuery = useQuery({ queryKey: qk.mcpLibrary(), queryFn: () => worldApi.mcpLibrary() });
+  const skillsQuery = useQuery({ queryKey: qk.skillLibrary(), queryFn: () => worldApi.skillLibrary() });
+  const kit: { mcp_servers: McpServer[]; skills: Skill[] } = kitQuery.data ?? EMPTY_KIT;
+  const servers: McpServer[] = serversQuery.data ?? EMPTY_SERVERS;
+  const skills: Skill[] = skillsQuery.data ?? EMPTY_SKILLS;
+  const kitReady = kitQuery.data !== undefined && serversQuery.data !== undefined && skillsQuery.data !== undefined;
+  const kitFailed = kitQuery.isError || serversQuery.isError || skillsQuery.isError;
   const [view, setView] = useState<"installed" | "catalog">(() => (focus?.catalogSlug !== undefined ? "catalog" : "installed"));
   const [mcpName, setMcpName] = useState("");
   const [mcpTarget, setMcpTarget] = useState("");
@@ -2617,7 +2623,7 @@ export function KitSection({ agentId, agentName, canInstall, focus }: { agentId:
           onRefresh={refresh}
         />
       ) : (
-        <>
+        <Loaded ready={kitReady} label="Loading tools and skills" error={kitFailed ? "Could not load tools and skills." : null} onRetry={() => void refresh()} className="space-y-4">
           <div>
             <p className={LABEL}>MCP servers</p>
             {servers.length === 0 ? (
@@ -2675,7 +2681,7 @@ export function KitSection({ agentId, agentName, canInstall, focus }: { agentId:
             </div>
           )}
           {error && <p className="text-w-sm text-w-danger">{error}</p>}
-        </>
+        </Loaded>
       )}
     </section>
   );

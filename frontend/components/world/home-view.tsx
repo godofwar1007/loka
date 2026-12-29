@@ -13,11 +13,13 @@ import { openReport, type ReportBrief } from "@/lib/reports";
 import { OPEN_WORKSPACE } from "@/lib/workspace-layout";
 import {
   beginOptimisticInputClear,
+  dismissalTombstones,
   getWorldScopeTag,
+  needsInputQueryOptions,
   useHomeReportsQuery,
-  useNeedsInputQuery,
   useUpcomingSchedulesQuery,
   useWorldPrefetchers,
+  useWorldScopeTag,
 } from "@/lib/world-queries";
 import { awayFor, AWAY_AFTER_MS } from "@/lib/away";
 import { homeComposerLayout } from "@/lib/home-composer";
@@ -32,6 +34,7 @@ import { LokaMark } from "./loka-mark";
 import { ProgressBar, WSelect } from "./controls";
 import Glide from "./glide";
 import { Shimmer } from "./shimmer";
+import { SkeletonBar, StateReveal } from "./skeleton";
 import { useInputTags } from "./chat-input-anchors";
 import { openMessage, plainExcerpt } from "./message-links";
 import { describeNotification } from "./panels";
@@ -186,8 +189,13 @@ export function HomeView({
   const field = useRef<HTMLTextAreaElement>(null);
   const [boxHeight, setBoxHeight] = useState(0);
   const [gone, setGone] = useState<Set<number>>(() => new Set());
+  const scopeTag = useWorldScopeTag();
   const inputTags = useInputTags(canWrite);
-  const inputAnchors = useNeedsInputQuery(canWrite);
+  const needsInputQuery = useQuery({ ...needsInputQueryOptions(scopeTag), enabled: canWrite });
+  const inputAnchors = useMemo(
+    () => (canWrite && needsInputQuery.data ? dismissalTombstones.filterAnchors(needsInputQuery.data) : []),
+    [canWrite, needsInputQuery.data],
+  );
   const [dismissedInputs, setDismissedInputs] = useState<Set<string>>(() => new Set());
   const [decided, setDecided] = useState<Set<string>>(() => new Set());
   const [busyTodo, setBusyTodo] = useState<string | null>(null);
@@ -525,7 +533,13 @@ export function HomeView({
   const next = upcoming[0] ?? null;
   const nextAgent = next ? byId.get(next.agent_id) : undefined;
   const short = boxHeight > 0 && boxHeight < 520;
-  const fitViewport = !short && !(showGuide && !fresh && boxHeight > 0 && boxHeight < 680);
+  const fitViewport = !short && !showGuide && !showAway && boxHeight >= 760;
+  const deckBounds = fitViewport
+    ? "min-h-64 max-h-[clamp(18rem,40vh,24rem)] @2xl/home:h-full"
+    : "min-h-64 max-h-84";
+  useEffect(() => {
+    if (fitViewport && scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [fitViewport]);
 
   return (
     <div ref={scrollRef} className={cn("@container/home flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-w-paper", fitViewport && "@2xl/home:overflow-hidden")}>
@@ -675,26 +689,38 @@ export function HomeView({
           )}
         </AnimatePresence>
 
-        <div className={cn("grid min-h-0 flex-1 content-start grid-cols-1 gap-x-8 gap-y-6 @2xl/home:grid-cols-2", fitViewport && "@2xl/home:content-stretch @2xl/home:grid-rows-[minmax(0,1fr)]", fresh && showGuide && "hidden", short ? "mt-5" : showAway ? "mt-6" : "mt-8")}>
-          <motion.section {...fade(3)} data-arrive="" aria-labelledby="home-needs" className={cn("flex min-h-0 flex-col rounded-xl bg-w-card/45 p-3", LIFT, fitViewport ? "max-h-72 @2xl/home:max-h-none" : "max-h-72")}>
+        <div className={cn("grid min-h-0 flex-1 content-start grid-cols-1 gap-x-8 gap-y-6 @2xl/home:grid-cols-2", fitViewport && "@2xl/home:content-stretch @2xl/home:grid-rows-[minmax(16rem,clamp(18rem,40vh,24rem))]", fresh && showGuide && "hidden", short ? "mt-5" : showAway ? "mt-6" : "mt-8")}>
+          <motion.section {...fade(3)} data-arrive="" aria-labelledby="home-needs" className={cn("flex min-w-0 flex-col rounded-xl bg-w-card/45 p-3", LIFT, deckBounds)}>
             <SectionHead
               id="home-needs"
               title="Needs you"
               count={needsTotal}
               action={needsTotal > 0 ? { label: needsMore > 0 ? `${needsMore} more` : "See all", run: todos.length > 0 && asks.length === 0 ? onSeeAway : onSeeAllNotes } : undefined}
             />
+            <StateReveal
+              stateKey={needsTotal === 0 && doneTodos.length === 0 ? (canWrite && needsInputQuery.isPending ? "loading" : "empty") : "ready"}
+              className="flex min-h-0 flex-1 flex-col"
+            >
             {needsTotal === 0 && doneTodos.length === 0 ? (
-              <div className="-mx-2.5 mt-1.5 flex items-center gap-3 rounded-lg px-2.5 py-2">
-                <LeadIcon tone="ok">
-                  <CheckCircle size={16} weight="duotone" />
-                </LeadIcon>
-                <span className="min-w-0">
-                  <span className="block text-w-sm font-medium text-w-text">You are all caught up</span>
-                  <span className="mt-0.5 block text-w-2xs font-medium text-w-muted">Questions and finished tasks land here.</span>
-                </span>
-              </div>
+              canWrite && needsInputQuery.isPending ? (
+                <div role="status" aria-busy="true" className="mt-2 space-y-2.5 px-0.5 py-1 motion-safe:animate-w-fade motion-safe:[animation-delay:140ms]">
+                  <span className="sr-only">Loading items that need you</span>
+                  <SkeletonBar className="h-9 w-full rounded-lg" />
+                  <SkeletonBar className="h-9 w-full rounded-lg" />
+                </div>
+              ) : (
+                <div className="-mx-2.5 mt-1.5 flex items-center gap-3 rounded-lg px-2.5 py-2">
+                  <LeadIcon tone="ok">
+                    <CheckCircle size={16} weight="duotone" />
+                  </LeadIcon>
+                  <span className="min-w-0">
+                    <span className="block text-w-sm font-medium text-w-text">You are all caught up</span>
+                    <span className="mt-0.5 block text-w-2xs font-medium text-w-muted">Questions and finished tasks land here.</span>
+                  </span>
+                </div>
+              )
             ) : (
-              <ScrollDeck>
+              <ScrollDeck surface="card" clamped>
                 <ul className="divide-y divide-w-line/60">
                   <AnimatePresence initial={false}>
                     {inputRows.map((anchor) => {
@@ -802,12 +828,39 @@ export function HomeView({
                 </ul>
               </ScrollDeck>
             )}
+            </StateReveal>
           </motion.section>
 
-          <motion.section {...fade(4)} data-arrive="" aria-labelledby="home-recent" className={cn("flex min-h-0 flex-col", fitViewport ? "max-h-72 @2xl/home:max-h-none" : "max-h-72")}>
+          <motion.section {...fade(4)} data-arrive="" aria-labelledby="home-recent" className={cn("flex min-w-0 flex-col", deckBounds)}>
             <SectionHead id="home-recent" title={recentRows.length ? "Recent" : "Things to try"} />
-            {lists === null && recentRows.length === 0 ? null : (
-              <ScrollDeck>
+            <StateReveal
+              stateKey={lists === null && recentRows.length === 0 ? "loading" : recentRows.length === 0 && tries.length === 0 ? "empty" : "ready"}
+              className="flex min-h-0 flex-1 flex-col"
+            >
+            {lists === null && recentRows.length === 0 ? (
+              <div role="status" aria-label="Loading recent items" className="mt-2 space-y-2 motion-safe:animate-w-fade motion-safe:[animation-delay:140ms]">
+                {[0, 1, 2, 3].map((i) => (
+                  <div key={i} className="flex items-center gap-3 px-0.5 py-1.5">
+                    <SkeletonBar className="size-7 shrink-0 rounded-md" />
+                    <span className="min-w-0 flex-1 space-y-1.5">
+                      <SkeletonBar className="h-3 w-3/5" />
+                      <SkeletonBar className="h-2.5 w-2/5" />
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : recentRows.length === 0 && tries.length === 0 ? (
+              <div className="-mx-2.5 mt-1.5 flex items-center gap-3 rounded-lg px-2.5 py-2">
+                <LeadIcon>
+                  <ClockCounterClockwise size={16} weight="duotone" />
+                </LeadIcon>
+                <span className="min-w-0">
+                  <span className="block text-w-sm font-medium text-w-text">Nothing recent yet</span>
+                  <span className="mt-0.5 block text-w-2xs font-medium text-w-muted">Tabs, pages and workspaces you open appear here.</span>
+                </span>
+              </div>
+            ) : (
+              <ScrollDeck clamped>
                 <ul className="space-y-0.5">
                   {recentRows.map((row) => (
                     <Row
@@ -831,6 +884,7 @@ export function HomeView({
                 </ul>
               </ScrollDeck>
             )}
+            </StateReveal>
           </motion.section>
         </div>
       </div>
@@ -958,7 +1012,7 @@ function LeadIcon({ children, tone = "plain", className }: { children: ReactNode
   );
 }
 
-function ScrollDeck({ children }: { children: ReactNode }) {
+function ScrollDeck({ children, surface = "paper", clamped = true }: { children: ReactNode; surface?: "paper" | "card"; clamped?: boolean }) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const thumbRef = useRef<HTMLSpanElement>(null);
   const [canUp, setCanUp] = useState(false);
@@ -969,7 +1023,12 @@ function ScrollDeck({ children }: { children: ReactNode }) {
 
   const sync = useCallback(() => {
     const el = viewportRef.current;
-    if (!el) return;
+    if (!el || !clamped) {
+      setScrollable(false);
+      setCanUp(false);
+      setCanDown(false);
+      return;
+    }
     const max = el.scrollHeight - el.clientHeight;
     const can = max > 4;
     const up = el.scrollTop > 4;
@@ -984,12 +1043,12 @@ function ScrollDeck({ children }: { children: ReactNode }) {
       thumb.style.height = `${ratio * 100}%`;
       thumb.style.top = `${progress * (1 - ratio) * 100}%`;
     }
-  }, []);
+  }, [clamped]);
 
   useLayoutEffect(() => {
     sync();
     const el = viewportRef.current;
-    if (!el) return;
+    if (!el || !clamped) return;
     const ro = typeof ResizeObserver === "function" ? new ResizeObserver(sync) : null;
     ro?.observe(el);
     if (el.firstElementChild) ro?.observe(el.firstElementChild);
@@ -999,7 +1058,7 @@ function ScrollDeck({ children }: { children: ReactNode }) {
       ro?.disconnect();
       mo?.disconnect();
     };
-  }, [sync]);
+  }, [sync, clamped]);
 
   useEffect(() => () => window.clearTimeout(scrollTimer.current), []);
 
@@ -1017,6 +1076,18 @@ function ScrollDeck({ children }: { children: ReactNode }) {
     el.scrollBy({ top: Math.max(120, Math.round(el.clientHeight * 0.65)), behavior: calm ? "auto" : "smooth" });
   };
 
+  const fadeTop = surface === "card" ? "from-w-card via-w-card/80" : "from-w-paper via-w-paper/80";
+  const fadeBottom = surface === "card" ? "from-w-card via-w-card/90" : "from-w-paper via-w-paper/90";
+
+  if (!clamped) {
+    return (
+      <div className="relative -mx-2.5 mt-1 py-1">
+        <Glide hover="[data-home-row]" className="rounded-lg bg-w-sand/85" />
+        {children}
+      </div>
+    );
+  }
+
   return (
     <div className="group/deck relative -mx-2.5 mt-1 flex min-h-0 flex-1 flex-col overflow-hidden">
       <div
@@ -1030,14 +1101,16 @@ function ScrollDeck({ children }: { children: ReactNode }) {
       <div
         aria-hidden
         className={cn(
-          "pointer-events-none absolute inset-x-0 top-0 z-10 h-6 bg-linear-to-b from-w-paper via-w-paper/80 to-transparent transition-opacity duration-200 ease-w-out motion-reduce:transition-none",
+          "pointer-events-none absolute inset-x-0 top-0 z-10 h-6 bg-linear-to-b to-transparent transition-opacity duration-200 ease-w-out motion-reduce:transition-none",
+          fadeTop,
           canUp ? "opacity-100" : "opacity-0",
         )}
       />
       <div
         aria-hidden
         className={cn(
-          "pointer-events-none absolute inset-x-0 bottom-0 z-10 h-11 bg-linear-to-t from-w-paper via-w-paper/90 to-transparent transition-opacity duration-200 ease-w-out motion-reduce:transition-none",
+          "pointer-events-none absolute inset-x-0 bottom-0 z-10 h-11 bg-linear-to-t to-transparent transition-opacity duration-200 ease-w-out motion-reduce:transition-none",
+          fadeBottom,
           canDown ? "opacity-100" : "opacity-0",
         )}
       />

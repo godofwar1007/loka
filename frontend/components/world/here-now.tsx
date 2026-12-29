@@ -1,24 +1,24 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { AnimatePresence, motion } from "motion/react";
+import * as PopoverPrimitive from "@radix-ui/react-popover";
+import { CaretDown } from "@phosphor-icons/react";
 import { cn } from "@/lib/utils";
 import { reportsApi } from "@/lib/reports";
 import { cursorActivity } from "@/lib/canvas-cursors";
 import { activeAgents, AGENT_HERE_MS, forgetPerson, hearPresence, hereLabel, nextExpiry, presenceSignal, pruneRoster, rosterList, seedRoster, type Roster } from "@/lib/here-now";
 import { SIGNAL_EVENT, type WorldAgent, type WorldEvent } from "@/lib/world";
 import { AgentFace, PersonAvatar } from "./channel-ui";
-import { POPOVER_MOTION } from "./motion";
-import { EASE, FOCUS } from "./styles";
+import { CHUNKY, MENU } from "./styles";
 
-const SHOWN = 4;
+const SHOWN_PEOPLE = 3;
+const SHOWN_AGENTS = 2;
 
 export function HereNow({ reportId, meId, agents }: { reportId: string; meId: string | null; agents: WorldAgent[] }) {
   const [roster, setRoster] = useState<Roster>(() => new Map());
   const [seenAgents, setSeenAgents] = useState<ReadonlyMap<string, number>>(() => new Map());
   const [tick, setTick] = useState(0);
   const [open, setOpen] = useState(false);
-  const box = useRef<HTMLDivElement>(null);
   const meRef = useRef(meId);
   meRef.current = meId;
 
@@ -70,81 +70,94 @@ export function HereNow({ reportId, meId, agents }: { reportId: string; meId: st
     return () => window.clearTimeout(timer);
   }, [roster, seenAgents, tick]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: PointerEvent) => {
-      if (!box.current?.contains(e.target as Node)) setOpen(false);
-    };
-    window.addEventListener("pointerdown", onDown);
-    return () => window.removeEventListener("pointerdown", onDown);
-  }, [open]);
-
   const people = rosterList(roster);
   const byId = new Map(agents.map((a) => [a.id, a]));
   const working = activeAgents(seenAgents, Date.now()).map((id) => byId.get(id)).filter((a): a is WorldAgent => Boolean(a));
   if (!people.length && !working.length) return null;
+  const total = people.length + working.length;
+  const shownPeople = people.slice(0, SHOWN_PEOPLE);
+  const shownAgents = working.slice(0, people.length > 0 ? SHOWN_AGENTS : SHOWN_PEOPLE);
+  const overflow = total - (shownPeople.length + shownAgents.length);
   const label = people.length ? hereLabel(people) : `Agents at work: ${working.map((a) => a.name).join(", ")}`;
 
   return (
-    <div ref={box} className="pointer-events-auto relative">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
-        aria-label={label}
-        title={label}
-        className={cn("flex h-8 items-center gap-1.5 rounded-lg border-2 border-w-ink bg-w-paper/95 px-1.5 shadow-[0_3px_0_rgb(var(--w-ink))] transition-colors hover:bg-w-sand touch:h-10", EASE, FOCUS)}
-      >
-        {people.length > 0 && (
+    <PopoverPrimitive.Root open={open} onOpenChange={setOpen}>
+      <PopoverPrimitive.Trigger asChild>
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-label={label}
+          title={label}
+          className={cn(
+            "pointer-events-auto flex h-8 items-center gap-1.5 bg-w-card pl-1.5 pr-2 text-w-text hover:bg-w-sand touch:h-10",
+            CHUNKY,
+          )}
+        >
           <span className="flex items-center -space-x-1.5">
-            {people.slice(0, SHOWN).map((p) => (
-              <PersonAvatar key={p.userId} id={p.userId} name={p.name} size={24} className="ring-2 ring-w-paper" />
+            {shownPeople.map((p) => (
+              <PersonAvatar key={p.userId} id={p.userId} name={p.name} size={22} className="ring-2 ring-w-card" />
+            ))}
+            {shownAgents.map((a) => (
+              <AgentFace key={a.id} agent={a} size={20} rounded="rounded-md ring-2 ring-w-card" />
             ))}
           </span>
-        )}
-        {people.length > SHOWN && <span className="text-w-2xs font-semibold tabular-nums text-w-text2">+{people.length - SHOWN}</span>}
-        {working.length > 0 && (
-          <span className={cn("flex items-center -space-x-1.5", people.length > 0 && "border-l-2 border-w-line pl-1.5")}>
-            {working.slice(0, 3).map((a) => (
-              <AgentFace key={a.id} agent={a} size={22} rounded="rounded-md" />
-            ))}
+          {overflow > 0 && (
+            <span className="inline-grid h-5 min-w-5 place-items-center rounded bg-w-sand px-1 text-w-3xs font-bold tabular-nums text-w-text2">
+              +{overflow}
+            </span>
+          )}
+          <span className="hidden text-w-xs font-semibold tabular-nums text-w-text2 @2xl/board:inline">
+            {people.length ? `${total} here` : `${working.length} ${working.length === 1 ? "agent" : "agents"}`}
           </span>
-        )}
-        <span className="hidden pr-1 text-w-xs font-semibold text-w-text2 @2xl/board:inline">{people.length ? `${people.length} here` : "Agents"}</span>
-      </button>
-      <AnimatePresence>
-        {open && (
-          <motion.div {...POPOVER_MOTION} className="absolute right-0 top-full z-30 mt-2 w-64 max-w-[calc(100vw-1.5rem)] rounded-lg border-2 border-w-ink bg-w-paper p-2 shadow-[0_3px_0_rgb(var(--w-ink))] motion-reduce:transition-none">
+          <CaretDown size={11} weight="bold" className={cn("shrink-0 text-w-muted transition-transform duration-150", open && "rotate-180")} />
+        </button>
+      </PopoverPrimitive.Trigger>
+      <PopoverPrimitive.Portal>
+        <PopoverPrimitive.Content
+          side="bottom"
+          align="end"
+          sideOffset={6}
+          collisionPadding={12}
+          className={cn(MENU, "w-64 max-w-[calc(100vw-1.5rem)] p-1.5")}
+        >
+          <div className="max-h-72 overflow-y-auto">
             {people.length > 0 && (
-              <>
-                <h3 className="px-1.5 pb-1 text-w-xs font-semibold text-w-muted">Here now</h3>
+              <div>
+                <div className="flex items-center justify-between px-2 py-1 text-w-2xs font-semibold text-w-muted">
+                  <span>People here</span>
+                  <span className="tabular-nums">{people.length}</span>
+                </div>
                 <ul className="space-y-0.5">
                   {people.map((p) => (
-                    <li key={p.userId} className="flex min-w-0 items-center gap-2 rounded-md px-1.5 py-1">
+                    <li key={p.userId} className="flex min-w-0 items-center gap-2 rounded-md px-2 py-1.5">
                       <PersonAvatar id={p.userId} name={p.name} size={24} />
-                      <span className="min-w-0 flex-1 truncate text-w-sm text-w-strong">{p.name}</span>
-                      {p.tabs > 1 && <span className="shrink-0 text-w-2xs text-w-muted">{p.tabs} tabs</span>}
+                      <span className="min-w-0 flex-1 truncate text-w-sm font-medium text-w-strong">{p.name}</span>
+                      {p.tabs > 1 && <span className="shrink-0 rounded bg-w-sand px-1.5 py-0.5 text-w-3xs font-semibold tabular-nums text-w-muted">{p.tabs} tabs</span>}
                     </li>
                   ))}
                 </ul>
-              </>
+              </div>
             )}
             {working.length > 0 && (
-              <>
-                <h3 className={cn("px-1.5 pb-1 text-w-xs font-semibold text-w-muted", people.length > 0 && "mt-2 border-t-2 border-w-line pt-2")}>Agents at work</h3>
+              <div className={cn(people.length > 0 && "mt-1.5 border-t border-w-line pt-1.5")}>
+                <div className="flex items-center justify-between px-2 py-1 text-w-2xs font-semibold text-w-muted">
+                  <span>Agents at work</span>
+                  <span className="tabular-nums">{working.length}</span>
+                </div>
                 <ul className="space-y-0.5">
                   {working.map((a) => (
-                    <li key={a.id} className="flex min-w-0 items-center gap-2 rounded-md px-1.5 py-1">
+                    <li key={a.id} className="flex min-w-0 items-center gap-2 rounded-md px-2 py-1.5">
                       <AgentFace agent={a} size={24} rounded="rounded-md" />
-                      <span className="min-w-0 flex-1 truncate text-w-sm text-w-strong">{a.name}</span>
+                      <span className="min-w-0 flex-1 truncate text-w-sm font-medium text-w-strong">{a.name}</span>
+                      <span className="shrink-0 text-w-3xs font-medium text-w-link">Active</span>
                     </li>
                   ))}
                 </ul>
-              </>
+              </div>
             )}
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </div>
+          </div>
+        </PopoverPrimitive.Content>
+      </PopoverPrimitive.Portal>
+    </PopoverPrimitive.Root>
   );
 }

@@ -56,25 +56,22 @@ export function ProposalStrip({ todo, agents, onDecided, onOpen }: { todo: Todo;
     }
   };
   const who = agentName(todo, agents);
-  const line = choose ? proposals.map(describe).join(" or ") : describe(first);
+  const line = choose ? `${proposals.length} suggested actions` : describe(first);
   return (
-    <span className="mt-2.5 flex flex-col gap-1.5 rounded-lg bg-w-sand/70 px-2.5 py-2 text-w-xs text-w-text">
-      <span className="flex items-center gap-1.5 text-w-2xs font-semibold text-w-muted">
-        <Icon size={12} weight="bold" className="shrink-0 text-w-warn" />
-        <span className="truncate">{choose ? `${who} suggests ${proposals.length} actions` : `${who} suggests`}</span>
+    <span className="mt-2 flex items-center gap-2 border-t border-w-line/60 pt-1.5 text-w-xs text-w-text">
+      <Icon size={12} weight="bold" className="shrink-0 text-w-warn" />
+      <span className="min-w-0 flex-1 truncate text-w-2xs font-medium text-w-text2" title={`${who} suggests: ${proposals.map(describe).join(" or ")}`}>
+        {failed ? "Try again" : line}
       </span>
-      <span className="flex items-end gap-2">
-        <span className="line-clamp-2 min-w-0 flex-1 wrap-break-word text-w-sm font-medium leading-snug text-w-strong">{failed ? "That did not go through. Try again." : line}</span>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={(e) => void approve(e)}
-          title={choose ? `Pick which of the ${proposals.length} suggestions to approve` : `Approve and send to ${who}`}
-          className={cn(BTN_PRIMARY_SM, "shrink-0")}
-        >
-          {busy ? <Shimmer>Sending</Shimmer> : choose ? "Review" : "Approve"}
-        </button>
-      </span>
+      <button
+        type="button"
+        disabled={busy}
+        onClick={(e) => void approve(e)}
+        title={choose ? `Pick which of the ${proposals.length} suggestions to approve` : `Approve and send to ${who}`}
+        className={cn(BTN_PRIMARY_SM, "h-6! shrink-0 px-2! text-w-2xs!")}
+      >
+        {busy ? <Shimmer>Sending</Shimmer> : choose ? "Review" : "Approve"}
+      </button>
     </span>
   );
 }

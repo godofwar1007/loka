@@ -658,9 +658,6 @@ export function ConnectionsSection({
 
   return (
     <div className="space-y-6 motion-safe:animate-w-fade">
-      <InfoNote>
-        Tokens stay encrypted on the Loka server and never reach coding tools.
-      </InfoNote>
       <div className="space-y-3">
         {data.catalog.map((spec) => {
           const connection = data.connections.find((c) => c.provider === spec.provider) ?? null;

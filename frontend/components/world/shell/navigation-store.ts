@@ -64,8 +64,8 @@ const useForegroundAction = useCallback;
 
 export const VIEW_SLOT: Record<string, string> = {
   home: "H",
+  inbox: "N",
   chat: "C",
-  lists: "L",
   pages: "R",
   workspaces: "B",
   browser: "I",
@@ -74,6 +74,7 @@ export const VIEW_SLOT: Record<string, string> = {
   agents: "G",
   quick: "K",
   workshop: "O",
+  marketplace: "M",
 };
 
 export interface WorldNavigationDeps {
@@ -161,6 +162,7 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
   const [awayRequest, setAwayRequest] = useState(0);
   const [proOpen, setProOpen] = useForegroundState(false);
   const [listsOpen, setListsOpen] = useForegroundState(false);
+  const [questsTask, setQuestsTask] = useForegroundState<{ id: string; agentId: string | null } | null>(null);
   const [todoPeek, setTodoPeek] = useState<string | null>(null);
   const listsOpenRef = useRef(false);
   listsOpenRef.current = listsOpen;
@@ -259,6 +261,7 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
   const tabbedTerminalHostRef = useRef(false);
   const [changelogOpen, setChangelogOpen] = useForegroundState(false);
   const [marketplaceOpen, setMarketplaceOpen] = useForegroundState(false);
+  const [inboxOpen, setInboxOpen] = useForegroundState(false);
   const [folderShop, setFolderShop] = useForegroundState(false);
   const terminalFeature = useFeature("terminal");
   const browserFeature = useFeature("browser");
@@ -392,6 +395,7 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
         setFolderShop(false);
         setChangelogOpen(false);
         setMarketplaceOpen(false);
+        setInboxOpen(false);
         setBrowserOpen(false);
         setQuick(false);
         setNotesOpen(false);
@@ -762,6 +766,7 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
     chatOpen ||
     homeOpen ||
     listsOpen ||
+    inboxOpen ||
     Boolean(reports) ||
     changelogOpen ||
     marketplaceOpen ||
@@ -772,7 +777,7 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
     (tabbed && !benchOver && centerHosted);
   const overlay = windowOpen || paletteOpen || Boolean(benchOver);
   const menu = windowOpen && (Boolean(reports) || creatingAgent || (centerHosted && !hasNonTabModal) || dialog?.kind !== "plot");
-  const otherMenu = Boolean(board) || creatingAgent || Boolean(voiceAgentId) || history !== false || quick !== false || chatOpen || notesOpen || listsOpen || youOpen || dialog?.kind === "plot" || paletteOpen;
+  const otherMenu = Boolean(board) || creatingAgent || Boolean(voiceAgentId) || history !== false || quick !== false || chatOpen || notesOpen || listsOpen || inboxOpen || youOpen || dialog?.kind === "plot" || paletteOpen;
   windowOpenRef.current = windowOpen;
 
   const dialogAgent = dialog?.kind === "resident" ? allAgents.find((a) => a.id === dialog.id) ?? null : null;
@@ -787,7 +792,9 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
           ? "changelog"
           : marketplaceOpen
             ? "marketplace"
-            : browserOpen
+            : inboxOpen
+              ? "inbox"
+              : browserOpen
               ? "browser"
               : loka?.kind === "academy"
                 ? "loka:academy"
@@ -880,6 +887,7 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
       setHistoryFocus(null);
       setChangelogOpen(false);
       setMarketplaceOpen(false);
+      setInboxOpen(false);
       setBrowserOpen(false);
       moveTerminal("cover");
       clearMessageFocus();
@@ -902,6 +910,7 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
       } else if (key === "view:quests" || key === "view:agents") {
         setBoard(false);
         setFocusedTeam(null);
+        if (key === "view:quests") setQuestsTask(null);
       } else if (key === "view:home") setHomeOpen(false);
       else if (key === "view:settings") {
         setYouOpen(false);
@@ -915,6 +924,7 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
         setHistoryFocus(null);
       } else if (key === "view:changelog") setChangelogOpen(false);
       else if (key === "view:marketplace") setMarketplaceOpen(false);
+      else if (key === "view:inbox") setInboxOpen(false);
       else if (key === "browser") setBrowserOpen(false);
       else if (key === "terminal") moveTerminal("cover");
       else if (key.startsWith("agent:")) {
@@ -932,6 +942,7 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
     commitForeground(() => {
       setChangelogOpen(false);
       setMarketplaceOpen(false);
+      setInboxOpen(false);
       setBrowserOpen(false);
       setFolderShop(false);
       setYouOpen(false);
@@ -967,6 +978,7 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
     else if (windowKey === "reports") void closeReports();
     else if (windowKey === "changelog") commitForeground(() => setChangelogOpen(false));
     else if (windowKey === "marketplace") commitForeground(() => setMarketplaceOpen(false));
+    else if (windowKey === "inbox") commitForeground(() => setInboxOpen(false));
     else if (windowKey === "browser") commitForeground(() => setBrowserOpen(false));
     else if (windowKey === "workshop") commitForeground(() => setFolderShop(false));
     else if (windowKey === "you") commitForeground(() => setYouOpen(false));
@@ -1066,6 +1078,7 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
     else if (action === "search") openPalette();
     else if (action === "devices") openDevices();
     else if (action === "marketplace") commitForeground(() => setMarketplaceOpen(true));
+    else if (action === "inbox") commitForeground(() => setInboxOpen(true));
     else profileAction(action);
   };
   const openView = (view: ViewTab) => {
@@ -1096,6 +1109,14 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
     }
     if (view === "marketplace") {
       commitForeground(() => setMarketplaceOpen(true));
+      return;
+    }
+    if (view === "inbox") {
+      commitForeground(() => setInboxOpen(true));
+      return;
+    }
+    if (view === "lists") {
+      openListsKeepSurface();
       return;
     }
     if (view === "settings") {
@@ -1339,9 +1360,11 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
   const openQuickForCall = useCallback((agentId: string, sessionId: string) => commitForeground(() => setQuick({ agentId, sessionId })), [commitForeground]);
   const openChatSurface = useCallback(() => navigateSurface(() => { raiseLayer("chat"); setChatOpen(true); }, undefined, false), [raiseLayer]);
   const openQuickSurface = useCallback(() => navigateSurface(() => setQuick({}), undefined, false), []);
-  const openBoardQuestsSurface = useCallback(() => navigateSurface(() => setBoard("quests"), undefined, false), []);
+  const openBoardQuestsSurface = useCallback(() => navigateSurface(() => { setQuestsTask(null); setBoard("quests"); }, undefined, false), []);
   const openBoardAgentsSurface = useCallback(() => navigateSurface(() => setBoard("residents"), undefined, false), []);
   const openListsKeepSurface = useCallback(() => navigateSurface(() => setListsOpen(true), undefined, false), []);
+  const openInboxSurface = useCallback(() => navigateSurface(() => setInboxOpen(true), undefined, false), []);
+  const openMarketplaceSurface = useCallback(() => navigateSurface(() => setMarketplaceOpen(true), undefined, false), []);
   const openFolderShopSurface = useCallback(() => navigateSurface(() => setFolderShop(true), undefined, false), []);
   const openHomeDefault = useCallback(() => commitForeground(() => setHomeOpen(true)), [commitForeground]);
   const closePalette = useCallback(() => commitForeground(() => setPaletteOpen(false)), [commitForeground]);
@@ -1353,6 +1376,7 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
   const closeFolderShop = useCallback(() => commitForeground(() => setFolderShop(false)), [commitForeground]);
   const closeChangelog = useCallback(() => commitForeground(() => setChangelogOpen(false)), [commitForeground]);
   const closeMarketplace = useCallback(() => commitForeground(() => setMarketplaceOpen(false)), [commitForeground]);
+  const closeInbox = useCallback(() => commitForeground(() => setInboxOpen(false)), [commitForeground]);
   const closeBrowser = useCallback(() => commitForeground(() => setBrowserOpen(false)), [commitForeground]);
   const closeQuick = useCallback(() => commitForeground(() => setQuick(false)), [commitForeground]);
   const closeLoka = useCallback(() => commitForeground(() => setLoka(null)), [commitForeground]);
@@ -1364,6 +1388,7 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
   const selectBoardView = useCallback((view: BoardView) => { if (view === "residents" || view === "teams") setLastAgentsView(view); navigateSurface(() => setBoard(view)); }, []);
   const selectBoardTeams = useCallback(() => navigateSurface(() => setBoard("teams")), []);
   const selectReportsTarget = useCallback((target: ReportTarget | null) => commitForeground(() => setReports(target)), [commitForeground]);
+  const selectQuestsTask = useCallback((next: { id: string; agentId: string | null } | null) => commitForeground(() => setQuestsTask(next)), [commitForeground]);
   const selectPagesReport = useCallback((next: ReportTarget, request?: NavigationRequest) => commitForeground(() => { setPagesReport(next); setReports(next); }, request), [commitForeground]);
   const selectWorkspacesReport = useCallback((next: ReportTarget, request?: NavigationRequest) => commitForeground(() => { setWorkspacesReport(next); setReports(next); }, request), [commitForeground]);
   const openSheetAgents = useCallback((surface: "schedules" | "usage" | "feeds", agentId?: string) => navigateSurface(() => setSheet({ kind: "agents", surface, agentId })), []);
@@ -1410,7 +1435,7 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
     () => ({
       dialog, board, creatingAgent, history, quick, historyFocus, setHistoryFocus, questRoomOpen, notesOpen,
       chatOpen, homeOpen, awayDigest, setAwayDigest, awayRequest, setAwayRequest,
-      proOpen, listsOpen, todoPeek, setTodoPeek, worldLink, linkedPlaceName, linkedMap, setLinkedMap,
+      proOpen, listsOpen, questsTask, selectQuestsTask, todoPeek, setTodoPeek, worldLink, linkedPlaceName, linkedMap, setLinkedMap,
       navigationRequest, worldLinkRequest, linkedTravelPending, traveling, travelRun,
       reports, focusedList, setFocusedList, reportLeaveRequest, todoFocus, setTodoFocus, reportsVisible,
       sheet, loka, lokaRef, waitingOn, setWaitingOn, mapOpen, setMapOpen, mapShown, setMapShown, musicOpen, setMusicOpen,
@@ -1418,7 +1443,7 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
       terminalPresence, terminalOpen, terminalWindowed, ...terminalHost,
       browserOpen, browserFrontRef, terminalBesideRef, browserUrl, setBrowserUrl, browserShow, setBrowserShow,
       sideId, rememberSide, terminalTabShown, terminalHasTabRef, tabbedTerminalHostRef, sideRef,
-      changelogOpen, marketplaceOpen, folderShop, terminalFeature, browserFeature, youOpen, focusSection, setFocusSection,
+      changelogOpen, marketplaceOpen, inboxOpen, folderShop, terminalFeature, browserFeature, youOpen, focusSection, setFocusSection,
       paletteOpen, shortcutsOpen, paletteQuery, setPaletteQuery, workbench, closeWorkbench, workbenchCloseNavigation, benchOver,
       chatChannel, chatAgent, agentMessageFocus, setAgentMessageFocus, agentTabRequest, setAgentTabRequest,
       messageJump, setMessageJump, chatFocus, chatChannelFocus, chatLast, rememberChat, chatAgentsRef, recentAgents, recent,
@@ -1434,9 +1459,9 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
       closeAllWindows, clearStage, closeWindow, openWorkshopFor, openSurface, followOpens, runAction,
       fixRefusal, profileAction, openView, openHome, shellHome, startTerminalTab, openActionRef, attachCompanion,
       openUsageSheet, openListsSurface, openHistoryForAgent, openNpc, openDialogTarget, injectVoiceToAgent, openVoiceDialog,
-      openQuickForCall, openChatSurface, openQuickSurface, openBoardQuestsSurface, openBoardAgentsSurface, openListsKeepSurface,
+      openQuickForCall, openChatSurface, openQuickSurface, openBoardQuestsSurface, openBoardAgentsSurface, openListsKeepSurface, openInboxSurface, openMarketplaceSurface,
       openFolderShopSurface, openHomeDefault, closePalette, closePro, closeNotes, closeShortcuts,
-      closeCreatingAgent, closeYou, closeFolderShop, closeChangelog, closeMarketplace, closeBrowser, closeQuick,
+      closeCreatingAgent, closeYou, closeFolderShop, closeChangelog, closeMarketplace, closeInbox, closeBrowser, closeQuick,
       closeLoka, closeSheet, closeWorkbenchModal, openHistorySession, openHistorySurface, closeHistory, selectBoardView,
       selectBoardTeams, selectReportsTarget, selectPagesReport, selectWorkspacesReport, openSheetAgents, setSheetForeground,
       closeSheetFocus, closeLokaFocus, closeYouFull, closeFolderShopToHistory, openTravelFromMap, openPaletteState,
@@ -1449,14 +1474,14 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
     [
       dialog, board, creatingAgent, history, quick, historyFocus, questRoomOpen, notesOpen,
       chatOpen, homeOpen, awayDigest, awayRequest,
-      proOpen, listsOpen, todoPeek, worldLink, linkedPlaceName, linkedMap,
+      proOpen, listsOpen, questsTask, selectQuestsTask, todoPeek, worldLink, linkedPlaceName, linkedMap,
       reports, focusedList, reportLeaveRequest, todoFocus,
       sheet, loka, waitingOn, mapOpen, mapShown, musicOpen,
       updateWorldLink, cancelPendingNavigation, commitForeground, clearWorldLink,
       terminalPresence, terminalOpen, terminalWindowed, terminalHost,
       browserOpen, browserUrl, browserShow,
       sideId, rememberSide,
-      changelogOpen, marketplaceOpen, folderShop, terminalFeature, browserFeature, youOpen, focusSection,
+      changelogOpen, marketplaceOpen, inboxOpen, folderShop, terminalFeature, browserFeature, youOpen, focusSection,
       paletteOpen, shortcutsOpen, paletteQuery, workbench, closeWorkbench, benchOver,
       chatChannel, chatAgent, agentMessageFocus, agentTabRequest,
       messageJump, chatFocus, chatChannelFocus, chatLast, rememberChat, recent,
@@ -1470,9 +1495,9 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
       closeAllWindows, clearStage, closeWindow, openWorkshopFor, openSurface, followOpens, runAction,
       fixRefusal, profileAction, openView, openHome, shellHome, startTerminalTab, attachCompanion,
       openUsageSheet, openListsSurface, openHistoryForAgent, openNpc, openDialogTarget, injectVoiceToAgent, openVoiceDialog,
-      openQuickForCall, openChatSurface, openQuickSurface, openBoardQuestsSurface, openBoardAgentsSurface, openListsKeepSurface,
+      openQuickForCall, openChatSurface, openQuickSurface, openBoardQuestsSurface, openBoardAgentsSurface, openListsKeepSurface, openInboxSurface, openMarketplaceSurface,
       openFolderShopSurface, openHomeDefault, closePalette, closePro, closeNotes, closeShortcuts,
-      closeCreatingAgent, closeYou, closeFolderShop, closeChangelog, closeMarketplace, closeBrowser, closeQuick,
+      closeCreatingAgent, closeYou, closeFolderShop, closeChangelog, closeMarketplace, closeInbox, closeBrowser, closeQuick,
       closeLoka, closeSheet, closeWorkbenchModal, openHistorySession, openHistorySurface, closeHistory, selectBoardView,
       selectBoardTeams, selectReportsTarget, selectPagesReport, selectWorkspacesReport, openSheetAgents, setSheetForeground,
       closeSheetFocus, closeLokaFocus, closeYouFull, closeFolderShopToHistory, openTravelFromMap, openPaletteState,

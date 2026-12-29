@@ -140,7 +140,7 @@ function SheetBody({ onClose, label, title, children, className, bodyClassName, 
 
 export type TabSlot = Pick<Slot, "key" | "label" | "icon" | "image" | "badge" | "badgeLabel" | "onClick" | "hint">;
 
-const TAB_ORDER = ["C", "Q", "L"];
+const TAB_ORDER = ["N", "C", "Q"];
 const DESK_ONLY = new Set(["O", "I"]);
 
 export function splitTabs(slots: TabSlot[]): { tabs: TabSlot[]; rest: TabSlot[] } {
@@ -332,7 +332,7 @@ export function AppTabBar({
   const barRef = useRef<HTMLElement>(null);
   useTabEdges(home ? "home" : active, barRef);
   const { tabs, rest } = splitTabs(slots);
-  const moreActive = !home && active !== null && !tabs.some((t) => t.key === active);
+  const moreActive = (!home && active !== null && !tabs.some((t) => t.key === active)) || Boolean(extra?.some((e) => e.active));
   const moreBadge = rest.reduce((sum, s) => sum + (s.badge ?? 0), 0) + (extra ?? []).reduce((sum, e) => sum + (e.badge ?? 0), 0);
   const close = () => setMore(false);
   const pick = (fn?: () => void) => {

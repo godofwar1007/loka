@@ -1357,8 +1357,8 @@ export interface LinearWebhookResult {
 }
 
 export const worldApi = {
-  search: (q: string, signal?: AbortSignal, options: { skipAgents?: boolean } = {}) => {
-    const query = new URLSearchParams({ q, limit: "8" });
+  search: (q: string, signal?: AbortSignal, options: { skipAgents?: boolean; limit?: number } = {}) => {
+    const query = new URLSearchParams({ q, limit: String(options.limit ?? 8) });
     if (options.skipAgents) query.set("skip_agents", "true");
     return fetch(`/api/world/search?${query}`, { cache: "no-store", signal }).then((r) => json<SearchResults>(r));
   },
