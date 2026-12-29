@@ -31,6 +31,11 @@ fn keep_own_output() {}
 fn ignore_console_ctrl() {}
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("hold-child-helper") {
+        ignore_console_ctrl();
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
     if std::env::args().nth(1).as_deref() != Some("run") {
         return;
     }
@@ -39,6 +44,9 @@ fn main() {
     std::io::stdin().read_to_string(&mut prompt).unwrap();
     let field = |name: &str| prompt.lines().find_map(|line| line.strip_prefix(name)).map(str::to_string);
     if let Some(sleep_ms) = field("sleep_ms: ") {
+        if field("ignore_ctrl: ").is_some() {
+            ignore_console_ctrl();
+        }
         let session = field("session: ").unwrap_or_else(|| "ses_fake".to_string());
         println!(r#"{{"type":"step_start","sessionID":"{session}"}}"#);
         let _ = std::io::stdout().flush();
@@ -64,14 +72,17 @@ fn main() {
     let temp = std::env::var("TMPDIR").unwrap().replace('\\', "/");
     if let Some(pid_file) = field("hold_child: ") {
         ignore_console_ctrl();
-        let mut cmd = Command::new("ping.exe");
-        cmd.args(["-n", "60", "127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.arg("hold-child-helper").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0000_0200);
         let mut child = cmd.spawn().unwrap();
         let path = pid_file.replace("{temp}", &temp);
         std::fs::write(&path, format!("{} {}", std::process::id(), child.id())).unwrap();
-        let _ = child.wait();
+        let status = child.wait().unwrap();
+        if !status.success() {
+            std::process::exit(status.code().unwrap_or(1));
+        }
         return;
     }
     let script = field("script: ").unwrap().replace("{temp}", &temp);

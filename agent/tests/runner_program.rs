@@ -1080,22 +1080,29 @@ mod windows {
         let dir = std::env::temp_dir().join(format!("loka-shutdown-outcomes-{}", uuid::Uuid::new_v4().simple()));
         let host = compile_ctrl_c_host(&dir);
         fake_opencode(&dir);
-        let (status, result, cli_pid, logs, host_guard) = run_ctrl_event_round(
-            &host,
-            &dir,
-            0,
-            "5",
-            "50",
-            "sleep_ms: 600\nsession: ses_good\noutput: finished cleanly\n",
-        );
-        assert!(status.success(), "good end during ctrl+c failed ({status:?}):\n{logs}");
-        assert_eq!(result["exit_code"].as_i64(), Some(0), "good end lost during ctrl+c: {result}\n{logs}");
-        assert!(result["error"].is_null(), "good end got error: {result}\n{logs}");
-        assert_eq!(result["output"].as_str(), Some("finished cleanly"), "{result}\n{logs}");
-        if let Some(pid) = cli_pid {
-            assert!(wait_for(|| !is_process_alive(pid)), "good end fake cli {pid} still alive");
+        for (event, session) in [(0, "ses_good"), (1, "ses_good_break")] {
+            let prompt = if event == 1 {
+                format!("sleep_ms: 600\nignore_ctrl: 1\nsession: {session}\noutput: finished cleanly\n")
+            } else {
+                format!("sleep_ms: 600\nsession: {session}\noutput: finished cleanly\n")
+            };
+            let (status, result, cli_pid, logs, host_guard) = run_ctrl_event_round(
+                &host,
+                &dir,
+                event,
+                "5",
+                "50",
+                &prompt,
+            );
+            assert!(status.success(), "good end during ctrl event {event} failed ({status:?}):\n{logs}");
+            assert_eq!(result["exit_code"].as_i64(), Some(0), "good end lost during ctrl event {event}: {result}\n{logs}");
+            assert!(result["error"].is_null(), "good end got error on event {event}: {result}\n{logs}");
+            assert_eq!(result["output"].as_str(), Some("finished cleanly"), "{result}\n{logs}");
+            if let Some(pid) = cli_pid {
+                assert!(wait_for(|| !is_process_alive(pid)), "good end fake cli {pid} still alive");
+            }
+            drop(host_guard);
         }
-        drop(host_guard);
         let _ = std::fs::remove_dir_all(&dir);
 
         let (api, place) = (Api::new(), Place::new());
