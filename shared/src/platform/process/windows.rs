@@ -1818,29 +1818,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn process_job_sequential_lifecycle_does_not_leak_handles() {
-        let runner_job = ProcessJob::new().unwrap();
-        for _ in 0..5 {
-            let quest_job = ProcessJob::new().unwrap();
-            let mut cmd = tokio::process::Command::new("cmd.exe");
-            cmd.args(["/d", "/c", "exit 0"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            let mut child = runner_job.spawn_tokio_nested(Some(&quest_job), &mut cmd).unwrap();
-            let _ = child.wait().await;
-            quest_job.terminate();
-            drop(quest_job);
+    const HANDLE_LEAK_CHILD_ENV: &str = "LOKA_TEST_PROCESS_JOB_HANDLE_LEAK_CHILD";
+
+    fn measure_process_job_handle_delta() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let runner_job = ProcessJob::new().unwrap();
+            for _ in 0..5 {
+                let quest_job = ProcessJob::new().unwrap();
+                let mut cmd = tokio::process::Command::new("cmd.exe");
+                cmd.args(["/d", "/c", "exit 0"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                let mut child = runner_job.spawn_tokio_nested(Some(&quest_job), &mut cmd).unwrap();
+                let _ = child.wait().await;
+                quest_job.terminate();
+                drop(quest_job);
+            }
+            let before = crate::platform::open_files().expect("open_files");
+            for _ in 0..50 {
+                let quest_job = ProcessJob::new().unwrap();
+                let mut cmd = tokio::process::Command::new("cmd.exe");
+                cmd.args(["/d", "/c", "exit 0"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                let mut child = runner_job.spawn_tokio_nested(Some(&quest_job), &mut cmd).unwrap();
+                let _ = child.wait().await;
+                quest_job.terminate();
+                drop(quest_job);
+            }
+            let after = crate::platform::open_files().expect("open_files");
+            assert!(after <= before + 15, "handle count grew from {before} to {after}");
+        });
+    }
+
+    #[test]
+    fn process_job_sequential_lifecycle_does_not_leak_handles() {
+        if std::env::var_os(HANDLE_LEAK_CHILD_ENV).is_some() {
+            measure_process_job_handle_delta();
+            return;
         }
-        let before = crate::platform::open_files().expect("open_files");
-        for _ in 0..50 {
-            let quest_job = ProcessJob::new().unwrap();
-            let mut cmd = tokio::process::Command::new("cmd.exe");
-            cmd.args(["/d", "/c", "exit 0"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            let mut child = runner_job.spawn_tokio_nested(Some(&quest_job), &mut cmd).unwrap();
-            let _ = child.wait().await;
-            quest_job.terminate();
-            drop(quest_job);
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "platform::process::windows::tests::process_job_sequential_lifecycle_does_not_leak_handles",
+            "--nocapture",
+        ])
+        .env(HANDLE_LEAK_CHILD_ENV, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let (mut child, guard) = ProcessTreeGuard::spawn_std(&mut cmd).unwrap();
+        let mut out_reader = child.stdout.take().unwrap();
+        let mut err_reader = child.stderr.take().unwrap();
+        let out_thread = std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = std::io::Read::read_to_string(&mut out_reader, &mut s);
+            s
+        });
+        let err_thread = std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = std::io::Read::read_to_string(&mut err_reader, &mut s);
+            s
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if status.is_none() {
+            guard.terminate_force();
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        let after = crate::platform::open_files().expect("open_files");
-        assert!(after <= before + 15, "handle count grew from {before} to {after}");
+        let stdout = out_thread.join().unwrap_or_default();
+        let stderr = err_thread.join().unwrap_or_default();
+        let status = status.unwrap_or_else(|| panic!("isolated handle-leak child timed out\n{stdout}\n{stderr}"));
+        assert!(status.success(), "isolated handle-leak child failed ({status:?})\n{stdout}\n{stderr}");
     }
 }
