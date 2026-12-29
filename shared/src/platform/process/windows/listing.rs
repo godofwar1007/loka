@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{
@@ -8,8 +9,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Threading::{PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
 use super::{
-    EXITED_PARENT_DEPTH, NtQueryInformationProcess, WinHandle, open_process_checked, process_start_from_handle, recorded_parent,
-    snapshot_parents,
+    EXITED_PARENT_DEPTH, NtQueryInformationProcess, WinHandle, open_process_checked, pin_root_for_scan,
+    process_start_from_handle, process_times_from_handle, recorded_parent, snapshot_parents, verify_parent_life_window,
 };
 use crate::platform::process::{ProcessId, ProcessList, ProcessLookup, ProcessRoot};
 
@@ -25,6 +26,7 @@ struct Row {
     pid: u32,
     parent: u32,
     started_at: Option<u64>,
+    exited_at: Option<u64>,
     command: String,
 }
 
@@ -94,13 +96,22 @@ struct Ancestor {
     parent: Option<u32>,
 }
 
-fn ancestor(pid: u32) -> ProcessLookup<Ancestor> {
+struct HeldAncestor {
+    info: Ancestor,
+    _handle: WinHandle,
+}
+
+fn ancestor(pid: u32) -> ProcessLookup<HeldAncestor> {
     match open_process_checked(pid, PROCESS_SYNCHRONIZE) {
-        ProcessLookup::Found(handle) => ProcessLookup::Found(Ancestor {
-            running: unsafe { WaitForSingleObject(handle.0, 0) } != WAIT_OBJECT_0 && command_line(handle.0) != CommandLine::Ending,
-            started_at: process_start_from_handle(handle.0),
-            parent: recorded_parent(handle.0),
-        }),
+        ProcessLookup::Found(handle) => {
+            let info = Ancestor {
+                running: unsafe { WaitForSingleObject(handle.0, 0) } != WAIT_OBJECT_0
+                    && command_line(handle.0) != CommandLine::Ending,
+                started_at: process_start_from_handle(handle.0),
+                parent: recorded_parent(handle.0),
+            };
+            ProcessLookup::Found(HeldAncestor { info, _handle: handle })
+        }
         ProcessLookup::Denied => ProcessLookup::Denied,
         ProcessLookup::Missing => ProcessLookup::Missing,
     }
@@ -155,18 +166,37 @@ fn with_command_line(pid: u32) -> Option<Listed> {
     Some(Listed { pid, handle, command: on_one_line(&command) })
 }
 
-fn row(process: Listed, ancestors: &mut BTreeMap<u32, ProcessLookup<Ancestor>>) -> Option<Row> {
-    let Listed { pid, handle, command } = process;
-    let started_at = process_start_from_handle(handle.0);
-    let recorded = recorded_parent(handle.0)?;
-    let parent = shown_parent(recorded, started_at, std::process::id(), |pid| ancestors.entry(pid).or_insert_with(|| ancestor(pid)).clone());
-    Some(Row { pid, parent, started_at, command })
+fn row(process: &Listed, ancestors: &mut BTreeMap<u32, ProcessLookup<HeldAncestor>>) -> Option<Row> {
+    let times = process_times_from_handle(process.handle.0);
+    let started_at = times.map(|(started, _)| started);
+    let exited_at = times.and_then(|(_, exited)| exited);
+    let recorded = recorded_parent(process.handle.0)?;
+    let parent = shown_parent(recorded, started_at, std::process::id(), |pid| {
+        match ancestors.entry(pid).or_insert_with(|| ancestor(pid)) {
+            ProcessLookup::Found(held) => ProcessLookup::Found(held.info),
+            ProcessLookup::Denied => ProcessLookup::Denied,
+            ProcessLookup::Missing => ProcessLookup::Missing,
+        }
+    });
+    Some(Row { pid: process.pid, parent, started_at, exited_at, command: process.command.clone() })
+}
+
+fn rows_with_handles() -> Option<Vec<(Row, WinHandle)>> {
+    let listed: Vec<Listed> = snapshot_parents()?.into_keys().filter_map(with_command_line).collect();
+    let mut ancestors = BTreeMap::new();
+    let built: Vec<Option<Row>> = listed.iter().map(|process| row(process, &mut ancestors)).collect();
+    drop(ancestors);
+    Some(
+        built
+            .into_iter()
+            .zip(listed)
+            .filter_map(|(built_row, process)| built_row.map(|row| (row, process.handle)))
+            .collect(),
+    )
 }
 
 fn rows() -> Option<Vec<Row>> {
-    let listed: Vec<Listed> = snapshot_parents()?.into_keys().filter_map(with_command_line).collect();
-    let mut ancestors = BTreeMap::new();
-    Some(listed.into_iter().filter_map(|process| row(process, &mut ancestors)).collect())
+    Some(rows_with_handles()?.into_iter().map(|(row, _)| row).collect())
 }
 
 fn age(started_at: u64, now: u64) -> String {
@@ -215,6 +245,7 @@ pub async fn list_commands_with_age() -> Option<ProcessList> {
 
 fn select_recent_descendants(
     root: ProcessId,
+    root_exited_at: Option<u64>,
     rows: &[Row],
     now: u64,
     within: Duration,
@@ -227,21 +258,26 @@ fn select_recent_descendants(
     for row in rows {
         by_pid.insert(row.pid, row);
     }
+    let root_exit = match by_pid.get(&root.pid) {
+        Some(row) if row.started_at != Some(root_start) => return Vec::new(),
+        Some(row) => root_exited_at.or(row.exited_at),
+        None => root_exited_at,
+    };
     let mut tree: BTreeMap<u32, ProcessId> = BTreeMap::new();
-    let mut queue = vec![(root.pid, root_start)];
-    while let Some((parent_pid, parent_start)) = queue.pop() {
+    let mut queue = vec![(root.pid, root_start, root_exit)];
+    while let Some((parent_pid, parent_start, parent_exit)) = queue.pop() {
         for row in rows.iter().filter(|row| row.parent == parent_pid && row.pid != root.pid) {
             let Some(child_start) = row.started_at else {
                 continue;
             };
-            if child_start < parent_start {
+            if !verify_parent_life_window(Some(child_start), Some(parent_start), parent_exit) {
                 continue;
             }
             if tree.contains_key(&row.pid) {
                 continue;
             }
             tree.insert(row.pid, ProcessId { pid: row.pid, started_at: Some(child_start) });
-            queue.push((row.pid, child_start));
+            queue.push((row.pid, child_start, row.exited_at));
         }
     }
     let within_secs = within.as_secs();
@@ -267,17 +303,38 @@ fn select_recent_descendants(
         .collect()
 }
 
-pub async fn recent_descendants(root: &ProcessRoot, within: Duration, skip: &[&str]) -> Vec<ProcessId> {
-    if !root.id.can_be_stopped() {
-        return Vec::new();
-    }
-    let Some(rows) = rows_in_background().await else {
-        return Vec::new();
-    };
-    let Some(now) = now_ticks() else {
-        return Vec::new();
-    };
-    select_recent_descendants(root.id, &rows, now, within, skip)
+pub async fn recent_descendants(root: &ProcessRoot, within: Duration, skip: &[&str]) -> Vec<ProcessRoot> {
+    let owned_root = root.clone();
+    let patterns: Vec<String> = skip.iter().map(|pattern| (*pattern).to_string()).collect();
+    tokio::task::spawn_blocking(move || {
+        let mut held = Vec::new();
+        let Some((root_id, root_exit)) = pin_root_for_scan(&owned_root, &mut held) else {
+            return Vec::new();
+        };
+        let Some(entries) = rows_with_handles() else {
+            return Vec::new();
+        };
+        let Some(now) = now_ticks() else {
+            return Vec::new();
+        };
+        let mut rows = Vec::with_capacity(entries.len());
+        let mut handles: BTreeMap<u32, WinHandle> = BTreeMap::new();
+        for (row, handle) in entries {
+            handles.insert(row.pid, handle);
+            rows.push(row);
+        }
+        let skip_refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
+        let selected = select_recent_descendants(root_id, root_exit, &rows, now, within, &skip_refs);
+        selected
+            .into_iter()
+            .filter_map(|id| {
+                let handle = handles.remove(&id.pid)?;
+                Some(ProcessRoot { id, _handle: Some(Arc::new(handle.into_owned_handle())) })
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 pub async fn list_commands_with_parent() -> Option<ProcessList> {
@@ -755,15 +812,16 @@ mod tests {
         let now = 250 * TICKS_PER_SECOND;
         let root = ProcessId { pid: 100, started_at: Some(245 * TICKS_PER_SECOND) };
         let rows = vec![
-            Row { pid: 101, parent: 100, started_at: Some(246 * TICKS_PER_SECOND), command: "node build.js".into() },
-            Row { pid: 102, parent: 101, started_at: Some(247 * TICKS_PER_SECOND), command: "node worker.js".into() },
-            Row { pid: 103, parent: 100, started_at: Some(248 * TICKS_PER_SECOND), command: "loka-agent.exe  mcp".into() },
-            Row { pid: 105, parent: 100, started_at: Some(243 * TICKS_PER_SECOND), command: "older-than-root.exe".into() },
-            Row { pid: 106, parent: 999, started_at: Some(249 * TICKS_PER_SECOND), command: "unrelated-newer.exe".into() },
-            Row { pid: 107, parent: 100, started_at: None, command: "unknown-start.exe".into() },
+            Row { pid: 101, parent: 100, started_at: Some(246 * TICKS_PER_SECOND), exited_at: None, command: "node build.js".into() },
+            Row { pid: 102, parent: 101, started_at: Some(247 * TICKS_PER_SECOND), exited_at: None, command: "node worker.js".into() },
+            Row { pid: 103, parent: 100, started_at: Some(248 * TICKS_PER_SECOND), exited_at: None, command: "loka-agent.exe  mcp".into() },
+            Row { pid: 105, parent: 100, started_at: Some(243 * TICKS_PER_SECOND), exited_at: None, command: "older-than-root.exe".into() },
+            Row { pid: 106, parent: 999, started_at: Some(249 * TICKS_PER_SECOND), exited_at: None, command: "unrelated-newer.exe".into() },
+            Row { pid: 107, parent: 100, started_at: None, exited_at: None, command: "unknown-start.exe".into() },
         ];
         let picked = select_recent_descendants(
             root,
+            None,
             &rows,
             now,
             Duration::from_secs(10),
@@ -772,12 +830,43 @@ mod tests {
         assert_eq!(picked, vec![ProcessId { pid: 101, started_at: Some(246 * TICKS_PER_SECOND) }]);
         let aged_out = select_recent_descendants(
             root,
+            None,
             &rows,
             300 * TICKS_PER_SECOND,
             Duration::from_secs(10),
             crate::platform::CODEX_INTERRUPT_KEEP,
         );
         assert!(aged_out.is_empty());
+
+        let replaced_rows = vec![
+            Row { pid: 100, parent: 999, started_at: Some(248 * TICKS_PER_SECOND), exited_at: None, command: "replacement.exe".into() },
+            Row { pid: 300, parent: 100, started_at: Some(249 * TICKS_PER_SECOND), exited_at: None, command: "unrelated-child.exe".into() },
+        ];
+        assert!(select_recent_descendants(
+            root,
+            None,
+            &replaced_rows,
+            now,
+            Duration::from_secs(10),
+            crate::platform::CODEX_INTERRUPT_KEEP,
+        )
+        .is_empty());
+
+        let exited_mid_rows = vec![
+            Row { pid: 100, parent: 0, started_at: Some(245 * TICKS_PER_SECOND), exited_at: None, command: "root.exe".into() },
+            Row { pid: 101, parent: 100, started_at: Some(246 * TICKS_PER_SECOND), exited_at: Some(247 * TICKS_PER_SECOND), command: "loka-agent.exe mcp".into() },
+            Row { pid: 102, parent: 101, started_at: Some(247 * TICKS_PER_SECOND), exited_at: None, command: "valid-child.exe".into() },
+            Row { pid: 300, parent: 101, started_at: Some(248 * TICKS_PER_SECOND), exited_at: None, command: "post-exit-unrelated.exe".into() },
+        ];
+        let after_exit = select_recent_descendants(
+            root,
+            None,
+            &exited_mid_rows,
+            now,
+            Duration::from_secs(10),
+            crate::platform::CODEX_INTERRUPT_KEEP,
+        );
+        assert_eq!(after_exit, vec![ProcessId { pid: 102, started_at: Some(247 * TICKS_PER_SECOND) }]);
     }
 
     #[test]

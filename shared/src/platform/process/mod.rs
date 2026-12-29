@@ -65,6 +65,17 @@ impl ProcessRoot {
         }
         root
     }
+
+    pub fn pin(id: ProcessId) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            id.still_matches().then(|| Self::from(id))
+        }
+        #[cfg(windows)]
+        {
+            windows::pin_process_root(id)
+        }
+    }
 }
 
 impl From<ProcessId> for ProcessRoot {

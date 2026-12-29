@@ -191,7 +191,7 @@ fn elapsed_secs(etime: &str) -> Option<u64> {
     Some(days * 86_400 + secs)
 }
 
-pub async fn recent_descendants(root: &ProcessRoot, within: Duration, skip: &[&str]) -> Vec<ProcessId> {
+pub async fn recent_descendants(root: &ProcessRoot, within: Duration, skip: &[&str]) -> Vec<ProcessRoot> {
     let Some(listing) = list_commands_with_age().await else {
         return Vec::new();
     };
@@ -230,7 +230,11 @@ pub async fn recent_descendants(root: &ProcessRoot, within: Duration, skip: &[&s
         .copied()
         .filter(|pid| rows.iter().find(|row| row.0 == *pid).is_none_or(|row| !recent.contains(&row.1)))
         .collect();
-    started.into_iter().filter(|process| tops.contains(&process.pid)).collect()
+    started
+        .into_iter()
+        .filter(|process| tops.contains(&process.pid))
+        .map(ProcessRoot::from)
+        .collect()
 }
 
 pub async fn list_commands_with_parent() -> Option<ProcessList> {

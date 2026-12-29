@@ -1371,8 +1371,10 @@ fn shutdown_targets(root: Option<&ProcessRoot>, before: Vec<ProcessId>, exited: 
         targets.push(root.clone());
     }
     for id in before {
-        if id.still_matches() && !targets.iter().any(|target| target.id.pid == id.pid) {
-            targets.push(ProcessRoot::from(id));
+        if !targets.iter().any(|target| target.id.pid == id.pid) {
+            if let Some(pinned) = ProcessRoot::pin(id) {
+                targets.push(pinned);
+            }
         }
     }
     targets
@@ -1416,10 +1418,9 @@ pub(crate) use loka_shared::platform::process::{identify_processes, process_exe}
 pub async fn kill_recent_descendants(root: ProcessRoot, within: Duration, skip: &[&str]) {
     let recent = loka_shared::platform::process::recent_descendants(&root, within, skip).await;
     if !recent.is_empty() {
-        let tops: Vec<u32> = recent.iter().map(|id| id.pid).collect();
+        let tops: Vec<u32> = recent.iter().map(|root| root.id.pid).collect();
         info!(?tops, "Stopping interrupted commands");
-        let roots: Vec<ProcessRoot> = recent.into_iter().map(ProcessRoot::from).collect();
-        kill_process_trees(&roots).await;
+        kill_process_trees(&recent).await;
     }
 }
 
@@ -3293,6 +3294,31 @@ mod tests {
         loka_shared::platform::process::terminate_checked_blocking(&[its_child], std::time::Duration::from_millis(100));
         assert!(survived, "the stranger keeps running");
         assert!(child_survived, "the stranger's child keeps running");
+    }
+
+    #[tokio::test]
+    async fn shutdown_targets_pins_live_descendant_and_skips_replaced_pid() {
+        let (mut live, live_child) = child_with_grandchild().await;
+        let (mut stranger, stranger_child) = child_with_grandchild().await;
+        let live_pid = live.id().unwrap();
+        let live_id = super::ProcessId { pid: live_pid, started_at: super::process_start(live_pid) };
+        let stranger_pid = stranger.id().unwrap();
+        let stale_id = super::ProcessId {
+            pid: stranger_pid,
+            started_at: super::process_start(stranger_pid).map(|started| started.saturating_sub(1)),
+        };
+        let targets = super::shutdown_targets(None, vec![live_id, stale_id], true);
+        let pids: Vec<u32> = targets.iter().map(|root| root.id.pid).collect();
+        assert_eq!(pids, vec![live_pid]);
+        super::kill_process_trees(&targets).await;
+        let _ = live.kill().await;
+        loka_shared::platform::process::terminate_checked_blocking(&[live_child], std::time::Duration::from_millis(100));
+        let stranger_alive = stranger.try_wait().unwrap().is_none();
+        let stranger_child_alive = still_runs(&stranger_child);
+        let _ = stranger.kill().await;
+        loka_shared::platform::process::terminate_checked_blocking(&[stranger_child], std::time::Duration::from_millis(100));
+        assert!(stranger_alive, "stranger must survive warm shutdown targeting");
+        assert!(stranger_child_alive, "stranger child must survive warm shutdown targeting");
     }
 
     #[cfg(unix)]
