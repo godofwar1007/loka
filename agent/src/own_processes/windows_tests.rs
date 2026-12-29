@@ -375,7 +375,16 @@ fn follow_a_log(folder: &Folder, before: &str) -> Option<(Bash, u32)> {
 #[tokio::test]
 async fn an_interrupted_program_under_an_older_git_bash_shell_is_stopped() {
     let folder = Folder::new();
-    let Some((bash, tail)) = follow_a_log(&folder, "sleep 9; ") else { return };
+    std::fs::write(folder.0.join("log"), "").unwrap();
+    let ready = folder.0.join("ready");
+    let script = format!("sleep 6; : > {}/ready; tail -f {}/log; true", folder.slashed(), folder.slashed());
+    let Some(bash) = Bash::run(&script, &folder.slashed(), &[]) else { return };
+    let until = Instant::now() + Duration::from_secs(20);
+    while !ready.exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready.exists(), "git bash did not reach tail launch: {:?}", bash.rows());
+    let tail = bash.wait_for("tail.exe");
     kill_recent_descendants(identify_processes([bash.child.id()])[0].into(), Duration::from_secs(5), &["no such program"]).await;
     assert!(ends(tail), "{:?}", bash.rows());
 }
