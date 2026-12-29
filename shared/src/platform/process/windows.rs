@@ -23,7 +23,7 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, GetProcessId, GetProcessTimes, INFINITE, OpenProcess,
+    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, GetProcessId, GetProcessTimes, INFINITE, OpenProcess,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW,
     TerminateProcess, WaitForSingleObject,
 };
@@ -525,6 +525,15 @@ fn attach_and_resume(proc_handle: HANDLE) -> std::io::Result<ProcessTreeGuard> {
     Ok(ProcessTreeGuard { job })
 }
 
+fn job_contains_pid(job: &JobHandle, pid: u32) -> bool {
+    let ProcessLookup::Found(handle) = open_process_checked(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
+        return false;
+    };
+    let mut inside: i32 = 0;
+    let ok = unsafe { IsProcessInJob(handle.0, job.0, &mut inside) };
+    ok != 0 && inside != 0
+}
+
 #[derive(Clone)]
 pub struct ProcessJob {
     job: Arc<JobHandle>,
@@ -556,12 +565,7 @@ impl ProcessJob {
     }
 
     pub fn contains_pid(&self, pid: u32) -> bool {
-        let ProcessLookup::Found(handle) = open_process_checked(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
-            return false;
-        };
-        let mut inside: i32 = 0;
-        let ok = unsafe { IsProcessInJob(handle.0, self.job.0, &mut inside) };
-        ok != 0 && inside != 0
+        job_contains_pid(&self.job, pid)
     }
 
     pub fn terminate(&self) {
@@ -575,10 +579,18 @@ fn spawn_suspended(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::
     cmd.creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP).spawn()
 }
 
-fn spawn_suspended_std(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+fn spawn_suspended_std_with_flags(
+    cmd: &mut std::process::Command,
+    extra_flags: u32,
+) -> std::io::Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
 
-    cmd.creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP).spawn()
+    cmd.creation_flags(CREATE_SUSPENDED | extra_flags).spawn()
+}
+
+#[cfg(test)]
+fn spawn_suspended_std(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    spawn_suspended_std_with_flags(cmd, CREATE_NEW_PROCESS_GROUP)
 }
 
 impl ProcessTreeGuard {
@@ -599,8 +611,11 @@ impl ProcessTreeGuard {
         }
     }
 
-    pub fn spawn_std(cmd: &mut std::process::Command) -> std::io::Result<(std::process::Child, Self)> {
-        let mut child = spawn_suspended_std(cmd)?;
+    fn spawn_std_with_flags(
+        cmd: &mut std::process::Command,
+        extra_flags: u32,
+    ) -> std::io::Result<(std::process::Child, Self)> {
+        let mut child = spawn_suspended_std_with_flags(cmd, extra_flags)?;
         let proc_handle = child.as_raw_handle() as HANDLE;
         match attach_and_resume(proc_handle) {
             Ok(guard) => Ok((child, guard)),
@@ -612,6 +627,18 @@ impl ProcessTreeGuard {
                 Err(err)
             }
         }
+    }
+
+    pub fn spawn_std(cmd: &mut std::process::Command) -> std::io::Result<(std::process::Child, Self)> {
+        Self::spawn_std_with_flags(cmd, CREATE_NEW_PROCESS_GROUP)
+    }
+
+    pub fn spawn_std_hidden(cmd: &mut std::process::Command) -> std::io::Result<(std::process::Child, Self)> {
+        Self::spawn_std_with_flags(cmd, CREATE_NO_WINDOW)
+    }
+
+    pub fn contains_pid(&self, pid: u32) -> bool {
+        job_contains_pid(&self.job, pid)
     }
 
     pub fn terminate_force(&self) {

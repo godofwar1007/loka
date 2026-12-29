@@ -1,7 +1,7 @@
 use super::*;
 use crate::cli::{kill_recent_descendants, ProcessRoot};
 use crate::quest_storage::{dir_size, in_use, orphans_under, pids_under, process_listing, activate, quest_run_ended, spellings as folder_spellings, stop_processes_in, Layout};
-use loka_shared::platform::process::{is_process_alive, parent_pid, terminate_checked_blocking};
+use loka_shared::platform::process::{is_process_alive, parent_pid, terminate_checked_blocking, ProcessTreeGuard};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
@@ -114,23 +114,22 @@ fn numbers(line: &str, name: &str) -> Vec<u32> {
     line.split_whitespace().filter_map(|word| word.strip_prefix(name)?.parse().ok()).collect()
 }
 
-fn stop_all(pids: impl IntoIterator<Item = u32>) {
-    terminate_checked_blocking(&identify_processes(pids), Duration::ZERO);
-}
-
 struct Helper {
     child: Child,
     pids: Vec<u32>,
     line: String,
     _open: TcpStream,
+    _guard: ProcessTreeGuard,
 }
 
 impl Helper {
     fn start(part: &str, words: &[String]) -> Self {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
-        let child = command(part, words).env(REPORT_TO, server.local_addr().unwrap().to_string()).spawn().unwrap();
+        let mut cmd = command(part, words);
+        cmd.env(REPORT_TO, server.local_addr().unwrap().to_string());
+        let (child, _guard) = ProcessTreeGuard::spawn_std(&mut cmd).unwrap();
         let (line, _open) = first_line(&server);
-        Self { child, pids: numbers(&line, "pid="), line, _open }
+        Self { child, pids: numbers(&line, "pid="), line, _open, _guard }
     }
 
     fn runs(&mut self) -> bool {
@@ -144,10 +143,10 @@ impl Helper {
 
 impl Drop for Helper {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if self.line.starts_with("pid=") {
-            stop_all(self.pids.iter().copied().filter(|pid| *pid != self.child.id()));
+        self._guard.terminate_force();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }
@@ -314,6 +313,7 @@ fn a_folder_size_counts_files_and_never_follows_a_link() {
 struct Bash {
     child: Child,
     mark: String,
+    _guard: ProcessTreeGuard,
 }
 
 impl Bash {
@@ -326,11 +326,15 @@ impl Bash {
         let mut command = Command::new(program);
         command.args(["-c", script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         command.envs(env.iter().map(|(name, value)| (name, value)));
-        Some(Self { child: command.spawn().unwrap(), mark: mark.to_string() })
+        let (child, _guard) = ProcessTreeGuard::spawn_std(&mut command).unwrap();
+        Some(Self { child, mark: mark.to_string(), _guard })
     }
 
     fn rows(&self) -> Vec<Row> {
-        rows(&listing(false).unwrap()).into_iter().filter(|row| row.text.contains(&self.mark)).collect()
+        rows(&listing(false).unwrap())
+            .into_iter()
+            .filter(|row| self._guard.contains_pid(row.pid) && row.text.contains(&self.mark))
+            .collect()
     }
 
     fn find(&self, program: &str) -> Vec<u32> {
@@ -351,9 +355,11 @@ impl Bash {
 
 impl Drop for Bash {
     fn drop(&mut self) {
-        stop_all(self.find(""));
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self._guard.terminate_force();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -387,7 +393,7 @@ fn a_program_is_an_orphan_only_once_its_git_bash_shell_ended() {
     let orphans = || orphans_under(&listing(true).unwrap(), &folder_spellings(&folder.0), 0);
     assert!(orphans().is_empty(), "its shell still runs: {:?}", bash.rows());
     let shells = bash.find("bash.exe");
-    stop_all(shells.iter().copied());
+    terminate_checked_blocking(&identify_processes(shells.iter().copied()), Duration::ZERO);
     assert!(shells.into_iter().all(ends));
     assert_eq!(orphans(), [tail]);
 }
@@ -461,4 +467,20 @@ async fn a_git_bash_program_is_stopped_by_its_tmp_name_even_after_its_folder_is_
         stop_processes_in(&folder.0).await;
         assert!(ends(inner), "deleted {deleted}: {:?}", bash.rows());
     }
+}
+
+#[test]
+fn helper_guard_cleans_up_grandchild_on_panic_without_touching_unrelated_helper() {
+    let mut bystander = Helper::start("waits", &[]);
+    let leaked_child = Arc::new(Mutex::new(None::<u32>));
+    let leaked_slot = leaked_child.clone();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let helper = Helper::start("has a child", &[]);
+        *leaked_slot.lock().unwrap() = Some(helper.pids[1]);
+        panic!("simulated assertion failure");
+    }));
+    assert!(panicked.is_err());
+    let child_pid = leaked_child.lock().unwrap().expect("child pid recorded");
+    assert!(ends(child_pid), "guarded grandchild {child_pid} survived panic");
+    assert!(bystander.runs(), "unrelated helper was touched by panic cleanup");
 }

@@ -492,18 +492,6 @@ mod tests {
         fn rows(&self) -> Vec<Row> {
             rows().unwrap().into_iter().filter(|row| row.command.contains(&self.0)).collect()
         }
-
-        fn stop(&self, which: impl Fn(&Row) -> bool) {
-            let pids: Vec<u32> = self.rows().iter().filter(|row| which(row)).map(|row| row.pid).collect();
-            let targets = crate::platform::process::identify_processes(pids);
-            crate::platform::process::terminate_checked_blocking(&targets, Duration::ZERO);
-        }
-    }
-
-    impl Drop for Marked {
-        fn drop(&mut self) {
-            self.stop(|_| true);
-        }
     }
 
     #[test]
@@ -513,14 +501,24 @@ mod tests {
             return;
         };
         let marked = Marked(format!("30.{}", 100_000 + uuid::Uuid::new_v4().as_u128() % 800_000));
+        let mut bystander_cmd = Command::new("cmd.exe");
+        bystander_cmd
+            .args(["/d", "/c", &format!("ping -n 60 127.0.0.1 >nul & rem {}", marked.0)])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (mut bystander, _bystander_guard) = crate::platform::process::ProcessTreeGuard::spawn_std(&mut bystander_cmd).unwrap();
+
         let script = format!("bash -c 'sleep {}; true'; true", marked.0);
         let mut command = Command::new(bash);
         command.args(["-c", &script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        let shell = Helper(command.spawn().unwrap());
+        let (shell_child, shell_guard) = crate::platform::process::ProcessTreeGuard::spawn_std(&mut command).unwrap();
+        let shell = Helper(shell_child);
         let is_sleep = |row: &Row| !row.command.contains("true");
+        let in_shell = |row: &Row| shell_guard.contains_pid(row.pid);
         let deadline = Instant::now() + Duration::from_secs(20);
         let sleep = loop {
-            let found: Vec<Row> = marked.rows().into_iter().filter(is_sleep).collect();
+            let found: Vec<Row> = marked.rows().into_iter().filter(|row| in_shell(row) && is_sleep(row)).collect();
             if let [row] = &found[..] {
                 break row.pid;
             }
@@ -536,7 +534,7 @@ mod tests {
             assert!(Instant::now() < deadline, "Git Bash left no exited process in between");
             std::thread::sleep(Duration::from_millis(20));
         }
-        let family = marked.rows();
+        let family: Vec<Row> = marked.rows().into_iter().filter(in_shell).collect();
         let parent_of = |pid: u32| family.iter().find(|row| row.pid == pid).map(|row| row.parent);
         let mut chain = vec![sleep];
         while let Some(parent) = parent_of(chain[chain.len() - 1]).filter(|_| chain[chain.len() - 1] != shell.0.id()) {
@@ -544,13 +542,19 @@ mod tests {
         }
         assert_eq!(chain.last(), Some(&shell.0.id()), "{chain:?}");
         assert!(chain.len() >= 4, "sleep, the inner shell and the outer shells: {chain:?}");
-        marked.stop(|row| !is_sleep(row));
+        let shell_pids: Vec<u32> = family.iter().filter(|row| !is_sleep(row)).map(|row| row.pid).collect();
+        let targets = crate::platform::process::identify_processes(shell_pids);
+        crate::platform::process::terminate_checked_blocking(&targets, Duration::ZERO);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while marked.rows().iter().any(|row| row.parent != ORPHAN_PARENT) {
+        while marked.rows().into_iter().filter(in_shell).any(|row| row.parent != ORPHAN_PARENT) {
             assert!(Instant::now() < deadline, "sleep is an orphan once no shell runs");
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert_eq!(marked.rows().iter().map(|row| row.pid).collect::<Vec<_>>(), [sleep]);
+        assert_eq!(marked.rows().into_iter().filter(in_shell).map(|row| row.pid).collect::<Vec<_>>(), [sleep]);
+        assert!(bystander.try_wait().unwrap().is_none(), "bystander sharing marker text must not be stopped");
+        drop(shell_guard);
+        drop(shell);
+        assert!(bystander.try_wait().unwrap().is_none(), "bystander sharing marker text must survive guard drop");
     }
 
     #[test]
@@ -565,11 +569,21 @@ mod tests {
         std::fs::write(dir.join("log"), "").unwrap();
         let marked = Marked(name);
         let mut command = Command::new(bash);
-        command.args(["-c", r#"tail -f "$(cygpath -u "$LOKA_DIR")/log"; true"#]).env("LOKA_DIR", &dir);
-        let shell = Helper(command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+        command
+            .args(["-c", r#"tail -f "$(cygpath -u "$LOKA_DIR")/log"; true"#])
+            .env("LOKA_DIR", &dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (shell_child, shell_guard) = crate::platform::process::ProcessTreeGuard::spawn_std(&mut command).unwrap();
+        let shell = Helper(shell_child);
         let deadline = Instant::now() + Duration::from_secs(20);
         let seen = loop {
-            let tails: Vec<Row> = marked.rows().into_iter().filter(|row| row.command.contains("-f ")).collect();
+            let tails: Vec<Row> = marked
+                .rows()
+                .into_iter()
+                .filter(|row| shell_guard.contains_pid(row.pid) && row.command.contains("-f "))
+                .collect();
             if let [tail] = &tails[..] {
                 break tail.command.clone();
             }
@@ -578,8 +592,18 @@ mod tests {
         };
         let forms = crate::platform::path_aliases(&dir);
         drop(marked);
+        shell_guard.terminate_force();
+        drop(shell_guard);
         drop(shell);
-        std::fs::remove_dir_all(&dir).unwrap();
+        let mut removed = false;
+        for _ in 0..50 {
+            if std::fs::remove_dir_all(&dir).is_ok() {
+                removed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(removed, "failed to remove {}", dir.display());
         println!("Git Bash wrote: {seen}");
         assert!(forms.iter().any(|form| mentions(&seen, &form.display().to_string())), "{seen}: {forms:?}");
     }

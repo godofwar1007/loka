@@ -1,5 +1,9 @@
 use loka_shared::platform::ipc::{connect_within, SyncIpcStream};
-use loka_shared::platform::process::{identify_processes, is_process_alive, terminate_checked_blocking};
+use loka_shared::platform::process::{identify_processes, is_process_alive};
+#[cfg(unix)]
+use loka_shared::platform::process::terminate_checked_blocking;
+#[cfg(windows)]
+use loka_shared::platform::process::ProcessTreeGuard;
 use loka_shared::platform::HOME_VAR;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -92,11 +96,23 @@ impl Place {
             .stdout(std::fs::File::create(self.0.join("log")).unwrap())
             .stderr(std::fs::File::create(self.0.join("errors")).unwrap());
         #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0000_0200);
-        change(&mut command);
-        let child = command.spawn().unwrap();
+        let (child, _guard) = {
+            change(&mut command);
+            ProcessTreeGuard::spawn_std(&mut command).unwrap()
+        };
+        #[cfg(unix)]
+        let child = {
+            change(&mut command);
+            command.spawn().unwrap()
+        };
         let socket = self.root().join("workers").join(format!("{}.sock", child.id()));
-        let mut runner = Runner { child, socket, logs: self.0.clone() };
+        let mut runner = Runner {
+            child,
+            #[cfg(windows)]
+            _guard,
+            socket,
+            logs: self.0.clone(),
+        };
         let until = Instant::now() + PATIENCE;
         while runner.ask("status").is_none() {
             assert!(runner.child.try_wait().unwrap().is_none() && Instant::now() < until, "the runner did not start:\n{}", runner.text());
@@ -114,6 +130,8 @@ impl Drop for Place {
 
 struct Runner {
     child: Child,
+    #[cfg(windows)]
+    _guard: ProcessTreeGuard,
     socket: PathBuf,
     logs: PathBuf,
 }
@@ -141,8 +159,13 @@ impl Runner {
 
 impl Drop for Runner {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        self._guard.terminate_force();
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -445,6 +468,7 @@ impl Leftover {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Leftover {
     fn drop(&mut self) {
         terminate_checked_blocking(&identify_processes([self.0]), Duration::ZERO);
@@ -632,17 +656,18 @@ mod windows {
             .env("WORLD_TASK_SANDBOX", "off")
             .env("WORLD_RUNNER_DRAIN_SECS", "1")
             .stdin(Stdio::null());
-            std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
-            let output = cmd.output().unwrap();
+            let host_err = place.0.join("host_err");
+            let (status, host_stderr) = run_bounded_host(&mut cmd, &host_err, Duration::from_secs(90))
+                .unwrap_or_else(|msg| panic!("events={events} {msg}"));
             let pids_text = std::fs::read_to_string(&marker).unwrap_or_default();
             let spawned: Vec<Leftover> = pids_text.split_whitespace().filter_map(|p| p.parse::<u32>().ok()).map(Leftover).collect();
             let logs = format!(
                 "{}\n{}\n{}",
                 std::fs::read_to_string(&log_file).unwrap_or_default(),
                 std::fs::read_to_string(&err_file).unwrap_or_default(),
-                String::from_utf8_lossy(&output.stderr)
+                host_stderr
             );
-            assert!(output.status.success(), "events={events} status={:?}\n{logs}", output.status);
+            assert!(status.success(), "events={events} status={status:?}\n{logs}");
             assert!(logs.contains("ignoring repeated stop signal"), "events={events} missing repeated signal log\n{logs}");
             let result = api.result_of(&lease).unwrap_or_else(|| panic!("events={events} no completion reported\n{logs}"));
             assert_eq!(result["error"].as_str(), Some(loka_shared::runners::RUNNER_INTERRUPTED_ERROR), "events={events} result={result}\n{logs}");
@@ -680,27 +705,34 @@ mod windows {
         (starter, inner)
     }
 
-    fn wait_for_no_git_msys_processes(bash: &Path) {
+    fn wait_for_no_git_msys_processes(bash: &Path) -> Vec<String> {
         let usr_bin = bash
             .parent()
             .and_then(Path::parent)
             .map(|root| root.join("usr").join("bin").to_string_lossy().to_lowercase());
         let until = Instant::now() + Duration::from_secs(45);
+        let mut busy = Vec::new();
         while Instant::now() < until {
             let Some(list) = loka_shared::platform::process::list_commands_with_parent_blocking(false) else {
-                return;
+                return Vec::new();
             };
-            let busy = list.text.lines().any(|line| {
-                let lower = line.to_lowercase();
-                usr_bin.as_deref().is_some_and(|dir| lower.contains(dir))
-                    || lower.contains("bash.exe")
-                    || lower.contains("sleep.exe")
-            });
-            if !busy {
-                return;
+            busy = list
+                .text
+                .lines()
+                .filter(|line| {
+                    let lower = line.to_lowercase();
+                    usr_bin.as_deref().is_some_and(|dir| lower.contains(dir))
+                        || lower.contains("bash.exe")
+                        || lower.contains("sleep.exe")
+                })
+                .map(str::to_string)
+                .collect();
+            if busy.is_empty() {
+                return busy;
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+        busy
     }
 
     fn wait_within(limit: Duration, mut what: impl FnMut() -> bool) -> bool {
@@ -711,7 +743,7 @@ mod windows {
         what()
     }
 
-    fn assert_git_bash_tmp_is_unpinned(bash: &Path) {
+    fn assert_git_bash_tmp_is_unpinned(bash: &Path, leftover: &[String]) {
         let probe_dir = std::env::temp_dir().join(format!("loka-tmp-probe-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&probe_dir).unwrap();
         let expected = loka_shared::platform::normal_path(std::fs::canonicalize(&probe_dir).unwrap());
@@ -740,11 +772,11 @@ mod windows {
             .map(loka_shared::platform::normal_path)
             .unwrap_or_else(|_| PathBuf::from(&raw));
         let _ = std::fs::remove_dir_all(&probe_dir);
-        wait_for_no_git_msys_processes(bash);
+        let after = wait_for_no_git_msys_processes(bash);
         assert_eq!(
             actual,
             expected,
-            "Another Git Bash process on this machine already pinned /tmp to {} (probe set TEMP={}); close other Git Bash processes and re-run",
+            "Another Git Bash process on this machine already pinned /tmp to {} (probe set TEMP={}); close other Git Bash processes and re-run (before={leftover:?}, after={after:?})",
             actual.display(),
             expected.display()
         );
@@ -756,8 +788,8 @@ mod windows {
             panic!("Git Bash is not installed; cannot run git_bash_hold_pins_tmp_survives_cleanup_and_ends_with_runner");
         };
         let _exclusive = RUNNER_ACCESS.write().unwrap_or_else(|e| e.into_inner());
-        wait_for_no_git_msys_processes(&bash);
-        assert_git_bash_tmp_is_unpinned(&bash);
+        let leftover = wait_for_no_git_msys_processes(&bash);
+        assert_git_bash_tmp_is_unpinned(&bash, &leftover);
         let (api, place) = (Api::new(), Place::exclusive());
         fake_opencode(&place.0.join("bin"));
         let normal_temp = loka_shared::platform::normal_path(std::fs::canonicalize(place.0.join("temp")).unwrap());
@@ -933,14 +965,14 @@ mod windows {
             .env("WORLD_RUNNER_DRAIN_SECS", drain_secs)
             .env("WORLD_TASK_SANDBOX", "off")
             .stdin(Stdio::null());
-        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
-        let output = command.output().unwrap();
-        let status = output.status;
+        let host_err = place.0.join("host_err");
+        let (status, host_stderr) = run_bounded_host(&mut command, &host_err, Duration::from_secs(90))
+            .unwrap_or_else(|msg| panic!("ctrl event {event}: {msg}"));
         let logs = format!(
             "{}\n{}\n{}",
             std::fs::read_to_string(&log_file).unwrap_or_default(),
             std::fs::read_to_string(&err_file).unwrap_or_default(),
-            String::from_utf8_lossy(&output.stderr)
+            host_stderr
         );
         assert!(wait_for(|| api.result_of(&lease).is_some()), "no completion after ctrl event {event} (host status={status:?}):\n{logs}");
         let result = api.result_of(&lease).unwrap();
@@ -1443,7 +1475,7 @@ mod windows {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut user_child = user_cmd.spawn().unwrap();
+        let user_child = OwnedChild(user_cmd.spawn().unwrap());
         let user_server = wait_pid(&user_pid_file, "user server failed to start");
         assert!(user_server.runs());
 
@@ -1473,8 +1505,7 @@ mod windows {
         runner.child.wait().unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert!(user_server.runs(), "user process {} was touched by runner kill", user_server.0);
-        let _ = user_child.kill();
-        let _ = user_child.wait();
+        drop(user_child);
     }
 
     #[test]
@@ -1591,5 +1622,173 @@ mod windows {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(!mcp_srv.runs(), "shared MCP server {} survived hard runner kill after 5s", mcp_srv.0);
+    }
+
+    struct OwnedChild(Child);
+
+    impl OwnedChild {
+        fn stop(&mut self) {
+            let _ = self.0.kill();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while matches!(self.0.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                self.stop();
+            }
+        }
+    }
+
+    fn run_bounded_host(command: &mut Command, err_path: &Path, limit: Duration) -> Result<(ExitStatus, String), String> {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(err_path).map_err(|e| format!("create host stderr: {e}"))?);
+        let (mut child, guard) = ProcessTreeGuard::spawn_std_hidden(command).map_err(|e| format!("spawn host: {e}"))?;
+        let deadline = Instant::now() + limit;
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(|e| format!("try_wait host: {e}"))? {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let stderr = std::fs::read_to_string(err_path).unwrap_or_default();
+        match status {
+            Some(status) => {
+                drop(guard);
+                Ok((status, stderr))
+            }
+            None => {
+                guard.terminate_force();
+                let reap = Instant::now() + Duration::from_secs(5);
+                while matches!(child.try_wait(), Ok(None)) && Instant::now() < reap {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                drop(guard);
+                Err(format!("host timed out after {}ms:\n{stderr}", limit.as_millis()))
+            }
+        }
+    }
+
+    #[test]
+    fn leftover_watcher_drop_never_kills_replacement_process() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/d", "/c", "ping -n 60 127.0.0.1 >nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (mut replacement, _guard) = ProcessTreeGuard::spawn_std_hidden(&mut cmd).unwrap();
+        let pid = replacement.id();
+        let watcher = Leftover(pid);
+        assert!(watcher.runs());
+        drop(watcher);
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(replacement.try_wait().unwrap().is_none(), "dropping Leftover must never kill replacement pid {pid}");
+    }
+
+    #[test]
+    fn guard_cleans_up_tree_on_assertion_failure_without_touching_bystander() {
+        let dir = std::env::temp_dir().join(format!("loka-b4-panic-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let child_pid_file = dir.join("child.pid");
+        let mut bystander_cmd = Command::new("cmd.exe");
+        bystander_cmd
+            .args(["/d", "/c", "ping -n 60 127.0.0.1 >nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (mut bystander, _bystander_guard) = ProcessTreeGuard::spawn_std_hidden(&mut bystander_cmd).unwrap();
+
+        let pid_out = child_pid_file.clone();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let mut cmd = Command::new("node");
+            cmd.args([
+                "-e",
+                "const fs=require('fs'),cp=require('child_process'); const c=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'}); fs.writeFileSync(process.argv[1],String(c.pid)); setInterval(()=>{},1000);",
+                pid_out.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+            let (_parent, _guard) = ProcessTreeGuard::spawn_std_hidden(&mut cmd).unwrap();
+            assert!(wait_for(|| read_pid_file(&pid_out).is_some()), "grandchild did not write pid");
+            panic!("simulated assertion failure");
+        }));
+        assert!(panicked.is_err());
+        let grandchild = read_pid_file(&child_pid_file).expect("grandchild pid recorded");
+        assert!(wait_for(|| !is_process_alive(grandchild)), "grandchild {grandchild} survived panic guard drop");
+        assert!(bystander.try_wait().unwrap().is_none(), "bystander was touched by panic cleanup");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ctrl_c_host_and_parent_wait_both_bound_stuck_helpers() {
+        let dir = std::env::temp_dir().join(format!("loka-m1-stuck-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = compile_ctrl_c_host(&dir);
+        let stuck_src = dir.join("stuck.rs");
+        let stuck_bin = dir.join("stuck.exe");
+        std::fs::write(
+            &stuck_src,
+            r#"extern "system" {
+    fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+}
+extern "system" fn ignore(_event: u32) -> i32 { 1 }
+fn main() {
+    unsafe { SetConsoleCtrlHandler(Some(ignore), 1); }
+    if let Ok(marker) = std::env::var("STUCK_MARKER") {
+        let _ = std::fs::write(marker, std::process::id().to_string());
+    }
+    std::thread::sleep(std::time::Duration::from_secs(60));
+}
+"#,
+        )
+        .unwrap();
+        let built = Command::new("rustc").arg("-o").arg(&stuck_bin).arg(&stuck_src).output().unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+
+        let marker = dir.join("marker.pid");
+        let log_file = dir.join("log");
+        let err_file = dir.join("err");
+        let host_err = dir.join("host_err");
+        let mut cmd = Command::new(&host);
+        cmd.args([
+            stuck_bin.as_os_str(),
+            marker.as_os_str(),
+            std::ffi::OsStr::new("0"),
+            log_file.as_os_str(),
+            err_file.as_os_str(),
+            std::ffi::OsStr::new("50"),
+            std::ffi::OsStr::new("40"),
+            std::ffi::OsStr::new("400"),
+        ])
+        .env("STUCK_MARKER", &marker);
+        let started = Instant::now();
+        let (status, stderr) = run_bounded_host(&mut cmd, &host_err, Duration::from_secs(15)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10), "ctrl_c_host waited too long: {:?}", started.elapsed());
+        assert_eq!(status.code(), Some(9), "expected timeout exit 9, got {status:?}:\n{stderr}");
+        let stuck_pid = read_pid_file(&marker).expect("stuck helper recorded pid");
+        assert!(wait_for(|| !is_process_alive(stuck_pid)), "stuck helper {stuck_pid} survived host timeout");
+
+        let host_err2 = dir.join("host_err2");
+        let mut stuck_host = Command::new(&stuck_bin);
+        let marker2 = dir.join("marker2.pid");
+        stuck_host.env("STUCK_MARKER", &marker2);
+        let started2 = Instant::now();
+        let err = run_bounded_host(&mut stuck_host, &host_err2, Duration::from_millis(400)).unwrap_err();
+        assert!(started2.elapsed() < Duration::from_secs(5), "parent wait took too long: {:?}", started2.elapsed());
+        assert!(err.contains("timed out"), "{err}");
+        if let Some(pid2) = read_pid_file(&marker2) {
+            assert!(wait_for(|| !is_process_alive(pid2)), "stuck host {pid2} survived parent timeout");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
