@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use loka_shared::platform::{disk_bytes, is_same_folder};
+use loka_shared::platform::{SUPPORTS_COMMAND_LINE_REAP, disk_bytes, is_same_folder};
 pub(crate) use loka_shared::platform::process::mentions;
 use loka_shared::platform::process::{
-    ProcessId, ProcessJob, ProcessTreeGuard, identify_processes, leftover_trees, list_commands, list_commands_with_parent,
+    ProcessId, ProcessJob, ProcessTreeGuard, identify_processes, list_commands, list_commands_with_parent,
 };
 use loka_shared::run_recording::LOW_DISK_BYTES;
 use tracing::warn;
@@ -248,8 +248,10 @@ impl Drop for Active {
         if let Some(job) = ended_job {
             job.terminate();
         }
-        if let (Some((layout, quest)), Ok(runtime)) = (self.quest.take(), tokio::runtime::Handle::try_current()) {
-            runtime.spawn(async move { quest_run_ended(&layout, quest).await });
+        if SUPPORTS_COMMAND_LINE_REAP {
+            if let (Some((layout, quest)), Ok(runtime)) = (self.quest.take(), tokio::runtime::Handle::try_current()) {
+                runtime.spawn(async move { quest_run_ended(&layout, quest).await });
+            }
         }
     }
 }
@@ -447,7 +449,17 @@ pub(crate) async fn remove_temp_dir(dir: PathBuf) -> Option<u64> {
     }
     let measured = dir.clone();
     let bytes = tokio::task::spawn_blocking(move || dir_size(&measured)).await.unwrap_or(0);
-    stop_processes_in(&dir).await;
+    if SUPPORTS_COMMAND_LINE_REAP {
+        stop_processes_in(&dir).await;
+    } else {
+        let Some(listing) = process_listing().await else {
+            warn!(dir = %dir.display(), "Could not list processes; deferring private temp dir removal");
+            return None;
+        };
+        if in_use(&listing, &dir) {
+            return None;
+        }
+    }
     match tokio::fs::remove_dir_all(&dir).await {
         Ok(()) => Some(bytes),
         Err(error) => {
@@ -496,6 +508,9 @@ async fn terminate(targets: Vec<ProcessId>, reason: &str) {
 }
 
 pub(crate) async fn stop_processes_in(dir: &Path) {
+    if !SUPPORTS_COMMAND_LINE_REAP {
+        return;
+    }
     let Some(listing) = list_commands().await else {
         return;
     };
@@ -520,6 +535,9 @@ async fn orphan_listing() -> Option<String> {
 }
 
 pub(crate) async fn quest_run_ended(layout: &Layout, quest: Uuid) {
+    if !SUPPORTS_COMMAND_LINE_REAP {
+        return;
+    }
     if quest_running(&crate::cli::quest_temp_name(quest)) {
         return;
     }
@@ -531,7 +549,7 @@ pub(crate) async fn quest_run_ended(layout: &Layout, quest: Uuid) {
         return;
     };
     let orphans = identify_processes(orphans_under(&listing, &temps, std::process::id()));
-    terminate(leftover_trees(orphans).await, "its run ended").await;
+    terminate(orphans, "its run ended").await;
 }
 
 pub(crate) fn quest_folders(layout: &Layout) -> Vec<QuestFolder> {
@@ -744,6 +762,7 @@ mod tests {
         assert_eq!(pids, vec![101, 107], "only orphans carrying this quest's temp folder, never an editor or shell that merely sits in the checkout, never ours, never a live parent's child: {pids:?}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn removing_a_quest_folder_stops_what_still_runs_in_it() {
         let dir = std::env::temp_dir().join(format!("loka-qs-stop-{}", Uuid::new_v4()));
@@ -769,6 +788,7 @@ mod tests {
         child.kill().await.unwrap();
     }
 
+    #[cfg(unix)]
     async fn orphan_in(dir: &Path) -> Option<u32> {
         std::fs::create_dir_all(dir).unwrap();
         let status = tokio::process::Command::new("sh")
@@ -785,6 +805,7 @@ mod tests {
         found.first().copied()
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn when_a_quests_last_run_ends_its_orphaned_test_database_stops_and_while_another_run_lives_it_stays() {
         let local = Local::new();
@@ -817,8 +838,10 @@ mod tests {
         assert!(stopped, "the run ended, so its test database was stopped");
     }
 
+    #[cfg(unix)]
     struct TempGuard(PathBuf);
 
+    #[cfg(unix)]
     impl Drop for TempGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);

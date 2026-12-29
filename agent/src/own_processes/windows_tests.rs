@@ -1,6 +1,6 @@
 use super::*;
 use crate::cli::{kill_recent_descendants, ProcessRoot};
-use crate::quest_storage::{dir_size, in_use, orphans_under, pids_under, process_listing, activate, quest_run_ended, spellings as folder_spellings, stop_processes_in, Layout};
+use crate::quest_storage::{dir_size, in_use, orphans_under, pids_under, process_listing, activate, quest_run_ended, remove_temp_dir, spellings as folder_spellings, stop_processes_in, Layout};
 use loka_shared::platform::process::{is_process_alive, parent_pid, terminate_checked_blocking, ProcessTreeGuard};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
@@ -181,25 +181,6 @@ impl Drop for Folder {
 }
 
 #[tokio::test]
-async fn a_leftover_program_is_stopped_in_every_spelling_and_a_neighbour_is_not() {
-    let folder = Folder::new();
-    let mut forms = folder_spellings(&folder.0);
-    forms.push(folder.slashed());
-    assert!(forms.len() >= 4, "{forms:?}");
-    let mut leftovers: Vec<Helper> = forms.iter().map(|form| Helper::start("waits", std::slice::from_ref(form))).collect();
-    let mut neighbour = Helper::start("waits", &[format!("{}cd", folder.text())]);
-    let listing = process_listing().await.unwrap();
-    for (leftover, form) in leftovers.iter().zip(&forms) {
-        assert!(pids_under(&listing, &folder_spellings(&folder.0), 0).contains(&leftover.child.id()), "{form}");
-        let own_row: Vec<&str> = listing.lines().filter(|line| line.starts_with(&format!("{} ", leftover.child.id()))).collect();
-        assert!(in_use(&own_row.join("\n"), &folder.0), "{form}");
-    }
-    stop_processes_in(&folder.0).await;
-    assert!(leftovers.iter_mut().all(|leftover| !leftover.runs()));
-    assert!(neighbour.runs());
-}
-
-#[tokio::test]
 async fn a_program_whose_parent_ended_is_an_orphan_and_one_with_a_parent_is_not() {
     let folder = Folder::new();
     let mut ended = Helper::start("leaves a child", &[folder.text()]);
@@ -219,43 +200,56 @@ fn a_stop_command_never_owns_itself_or_the_programs_above_it() {
 }
 
 #[test]
-fn stop_by_port_reaches_only_programs_of_this_folder() {
-    let (mine, theirs) = (Folder::new(), Folder::new());
-    let mut my_server = Helper::start("listens", &[mine.text()]);
-    let mut their_server = Helper::start("listens", &[theirs.text()]);
-    let stop = |server: &Helper| run(&[mine.text(), "--port".into(), numbers(&server.line, "port=")[0].to_string()]);
-    assert_eq!(stop(&their_server), Ok(1));
-    assert!(their_server.runs());
-    assert_eq!(stop(&my_server), Ok(0));
-    assert!(!my_server.runs());
-}
-
-#[test]
-fn stop_by_process_id_reaches_only_programs_of_this_folder() {
-    let (mine, theirs) = (Folder::new(), Folder::new());
-    let mut my_program = Helper::start("waits", &[mine.text()]);
-    let mut their_program = Helper::start("waits", &[theirs.text()]);
-    let mut other_program = Helper::start("waits", &[]);
-    for program in [&mut their_program, &mut other_program] {
-        assert_eq!(run(&[mine.text(), program.child.id().to_string()]), Ok(1));
-        assert!(program.runs());
+fn standalone_stop_refuses_on_windows_without_killing_anything() {
+    let folder = Folder::new();
+    let mut server = Helper::start("listens", &[folder.text()]);
+    let port = numbers(&server.line, "port=")[0].to_string();
+    let pid = server.child.id().to_string();
+    for args in [
+        vec![folder.text()],
+        vec![folder.text(), pid],
+        vec![folder.text(), "--port".into(), port],
+    ] {
+        let err = run(&args).expect_err("standalone stop must refuse on Windows");
+        assert!(err.contains("not supported on Windows"), "{err}");
+        assert_eq!(gate(&args), 2);
     }
-    assert_eq!(run(&[mine.text(), my_program.child.id().to_string(), their_program.child.id().to_string()]), Ok(1));
-    assert!(!my_program.runs() && their_program.runs());
+    assert!(server.runs(), "refused standalone stop must never kill any process");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn what_a_run_left_behind_stays_until_the_last_run_of_its_quest_ends() {
+async fn last_run_cleanup_and_folder_removal_never_stop_outside_bystander_with_matching_temp_path() {
     let folder = Folder::new();
     let layout = Layout::runner(&folder.0);
-    let mut ended = Helper::start("leaves a child", &[folder.text()]);
-    wait_until_ended(&mut ended.child);
-    let [first, last] = [(); 2].map(|_| activate(&layout, uuid::Uuid::new_v4(), Some(folder.1)));
-    drop(first);
+    let mut orphaned_bystander = Helper::start("leaves a child", &[folder.text()]);
+    wait_until_ended(&mut orphaned_bystander.child);
+    let orphan_pid = orphaned_bystander.pids[0];
+    let mut live_bystander = Helper::start("waits", &[folder.text()]);
+    let suffix_match = format!(r"D:\archive\tmp\{}\log", folder.0.file_name().unwrap().to_string_lossy());
+    let mut suffix_bystander = Helper::start("waits", &[suffix_match]);
+
+    let listing = process_listing().await.unwrap();
+    assert!(pids_under(&listing, &folder_spellings(&folder.0), 0).contains(&live_bystander.child.id()));
+    assert!(in_use(&listing, &folder.0));
+
+    let active = activate(&layout, uuid::Uuid::new_v4(), Some(folder.1));
+    drop(active);
     quest_run_ended(&layout, folder.1).await;
-    assert!(is_process_alive(ended.pids[0]), "another run of the quest may still use it");
-    drop(last);
-    assert!(ends(ended.pids[0]));
+    stop_processes_in(&folder.0).await;
+    let deferred = remove_temp_dir(folder.0.clone()).await;
+    assert_eq!(deferred, None, "remove_temp_dir must defer when a process references the folder");
+    assert!(folder.0.is_dir(), "deferred folder must remain on disk");
+    assert!(is_process_alive(orphan_pid), "orphaned outside bystander must survive cleanup");
+    assert!(live_bystander.runs(), "live outside bystander must survive cleanup");
+    assert!(suffix_bystander.runs(), "suffix-matching outside bystander must survive cleanup");
+
+    drop(orphaned_bystander);
+    drop(live_bystander);
+    drop(suffix_bystander);
+    assert!(ends(orphan_pid));
+    let removed = remove_temp_dir(folder.0.clone()).await;
+    assert!(removed.is_some(), "idle folder with no referencing processes should be removed");
+    assert!(!folder.0.exists());
 }
 
 #[derive(Clone, Default)]
@@ -398,40 +392,6 @@ fn a_program_is_an_orphan_only_once_its_git_bash_shell_ended() {
     assert_eq!(orphans(), [tail]);
 }
 
-#[tokio::test]
-async fn a_server_left_in_the_background_by_git_bash_stops_with_everything_below_it() {
-    if Command::new("node").arg("--version").output().is_err() {
-        eprintln!("skipped: node is not installed");
-        return;
-    }
-    let (folder, neighbour) = (Folder::new(), Folder::new());
-    let start = |folder: &Folder| {
-        let place = folder.slashed();
-        let server = "require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', process.argv[2]], { stdio: 'ignore' }); setInterval(() => {}, 1000)";
-        std::fs::write(folder.0.join("server.js"), server).unwrap();
-        Bash::run(&format!("node {place}/server.js {place} & exit 0"), &place, &[])
-    };
-    let (Some(mut bash), Some(other)) = (start(&folder), start(&neighbour)) else { return };
-    let servers = |bash: &Bash| {
-        let until = Instant::now() + Duration::from_secs(20);
-        loop {
-            let found = bash.find("node");
-            if found.len() == 2 {
-                return found;
-            }
-            assert!(Instant::now() < until, "{:?}", bash.rows());
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    };
-    let (mine, theirs) = (servers(&bash), servers(&other));
-    wait_until_ended(&mut bash.child);
-    let orphans = orphans_under(&listing(true).unwrap(), &folder_spellings(&folder.0), std::process::id());
-    assert!(!orphans.is_empty() && mine.iter().all(|pid| !orphans.contains(pid)), "Git Bash keeps a copy of itself above node: {:?}", bash.rows());
-    quest_run_ended(&Layout::runner(&folder.0), folder.1).await;
-    assert!(mine.into_iter().all(ends), "{:?}", bash.rows());
-    assert!(theirs.into_iter().all(is_process_alive), "another quest's server was stopped");
-}
-
 #[test]
 fn a_stop_command_never_owns_the_git_bash_shell_above_it() {
     let folder = Folder::new();
@@ -443,30 +403,6 @@ fn a_stop_command_never_owns_the_git_bash_shell_above_it() {
     let Some(_bash) = Bash::run(&script, &folder.slashed(), &env) else { return };
     let (line, _) = first_line(&server);
     assert_eq!(numbers(&line, "pid="), [other.child.id()], "{line}");
-}
-
-#[test]
-fn stopping_a_git_bash_shell_also_stops_its_program() {
-    let folder = Folder::new();
-    let Some((bash, tail)) = follow_a_log(&folder, "") else { return };
-    assert_eq!(run(&[folder.text(), bash.child.id().to_string()]), Ok(0));
-    assert!(ends(tail), "{:?}", bash.rows());
-}
-
-#[tokio::test]
-async fn a_git_bash_program_is_stopped_by_its_tmp_name_even_after_its_folder_is_gone() {
-    for deleted in [false, true] {
-        let folder = Folder::new();
-        let name = folder.0.file_name().unwrap().to_str().unwrap().to_string();
-        let script = r#"bash -c 'sleep 30; true' "$(cygpath -u "$TEST_FOLDER")"; true"#;
-        let Some(bash) = Bash::run(script, &name, &[("TEST_FOLDER", folder.text())]) else { return };
-        let inner = bash.wait_for("bash.exe");
-        if deleted {
-            std::fs::remove_dir_all(&folder.0).unwrap();
-        }
-        stop_processes_in(&folder.0).await;
-        assert!(ends(inner), "deleted {deleted}: {:?}", bash.rows());
-    }
 }
 
 #[test]

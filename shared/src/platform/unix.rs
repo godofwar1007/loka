@@ -28,6 +28,7 @@ pub const SUPPORTS_TERMINALS: bool = true;
 pub const SUPPORTS_SCRIPT_SCHEDULES: bool = true;
 pub const SUPPORTS_CONDITIONAL_SCHEDULES: bool = true;
 pub const SUPPORTS_CHAT_SHELL: bool = true;
+pub const SUPPORTS_COMMAND_LINE_REAP: bool = true;
 pub const SHELLS_OFF_TEXT: &str = "Terminals from other devices are off on this Mac. Turn them on in the Loka app on it, under Devices.";
 pub const CLAUDE_NOT_FOUND: &str = "Claude Code is not installed on this device, or Loka cannot find the claude command. Install it (curl -fsSL https://claude.ai/install.sh | bash) or put it on the PATH, then restart the Loka app or runner.";
 pub const CLAUDE_PREFLIGHT_HINT: &str = "install Claude Code (curl -fsSL https://claude.ai/install.sh | bash) and sign in with `claude` (or set CLAUDE_CODE_OAUTH_TOKEN)";

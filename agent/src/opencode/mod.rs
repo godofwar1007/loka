@@ -392,8 +392,15 @@ async fn write_branch_session(rewritten: &serde_json::Value) -> Result<RunConfig
 
 async fn branch(opts: &CliOptions<'_>, config: Option<&Path>, sid: &str, keep_through: Option<&str>) -> Result<String> {
     let mut export = base_command(opts, config, None)?;
-    export.arg("export").arg(sid).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    let out = export.output().await.context("Failed to run opencode export")?;
+    export
+        .arg("export")
+        .arg(sid)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let export_child = crate::cli::spawn_in_job(&mut export).context("Failed to run opencode export")?;
+    let out = export_child.wait_with_output().await.context("Failed to run opencode export")?;
     anyhow::ensure!(out.status.success(), "opencode export failed for session {sid}");
     let text = String::from_utf8_lossy(&out.stdout);
     let json = text.find('{').map(|at| &text[at..]).context("opencode export printed no session")?;
@@ -403,8 +410,15 @@ async fn branch(opts: &CliOptions<'_>, config: Option<&Path>, sid: &str, keep_th
     let (session, rewritten) = rewrite_export(exported, &directory, &project, &path, keep_through)?;
     let guard = write_branch_session(&rewritten).await?;
     let mut import = base_command(opts, config, None)?;
-    import.arg("import").arg(&guard.file).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    let status = import.status().await.context("Failed to run opencode import")?;
+    import
+        .arg("import")
+        .arg(&guard.file)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut import_child = crate::cli::spawn_in_job(&mut import).context("Failed to run opencode import")?;
+    let status = import_child.wait().await.context("Failed to run opencode import")?;
     anyhow::ensure!(status.success(), "opencode import failed");
     Ok(session)
 }

@@ -831,10 +831,9 @@ mod windows {
             .agent(&["stop", q1_temp.to_str().unwrap(), &starter_pid.to_string(), &inner_pid.to_string()])
             .output()
             .unwrap();
-        let stop_stdout = String::from_utf8_lossy(&stop_out.stdout);
-        assert!(!stop_out.status.success(), "loka-agent stop must refuse runner Git Bash: {stop_stdout}");
-        assert!(stop_stdout.contains(&format!("Left process {starter_pid} alone")), "{stop_stdout}");
-        assert!(stop_stdout.contains(&format!("Left process {inner_pid} alone")), "{stop_stdout}");
+        let stop_stderr = String::from_utf8_lossy(&stop_out.stderr);
+        assert!(!stop_out.status.success(), "loka-agent stop must refuse runner Git Bash: {stop_stderr}");
+        assert!(stop_stderr.contains("not supported on Windows yet"), "{stop_stderr}");
         assert!(is_process_alive(starter_pid), "loka-agent stop killed starter Git Bash");
         assert!(is_process_alive(inner_pid), "loka-agent stop killed inner Git Bash");
 
@@ -1790,5 +1789,82 @@ fn main() {
             assert!(wait_for(|| !is_process_alive(pid2)), "stuck host {pid2} survived parent timeout");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outside_bystander_with_identical_temp_arg_survives_quest_end_removal_and_restart() {
+        let Some(bash) = bash() else {
+            panic!("Git Bash is not installed");
+        };
+        assert!(Command::new("node").arg("--version").output().is_ok(), "node is not installed");
+        let (api, place) = (Api::new(), Place::new());
+        fake_opencode(&place.0.join("bin"));
+        let id = uuid::Uuid::new_v4();
+        let task_id = uuid::Uuid::new_v4();
+        let quest_temp = place.quest_temp(&task_id.to_string());
+
+        let bystander_pid_file = place.0.join("bystander.pid");
+        let quest_pid_file = place.0.join("quest.pid");
+        let release = place.0.join("go");
+
+        let mut launcher = Command::new("node");
+        launcher
+            .args([
+                "-e",
+                "const fs=require('fs'),cp=require('child_process'); const c=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)',process.argv[2]],{detached:true,stdio:'ignore'}); fs.writeFileSync(process.argv[1],String(c.pid)); c.unref();",
+                bystander_pid_file.to_str().unwrap(),
+                quest_temp.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (mut launcher_child, _bystander_guard) = ProcessTreeGuard::spawn_std_hidden(&mut launcher).unwrap();
+        let bystander = wait_pid(&bystander_pid_file, "outside bystander did not start");
+        let reap = Instant::now() + Duration::from_secs(5);
+        while matches!(launcher_child.try_wait(), Ok(None)) && Instant::now() < reap {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(bystander.runs(), "orphaned outside bystander must be alive");
+
+        let quest_pid_posix = quest_pid_file.display().to_string().replace('\\', "/");
+        let quest_temp_posix = quest_temp.display().to_string().replace('\\', "/");
+        let script = format!(
+            r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{quest_pid_posix}" > server.js; node server.js "{quest_temp_posix}" </dev/null >/dev/null 2>&1 & while [ ! -s "{quest_pid_posix}" ]; do sleep 0.05; done"#
+        );
+        let prompt = format!(
+            "bash: {}\nwait_file: {}\nscript: {script}\n",
+            bash.display(),
+            release.display()
+        );
+        let job = quest_with(id, task_id, "task", None, 60, &prompt);
+        let lease = job["lease_id"].as_str().unwrap().to_string();
+        api.asked.jobs.lock().unwrap().push(job);
+
+        let mut runner = place.runner_with(&api.address, id, |command| {
+            with_the_fake_cli(&place, command);
+            command.env("WORLD_TASK_SANDBOX", "off");
+        });
+        let quest_child = wait_pid(&quest_pid_file, &format!("result={:?}\n{}", api.result_of(&lease), runner.text()));
+        assert!(quest_child.runs());
+        std::fs::write(&release, "go").unwrap();
+        assert!(wait_for(|| api.result_of(&lease).is_some()), "{}", runner.text());
+        assert!(wait_for(|| !quest_child.runs()), "quest child {} survived quest end", quest_child.0);
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(bystander.runs(), "outside bystander {} was killed on quest end", bystander.0);
+
+        api.asked.clear_caches.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(bystander.runs(), "outside bystander {} was killed during cache cleanup", bystander.0);
+
+        assert_eq!(runner.ask("stop").unwrap()["state"], "running");
+        assert!(runner.ends().success(), "{}", runner.text());
+        let mut restarted = place.runner_with(&api.address, id, |command| {
+            with_the_fake_cli(&place, command);
+            command.env("WORLD_TASK_SANDBOX", "off");
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(bystander.runs(), "outside bystander {} was killed on runner restart", bystander.0);
+        assert_eq!(restarted.ask("stop").unwrap()["state"], "running");
+        assert!(restarted.ends().success(), "{}", restarted.text());
     }
 }

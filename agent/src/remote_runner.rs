@@ -8594,6 +8594,75 @@ providers:
                 assert_eq!(completion.exit_code, 0, "{backend} non-zero completion: {completion:?}");
             }
 
+            let fork_quest_id = Uuid::new_v4();
+            let fork_key = format!("tasks/{fork_quest_id}/world");
+            let fork_workspace = root.join("workspaces").join("tasks").join(fork_quest_id.to_string()).join("world");
+            std::fs::create_dir_all(&fork_workspace).unwrap();
+            let mut fork_job = quest_job("task");
+            fork_job.task_id = Some(fork_quest_id);
+            fork_job.cli = "opencode".to_string();
+            fork_job.model = "fake/model".to_string();
+            fork_job.workspace.key = fork_key.clone();
+            fork_job.cli_session_id = Some("o1".to_string());
+            fork_job.resume = true;
+            fork_job.fork = true;
+            fork_job.environment.insert("OPENAI_API_KEY".to_string(), "sk-test".to_string());
+
+            let fork_pids: SpawnedPids = Arc::new(Mutex::new(Vec::new()));
+            let (fork_keeper, _fork_stop, _fork_timeout) = manual_keeper(fork_pids.clone());
+            let fork_progress = Arc::new(Mutex::new(RunProgress::new(
+                fork_key,
+                None,
+                Redactor::new(std::iter::empty::<String>()),
+                fork_pids,
+            )));
+            let fork_events = outbox.lane(fork_job.lease_id).sink();
+            let fork_api = api.clone();
+            let fork_root = root.clone();
+            let fork_task = tokio::spawn(async move {
+                execute_job(&fork_api, &fork_root, fork_job, None, &Pool::new(0), fork_keeper, fork_events, Arc::default(), fork_progress).await
+            });
+
+            for (stage, pid_name, release_name) in [
+                ("opencode export", "export.pid", "export.go"),
+                ("opencode import", "import.pid", "import.go"),
+                ("opencode run", "pid.txt", "release.txt"),
+            ] {
+                let pid_path = fork_workspace.join(pid_name);
+                let go_path = fork_workspace.join(release_name);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+                let mut stage_pid = None;
+                while tokio::time::Instant::now() < deadline {
+                    if let Ok(text) = std::fs::read_to_string(&pid_path) {
+                        if let Ok(pid) = text.trim().parse::<u32>() {
+                            if pid > 0 {
+                                stage_pid = Some(pid);
+                                break;
+                            }
+                        }
+                    }
+                    if fork_task.is_finished() {
+                        let early = fork_task.await;
+                        panic!("{stage}: execute_job exited before writing {pid_name}: {early:?}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                let stage_pid = stage_pid.unwrap_or_else(|| panic!("{stage}: fake CLI did not write {pid_name}"));
+                let in_quest_job = crate::quest_storage::quest_job_contains_pid(fork_quest_id, stage_pid);
+                let in_runner_job = crate::quest_storage::runner_job_contains_pid(stage_pid);
+                let in_other_job = crate::quest_storage::quest_job_contains_pid(other_quest, stage_pid);
+                let _ = std::fs::write(&go_path, "go");
+                assert!(in_quest_job, "{stage} pid {stage_pid} was not in its quest Windows job");
+                assert!(in_runner_job, "{stage} pid {stage_pid} was not in the runner Windows job");
+                assert!(!in_other_job, "{stage} pid {stage_pid} must not belong to another quest's Windows job");
+            }
+            let fork_finished = tokio::time::timeout(Duration::from_secs(20), fork_task)
+                .await
+                .expect("opencode fork did not finish after release")
+                .unwrap();
+            let fork_completion = fork_finished.unwrap_or_else(|e| panic!("opencode fork execute_job error: {e:#}"));
+            assert_eq!(fork_completion.exit_code, 0, "opencode fork non-zero completion: {fork_completion:?}");
+
             drop(_other_active);
             answering.abort();
             drop(outbox);
@@ -8719,6 +8788,24 @@ fn main() {
     }
     if stem == "omp" && args.iter().any(|a| a == "rpc") {
         run_omp_rpc();
+        return;
+    }
+    if stem == "opencode" && args.iter().any(|a| a == "export") {
+        std::fs::write("export.pid", std::process::id().to_string()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !std::path::Path::new("export.go").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        println!("{{\"info\":{{\"id\":\"o1\",\"projectID\":\"p1\",\"directory\":\".\",\"title\":\"t\",\"version\":\"1\",\"time\":{{\"created\":1,\"updated\":1}}}},\"messages\":[]}}");
+        let _ = std::io::stdout().flush();
+        return;
+    }
+    if stem == "opencode" && args.iter().any(|a| a == "import") {
+        std::fs::write("import.pid", std::process::id().to_string()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !std::path::Path::new("import.go").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
         return;
     }
     std::fs::write("pid.txt", std::process::id().to_string()).unwrap();

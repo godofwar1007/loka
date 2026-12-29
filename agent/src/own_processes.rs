@@ -145,6 +145,9 @@ pub fn gate(args: &[String]) -> i32 {
 }
 
 fn run(args: &[String]) -> Result<i32, String> {
+    if !loka_shared::platform::SUPPORTS_COMMAND_LINE_REAP {
+        return Err("stopping processes by folder is not supported on Windows yet".into());
+    }
     let [dir, rest @ ..] = args else {
         return Err("missing the session folder".into());
     };
@@ -241,6 +244,7 @@ mod tests {
         assert_eq!(with_descendants(&rows, &BTreeSet::from([101]), &mine), BTreeSet::from([101, 102]));
     }
 
+    #[cfg(unix)]
     #[test]
     fn stop_ends_a_process_this_session_started() {
         let id = uuid::Uuid::new_v4();
