@@ -90,6 +90,9 @@ fn main() {
         std::fs::write(&marker, std::process::id().to_string()).unwrap();
     }
     let shell = Command::new(field("bash: ").unwrap()).args(["-c", &script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
+    if let Some(after_shell) = field("after_shell: ") {
+        std::fs::write(&after_shell, "done").unwrap();
+    }
     if let Some(wait_file) = field("wait_file: ") {
         let deadline = std::time::Instant::now() + Duration::from_secs(45);
         while !std::path::Path::new(&wait_file).exists() && std::time::Instant::now() < deadline {

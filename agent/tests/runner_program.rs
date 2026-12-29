@@ -283,10 +283,21 @@ struct Asked {
     polls: Mutex<Vec<Value>>,
     clear_caches: AtomicBool,
     new_rules: AtomicBool,
+    cancel_lease: Mutex<Option<String>>,
     finished: Mutex<Vec<(String, Value)>>,
 }
 
 impl Asked {
+    fn is_cancelled(&self, path: &str) -> bool {
+        let Some(rest) = path.strip_prefix("/api/runner/leases/") else {
+            return false;
+        };
+        let Some(lease) = rest.strip_suffix("/heartbeat") else {
+            return false;
+        };
+        self.cancel_lease.lock().unwrap().as_deref() == Some(lease)
+    }
+
     fn answer(&self, path: &str, body: &Value) -> Value {
         if path.ends_with("/poll") {
             self.polls.lock().unwrap().push(body.clone());
@@ -349,6 +360,7 @@ fn serve(mut stream: std::net::TcpStream, asked: &Asked) -> std::io::Result<()> 
     }
     let (status, reply) = match header("content-encoding:") {
         Some(_) => ("415 Unsupported Media Type", Value::Null),
+        None if asked.is_cancelled(path) => ("409 Conflict", json!({ "error": "cancelled" })),
         None => ("200 OK", asked.answer(path, &serde_json::from_slice(&body).unwrap_or_default())),
     };
     let reply = reply.to_string();
@@ -1309,6 +1321,7 @@ mod windows {
         let id = uuid::Uuid::new_v4();
         let task_id = uuid::Uuid::new_v4();
         let server_pid_file = place.0.join("shared_server.pid");
+        let shell1_done = place.0.join("shell1.done");
         let cli1_pid_file = place.0.join("cli1.pid");
         let cli2_pid_file = place.0.join("cli2.pid");
         let never_release = place.0.join("never.go");
@@ -1318,9 +1331,10 @@ mod windows {
             r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{server_posix}" > server.js; node server.js </dev/null >/dev/null 2>&1 & while [ ! -s "{server_posix}" ]; do sleep 0.05; done"#
         );
         let prompt1 = format!(
-            "bash: {}\nmarker: {}\nwait_file: {}\nscript: {script1}\n",
+            "bash: {}\nmarker: {}\nafter_shell: {}\nwait_file: {}\nscript: {script1}\n",
             bash.display(),
             cli1_pid_file.display(),
+            shell1_done.display(),
             never_release.display()
         );
         let prompt2 = format!(
@@ -1329,7 +1343,7 @@ mod windows {
             cli2_pid_file.display(),
             release2.display()
         );
-        let run1 = quest_with(id, task_id, "task", None, 2, &prompt1);
+        let run1 = quest_with(id, task_id, "task", None, 60, &prompt1);
         let run2 = quest_with(id, task_id, "review", None, 60, &prompt2);
         let lease1 = run1["lease_id"].as_str().unwrap().to_string();
         let lease2 = run2["lease_id"].as_str().unwrap().to_string();
@@ -1343,7 +1357,9 @@ mod windows {
         let server = wait_pid(&server_pid_file, &runner.text());
         let cli1 = wait_pid(&cli1_pid_file, &runner.text());
         let cli2 = wait_pid(&cli2_pid_file, &runner.text());
-        assert!(wait_for(|| api.result_of(&lease1).is_some()), "run 1 did not time out:\n{}", runner.text());
+        assert!(wait_for(|| shell1_done.exists()), "run 1 shell did not exit:\n{}", runner.text());
+        *api.asked.cancel_lease.lock().unwrap() = Some(lease1.clone());
+        assert!(wait_for(|| api.result_of(&lease1).is_some()), "run 1 did not stop after cancel:\n{}", runner.text());
         assert!(wait_for(|| !cli1.runs()), "stopped run 1 cli {} still alive", cli1.0);
         std::thread::sleep(Duration::from_millis(300));
         assert!(cli2.runs(), "run 2 cli {} died when run 1 stopped", cli2.0);
