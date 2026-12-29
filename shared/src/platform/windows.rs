@@ -1,7 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Arc;
@@ -23,7 +23,8 @@ use windows_sys::Win32::Security::{
     TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
+    CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, FileRenameInfoEx, GetDiskFreeSpaceExW,
     GetFileInformationByHandleEx, GetShortPathNameW,
@@ -89,6 +90,7 @@ pub fn check_home() -> std::io::Result<()> {
 }
 
 pub const SHORT_SOCKET_PATHS: bool = false;
+pub const STRICT_ROOT_VERIFICATION: bool = true;
 pub const SUPPORTS_TERMINALS: bool = false;
 pub const SUPPORTS_SCRIPT_SCHEDULES: bool = false;
 pub const SUPPORTS_CONDITIONAL_SCHEDULES: bool = false;
@@ -789,6 +791,14 @@ pub fn git_credentials_dir() -> std::io::Result<PathBuf> {
     private_files_dir(std::env::temp_dir())
 }
 
+pub fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.is_dir()
+            && !meta.file_type().is_symlink()
+            && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+    })
+}
+
 pub fn is_own_folder(dir: &Path) -> bool {
     let checked = || {
         let folder = std::fs::OpenOptions::new()
@@ -797,7 +807,12 @@ pub fn is_own_folder(dir: &Path) -> bool {
             .open(dir)?;
         let found = folder.metadata()?;
         let ours = is_our_owner(&owner_sid(&folder, SE_FILE_OBJECT)?, &current_user_sid()?, is_elevated()?);
-        Ok::<bool, std::io::Error>(found.is_dir() && !found.file_type().is_symlink() && ours)
+        Ok::<bool, std::io::Error>(
+            found.is_dir()
+                && !found.file_type().is_symlink()
+                && (found.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+                && ours,
+        )
     };
     checked().unwrap_or(false)
 }

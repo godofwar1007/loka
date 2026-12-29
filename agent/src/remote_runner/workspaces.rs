@@ -14,7 +14,8 @@ use super::{build_cache, git_output, run_git};
 use crate::runner_transport::RunnerTransport;
 use crate::quest_storage::{self, Active, Layout, QuestFolder, QuestFolders, TARGET_FREE_BYTES};
 pub(super) use crate::quest_storage::{dir_size, in_use, process_listing};
-use crate::quest_storage::{quest_running, remove_temp_dir};
+use crate::quest_storage::{quest_running, remove_verified_temp_dir};
+use loka_shared::platform::{STRICT_ROOT_VERIFICATION, is_own_folder};
 use loka_shared::platform::process::CLEANS_UP_WITHOUT_PROCESS_LIST;
 use loka_shared::run_recording::{disk_space, free_bytes, no_room_message, run_floor, LOW_DISK_BYTES};
 
@@ -180,8 +181,12 @@ fn own_session_temps(root: &Path) -> Vec<(Uuid, PathBuf)> {
         .flat_map(|entries| entries.flatten())
         .filter(|entry| entry.file_name().to_string_lossy().starts_with(crate::cli::SESSION_TEMP_PREFIX))
         .filter_map(|entry| {
-            let (id, owner) = crate::cli::private_temp_owner(&entry.path())?;
-            loka_shared::platform::is_same_folder(&owner, root).then(|| (id, entry.path()))
+            let path = entry.path();
+            if STRICT_ROOT_VERIFICATION && !is_own_folder(&path) {
+                return None;
+            }
+            let (id, owner) = crate::cli::private_temp_owner(&path)?;
+            loka_shared::platform::is_same_folder(&owner, root).then_some((id, path))
         })
         .collect()
 }
@@ -266,6 +271,10 @@ pub(super) async fn remove_entries(entries: Vec<Entry>, mode: Sweep, free: f64) 
         if enough(mode, free, removed.bytes) {
             break;
         }
+        if STRICT_ROOT_VERIFICATION && !is_own_folder(&entry.dir) {
+            warn!(task = %entry.task.id, dir = %entry.dir.display(), "Skipping unverified or linked task workspace");
+            continue;
+        }
         if mode != Sweep::Routine && entry.task.status == "failed" && is_dirty(&entry.dir).await {
             info!(task = %entry.task.id, "Kept failed task workspace with unsaved changes");
             continue;
@@ -283,7 +292,8 @@ pub(super) async fn remove_entries(entries: Vec<Entry>, mode: Sweep, free: f64) 
         }
         match remove_task_workspace(&entry.dir, &trash).await {
             Ok(()) => {
-                let temp = remove_quest_temp(entry.task.id).await.unwrap_or(0);
+                let owner = entry.trash_root.parent().unwrap_or(&entry.trash_root);
+                let temp = remove_quest_temp(owner, entry.task.id).await.unwrap_or(0);
                 info!(task = %entry.task.id, status = %entry.task.status, mb = (bytes + temp) / 1_048_576, "Removed closed task workspace");
                 removed.count += 1;
                 removed.cleaned.push(entry.task.id);
@@ -298,20 +308,21 @@ pub(super) async fn remove_entries(entries: Vec<Entry>, mode: Sweep, free: f64) 
     removed
 }
 
-pub(super) async fn remove_quest_temp(id: Uuid) -> Option<u64> {
+pub(super) async fn remove_quest_temp(owner: &Path, id: Uuid) -> Option<u64> {
     let mut freed = None;
     for home in crate::cli::private_temp_homes() {
-        if let Some(bytes) = remove_temp_dir(home.join(crate::cli::quest_temp_name(id))).await {
+        let dir = home.join(crate::cli::quest_temp_name(id));
+        if let Some(bytes) = remove_verified_temp_dir(dir, id, owner).await {
             *freed.get_or_insert(0) += bytes;
         }
     }
     freed
 }
 
-async fn remove_temps(ids: impl IntoIterator<Item = Uuid>) -> Removed {
+async fn remove_temps(owner: &Path, ids: impl IntoIterator<Item = Uuid>) -> Removed {
     let mut removed = Removed::default();
     for id in ids {
-        if let Some(bytes) = remove_quest_temp(id).await {
+        if let Some(bytes) = remove_quest_temp(owner, id).await {
             info!(task = %id, mb = bytes / 1_048_576, "Removed closed quest temp dir");
             removed.count += 1;
             removed.cleaned.push(id);
@@ -339,7 +350,7 @@ async fn remove_closed_session_temps(api: &dyn RunnerTransport, root: &Path) -> 
         }
     };
     for (id, dir) in owned.into_iter().filter(|(id, _)| closed.contains(id)) {
-        if let Some(bytes) = remove_temp_dir(dir).await {
+        if let Some(bytes) = remove_verified_temp_dir(dir, id, root).await {
             info!(session = %id, mb = bytes / 1_048_576, "Removed closed session temp dir");
             removed.count += 1;
             removed.bytes += bytes;
@@ -416,6 +427,9 @@ async fn clear_with(api: &dyn RunnerTransport, root: &Path, mode: Sweep, free: f
         let mut tasks = Vec::new();
         if let Ok(mut listing) = tokio::fs::read_dir(&tasks_dir).await {
             while let Some(entry) = listing.next_entry().await? {
+                if STRICT_ROOT_VERIFICATION && !is_own_folder(&entry.path()) {
+                    continue;
+                }
                 if let Ok(id) = entry.file_name().to_string_lossy().parse::<Uuid>() {
                     tasks.push(id);
                 }
@@ -442,7 +456,7 @@ async fn clear_with(api: &dyn RunnerTransport, root: &Path, mode: Sweep, free: f
             entries.push(Entry { dir: tasks_dir.join(task.id.to_string()), trash_root: base.join("trash"), task });
         }
     }
-    let mut removed = remove_temps(temp_ids).await;
+    let mut removed = remove_temps(root, temp_ids).await;
     removed.absorb(remove_closed_session_temps(api, root).await);
     let cache_bytes = match mode {
         Sweep::Pressure => {
@@ -631,17 +645,21 @@ mod tests {
 
     #[tokio::test]
     async fn closing_a_quest_removes_its_temp_dir_and_only_its_own() {
+        let root = std::env::temp_dir().join(format!("loka-ws-owner-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
         let (closed, kept) = (Uuid::new_v4(), Uuid::new_v4());
         let dir_of = |id: Uuid| crate::cli::private_temp_root().join(crate::cli::quest_temp_name(id));
         for id in [closed, kept] {
             std::fs::create_dir_all(dir_of(id).join("target")).unwrap();
             std::fs::write(dir_of(id).join("target").join("out.bin"), b"x").unwrap();
+            crate::cli::mark_private_temp_owner(&dir_of(id), id, &root).unwrap();
         }
-        remove_quest_temp(closed).await;
-        remove_quest_temp(closed).await;
+        remove_quest_temp(&root, closed).await;
+        remove_quest_temp(&root, closed).await;
         assert!(!dir_of(closed).exists());
         assert!(dir_of(kept).exists(), "another quest keeps its temp dir");
-        remove_quest_temp(kept).await;
+        remove_quest_temp(&root, kept).await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn quest_workspace(base: &Path, repo: &Path, branch: &str) -> (Uuid, PathBuf) {
@@ -774,12 +792,15 @@ mod tests {
         let mut child = tokio::process::Command::new("sh").arg("-c").arg(format!("sleep 30; : {}/pgl", dir.display())).spawn().unwrap();
         let pid = child.id().unwrap();
         assert!(alive(pid));
-        let freed = remove_quest_temp(id).await;
+        let root = std::env::temp_dir().join(format!("loka-ws-kill-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let freed = remove_quest_temp(&root, id).await;
         assert!(freed.is_some());
         assert!(!dir.exists());
         let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await.expect("the process was stopped").unwrap();
         assert!(!status.success());
-        assert_eq!(remove_quest_temp(id).await, None);
+        assert_eq!(remove_quest_temp(&root, id).await, None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1337,6 +1358,117 @@ mod tests {
         clear_with(&api, &quests.root, Sweep::Pressure, TARGET_FREE_BYTES - 100_000.0, NO_PROCESSES()).await.unwrap();
         assert!(!quests.build_survives(open) && quests.database_survives(open), "once adopted, an idle open quest loses its build output under pressure");
         assert!(quests.build_survives(unknown));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn b1_junction_malformed_marker_and_foreign_owner_stay_untouched_and_unmarked() {
+        let root = std::env::temp_dir().join(format!("loka-b1-runner-{}", Uuid::new_v4()));
+        let foreign_root = std::env::temp_dir().join(format!("loka-b1-foreign-{}", Uuid::new_v4()));
+        let sibling_temp = std::env::temp_dir().join(format!("loka-b1-sibling-temp-{}", Uuid::new_v4()));
+        let sibling_checkout = std::env::temp_dir().join(format!("loka-b1-sibling-co-{}", Uuid::new_v4()));
+        let sibling_session = std::env::temp_dir().join(format!("loka-b1-sibling-sess-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("workspaces").join("tasks")).unwrap();
+        std::fs::create_dir_all(&foreign_root).unwrap();
+        for sib in [&sibling_temp, &sibling_checkout, &sibling_session] {
+            std::fs::create_dir_all(sib.join("node_modules")).unwrap();
+            std::fs::write(sib.join("node_modules").join("sentinel.txt"), b"keep").unwrap();
+        }
+
+        let linked_quest_id = Uuid::new_v4();
+        std::fs::create_dir_all(root.join("workspaces").join("tasks").join(linked_quest_id.to_string())).unwrap();
+        let linked_temp = crate::cli::private_temp_root().join(crate::cli::quest_temp_name(linked_quest_id));
+        crate::cli::link_folder(&sibling_temp, &linked_temp);
+
+        let linked_checkout_id = Uuid::new_v4();
+        let linked_checkout = root.join("workspaces").join("tasks").join(linked_checkout_id.to_string());
+        crate::cli::link_folder(&sibling_checkout, &linked_checkout);
+
+        let linked_session_id = Uuid::new_v4();
+        let linked_session = crate::cli::private_temp_root().join(crate::cli::session_temp_name(linked_session_id));
+        crate::cli::link_folder(&sibling_session, &linked_session);
+
+        let malformed_id = Uuid::new_v4();
+        std::fs::create_dir_all(root.join("workspaces").join("tasks").join(malformed_id.to_string())).unwrap();
+        let malformed_temp = crate::cli::private_temp_root().join(crate::cli::quest_temp_name(malformed_id));
+        std::fs::create_dir_all(malformed_temp.join("node_modules")).unwrap();
+        std::fs::write(malformed_temp.join("node_modules").join("sentinel.txt"), b"keep").unwrap();
+        std::fs::write(malformed_temp.join(".loka-owner"), "not-a-uuid\n").unwrap();
+
+        let foreign_id = Uuid::new_v4();
+        std::fs::create_dir_all(root.join("workspaces").join("tasks").join(foreign_id.to_string())).unwrap();
+        let foreign_temp = crate::cli::private_temp_root().join(crate::cli::quest_temp_name(foreign_id));
+        std::fs::create_dir_all(foreign_temp.join("node_modules")).unwrap();
+        std::fs::write(foreign_temp.join("node_modules").join("sentinel.txt"), b"keep").unwrap();
+        crate::cli::mark_private_temp_owner(&foreign_temp, foreign_id, &foreign_root).unwrap();
+
+        let prefix_collision_id = Uuid::new_v4();
+        let different_full_id = Uuid::from_u128(prefix_collision_id.as_u128() ^ 1);
+        assert_eq!(crate::cli::quest_temp_name(prefix_collision_id), crate::cli::quest_temp_name(different_full_id));
+        std::fs::create_dir_all(root.join("workspaces").join("tasks").join(prefix_collision_id.to_string())).unwrap();
+        let collision_temp = crate::cli::private_temp_root().join(crate::cli::quest_temp_name(prefix_collision_id));
+        std::fs::create_dir_all(collision_temp.join("node_modules")).unwrap();
+        std::fs::write(collision_temp.join("node_modules").join("sentinel.txt"), b"keep").unwrap();
+        crate::cli::mark_private_temp_owner(&collision_temp, different_full_id, &root).unwrap();
+
+        struct Cleanup {
+            links: Vec<PathBuf>,
+            dirs: Vec<PathBuf>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for path in &self.links {
+                    let _ = std::fs::remove_dir(path);
+                }
+                for path in &self.dirs {
+                    let _ = std::fs::remove_dir_all(path);
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            links: vec![linked_temp.clone(), linked_checkout.clone(), linked_session.clone()],
+            dirs: vec![
+                malformed_temp.clone(),
+                foreign_temp.clone(),
+                collision_temp.clone(),
+                sibling_temp.clone(),
+                sibling_checkout.clone(),
+                sibling_session.clone(),
+                root.clone(),
+                foreign_root.clone(),
+            ],
+        };
+
+        let found = find_quest_folders(&root);
+        assert!(found.unowned.iter().all(|p| p != &linked_temp && p != &malformed_temp && p != &foreign_temp));
+        assert!(found.quests.iter().all(|q| q.id != linked_checkout_id));
+        assert!(found.quests.iter().all(|q| q.temps.iter().all(|p| p != &linked_temp && p != &malformed_temp && p != &foreign_temp)));
+        assert!(
+            found.quests.iter().find(|q| q.id == prefix_collision_id).is_some_and(|q| q.temps.is_empty()),
+            "prefix collision quest must not claim another quest's temp folder"
+        );
+        assert!(own_session_temps(&root).iter().all(|(id, _)| *id != linked_session_id));
+
+        let _active_different = activate(&root, Uuid::new_v4(), &format!("tasks/{different_full_id}/world"));
+        let (api, _) = mock_api_knowing(linked_quest_id, vec![linked_quest_id, linked_checkout_id, malformed_id, foreign_id, prefix_collision_id]).await;
+        clear_with(&api, &root, Sweep::Caches, 0.0, NO_PROCESSES()).await.unwrap();
+        clear_with(&api, &root, Sweep::Pressure, 0.0, NO_PROCESSES()).await.unwrap();
+        assert_eq!(remove_quest_temp(&root, linked_quest_id).await, None);
+        assert_eq!(remove_quest_temp(&root, malformed_id).await, None);
+        assert_eq!(remove_quest_temp(&root, foreign_id).await, None);
+        assert_eq!(remove_quest_temp(&root, prefix_collision_id).await, None);
+        assert_eq!(remove_verified_temp_dir(linked_session.clone(), linked_session_id, &root).await, None);
+
+        assert!(sibling_temp.join("node_modules").join("sentinel.txt").is_file());
+        assert!(!sibling_temp.join(".loka-owner").exists(), "junction sibling must stay unmarked");
+        assert!(sibling_checkout.join("node_modules").join("sentinel.txt").is_file());
+        assert!(!sibling_checkout.join(".loka-owner").exists());
+        assert!(sibling_session.join("node_modules").join("sentinel.txt").is_file());
+        assert!(malformed_temp.join("node_modules").join("sentinel.txt").is_file());
+        assert_eq!(std::fs::read_to_string(malformed_temp.join(".loka-owner")).unwrap(), "not-a-uuid\n");
+        assert!(foreign_temp.join("node_modules").join("sentinel.txt").is_file());
+        assert!(collision_temp.join("node_modules").join("sentinel.txt").is_file());
+        assert_eq!(crate::cli::private_temp_owner(&collision_temp), Some((different_full_id, root.clone())));
     }
 
     #[tokio::test]

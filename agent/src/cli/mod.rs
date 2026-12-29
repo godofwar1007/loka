@@ -486,16 +486,88 @@ pub(crate) fn session_temp_name(id: uuid::Uuid) -> String {
     format!("{SESSION_TEMP_PREFIX}{}", &id.simple().to_string()[..12])
 }
 
-pub(crate) fn private_temp_owner(dir: &Path) -> Option<(uuid::Uuid, PathBuf)> {
-    let text = std::fs::read_to_string(dir.join(PRIVATE_TEMP_OWNER)).ok()?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PrivateTempOwner {
+    Missing,
+    Valid(uuid::Uuid, PathBuf),
+    Invalid,
+}
+
+pub(crate) fn inspect_private_temp_owner(dir: &Path) -> PrivateTempOwner {
+    if loka_shared::platform::STRICT_ROOT_VERIFICATION && !loka_shared::platform::is_own_folder(dir) {
+        return PrivateTempOwner::Invalid;
+    }
+    let marker = dir.join(PRIVATE_TEMP_OWNER);
+    let meta = match std::fs::symlink_metadata(&marker) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return PrivateTempOwner::Missing,
+        Err(_) => return PrivateTempOwner::Invalid,
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return PrivateTempOwner::Invalid;
+    }
+    let Ok(text) = std::fs::read_to_string(&marker) else {
+        return PrivateTempOwner::Invalid;
+    };
     let mut lines = text.lines();
-    let id: uuid::Uuid = lines.next()?.parse().ok()?;
-    let name = dir.file_name()?.to_str()?;
-    (name == session_temp_name(id) || name == quest_temp_name(id)).then(|| (id, PathBuf::from(lines.next().unwrap_or_default())))
+    let Some(id) = lines.next().and_then(|line| line.parse::<uuid::Uuid>().ok()) else {
+        return PrivateTempOwner::Invalid;
+    };
+    let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+        return PrivateTempOwner::Invalid;
+    };
+    if name == session_temp_name(id) || name == quest_temp_name(id) {
+        PrivateTempOwner::Valid(id, PathBuf::from(lines.next().unwrap_or_default()))
+    } else {
+        PrivateTempOwner::Invalid
+    }
+}
+
+pub(crate) fn private_temp_owner(dir: &Path) -> Option<(uuid::Uuid, PathBuf)> {
+    match inspect_private_temp_owner(dir) {
+        PrivateTempOwner::Valid(id, owner) => Some((id, owner)),
+        PrivateTempOwner::Missing | PrivateTempOwner::Invalid => None,
+    }
+}
+
+pub(crate) fn verify_private_temp_owner(dir: &Path, expected_id: uuid::Uuid, expected_owner: &Path) -> bool {
+    match inspect_private_temp_owner(dir) {
+        PrivateTempOwner::Valid(id, owner) => {
+            id == expected_id
+                && !owner.as_os_str().is_empty()
+                && loka_shared::platform::is_same_folder(&owner, expected_owner)
+        }
+        PrivateTempOwner::Missing | PrivateTempOwner::Invalid => false,
+    }
 }
 
 pub(crate) fn mark_private_temp_owner(dir: &Path, id: uuid::Uuid, root: &Path) -> std::io::Result<()> {
+    if loka_shared::platform::STRICT_ROOT_VERIFICATION && !loka_shared::platform::is_own_folder(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to mark an unverified or linked temp folder",
+        ));
+    }
     let marker = dir.join(PRIVATE_TEMP_OWNER);
+    if loka_shared::platform::STRICT_ROOT_VERIFICATION {
+        match std::fs::symlink_metadata(&marker) {
+            Ok(_) => {
+                if private_temp_owner(dir).is_some() {
+                    return Ok(());
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "refusing to overwrite an invalid temp owner marker",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&marker)?;
+                return write!(file, "{id}\n{}\n", root.display());
+            }
+            Err(error) => return Err(error),
+        }
+    }
     if marker.exists() {
         return Ok(());
     }

@@ -24,6 +24,7 @@ pub fn check_home() -> std::io::Result<()> {
 }
 
 pub const SHORT_SOCKET_PATHS: bool = true;
+pub const STRICT_ROOT_VERIFICATION: bool = false;
 pub const SUPPORTS_TERMINALS: bool = true;
 pub const SUPPORTS_SCRIPT_SCHEDULES: bool = true;
 pub const SUPPORTS_CONDITIONAL_SCHEDULES: bool = true;
@@ -211,6 +212,10 @@ pub fn is_same_folder(recorded: &Path, ours: &Path) -> bool {
 pub fn is_own_folder(dir: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir() && meta.uid() == unsafe { libc::geteuid() })
+}
+
+pub fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
 pub fn is_private_owner_file(meta: &std::fs::Metadata) -> bool {

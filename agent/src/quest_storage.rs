@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use loka_shared::platform::{SUPPORTS_COMMAND_LINE_REAP, disk_bytes, is_same_folder};
+use loka_shared::platform::{
+    STRICT_ROOT_VERIFICATION, SUPPORTS_COMMAND_LINE_REAP, disk_bytes, is_own_folder, is_real_dir, is_same_folder,
+};
 pub(crate) use loka_shared::platform::process::mentions;
 use loka_shared::platform::process::{
     ProcessId, ProcessJob, ProcessTreeGuard, identify_processes, list_commands, list_commands_with_parent,
@@ -38,7 +40,7 @@ impl Layout {
 
 pub(crate) struct TempFolder {
     pub(crate) path: PathBuf,
-    pub(crate) owner: Option<(Uuid, PathBuf)>,
+    pub(crate) owner: crate::cli::PrivateTempOwner,
 }
 
 pub(crate) fn quest_temp_dirs() -> HashMap<String, Vec<TempFolder>> {
@@ -49,7 +51,13 @@ pub(crate) fn quest_temp_dirs() -> HashMap<String, Vec<TempFolder>> {
         };
         for entry in entries.flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with(crate::cli::QUEST_TEMP_PREFIX)) {
             let path = entry.path();
-            found.entry(entry.file_name().to_string_lossy().into_owned()).or_default().push(TempFolder { owner: crate::cli::private_temp_owner(&path), path });
+            if STRICT_ROOT_VERIFICATION && !is_own_folder(&path) {
+                continue;
+            }
+            found.entry(entry.file_name().to_string_lossy().into_owned()).or_default().push(TempFolder {
+                owner: crate::cli::inspect_private_temp_owner(&path),
+                path,
+            });
         }
     }
     found
@@ -65,6 +73,16 @@ pub(crate) struct QuestFolder {
 impl QuestFolder {
     pub(crate) fn dirs(&self) -> impl Iterator<Item = &PathBuf> {
         self.workspace.iter().chain(self.temps.iter())
+    }
+
+    pub(crate) fn rebuildable_with_roots(&self) -> Vec<(PathBuf, bool, PathBuf)> {
+        let workspace = self.workspace.iter().flat_map(|root| {
+            rebuildable_dirs(root).into_iter().map(|dir| (root.clone(), false, dir))
+        });
+        let temps = self.temps.iter().flat_map(|root| {
+            rebuildable_dirs(root).into_iter().map(|dir| (root.clone(), true, dir))
+        });
+        workspace.chain(temps).collect()
     }
 
     pub(crate) fn rebuildable(&self) -> Vec<PathBuf> {
@@ -108,6 +126,10 @@ pub(crate) fn find_quest_folders(layout: &Layout) -> QuestFolders {
         .flatten()
         .flatten()
         .filter_map(|entry| {
+            let workspace_path = entry.path();
+            if STRICT_ROOT_VERIFICATION && !is_own_folder(&workspace_path) {
+                return None;
+            }
             let id = entry.file_name().to_string_lossy().parse::<Uuid>().ok()?;
             let name = crate::cli::quest_temp_name(id);
             let temps = temps
@@ -115,15 +137,31 @@ pub(crate) fn find_quest_folders(layout: &Layout) -> QuestFolders {
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|temp| match &temp.owner {
-                    Some((_, place)) => is_same_folder(place, &layout.owner),
-                    None => {
-                        let _ = crate::cli::mark_private_temp_owner(&temp.path, id, &layout.owner);
-                        true
+                    crate::cli::PrivateTempOwner::Valid(owner_id, place) => {
+                        (!STRICT_ROOT_VERIFICATION || *owner_id == id)
+                            && is_same_folder(place, &layout.owner)
+                    }
+                    crate::cli::PrivateTempOwner::Missing => {
+                        if STRICT_ROOT_VERIFICATION {
+                            is_own_folder(&temp.path)
+                                && crate::cli::mark_private_temp_owner(&temp.path, id, &layout.owner).is_ok()
+                        } else {
+                            let _ = crate::cli::mark_private_temp_owner(&temp.path, id, &layout.owner);
+                            true
+                        }
+                    }
+                    crate::cli::PrivateTempOwner::Invalid => {
+                        if STRICT_ROOT_VERIFICATION {
+                            false
+                        } else {
+                            let _ = crate::cli::mark_private_temp_owner(&temp.path, id, &layout.owner);
+                            true
+                        }
                     }
                 })
                 .map(|temp| temp.path)
                 .collect();
-            Some(QuestFolder { id, name, workspace: Some(entry.path()), temps })
+            Some(QuestFolder { id, name, workspace: Some(workspace_path), temps })
         })
         .collect();
     let mut unowned = Vec::new();
@@ -131,13 +169,36 @@ pub(crate) fn find_quest_folders(layout: &Layout) -> QuestFolders {
         let mut mine: Vec<(Uuid, PathBuf)> = Vec::new();
         for temp in found {
             match temp.owner {
-                Some((id, place)) if is_same_folder(&place, &layout.owner) => mine.push((id, temp.path)),
-                Some(_) => {}
-                None => unowned.push(temp.path),
+                crate::cli::PrivateTempOwner::Valid(id, place) if is_same_folder(&place, &layout.owner) => {
+                    mine.push((id, temp.path));
+                }
+                crate::cli::PrivateTempOwner::Valid(_, _) => {}
+                crate::cli::PrivateTempOwner::Missing => {
+                    if !STRICT_ROOT_VERIFICATION || is_own_folder(&temp.path) {
+                        unowned.push(temp.path);
+                    }
+                }
+                crate::cli::PrivateTempOwner::Invalid => {
+                    if !STRICT_ROOT_VERIFICATION {
+                        unowned.push(temp.path);
+                    }
+                }
             }
         }
         if let Some((id, _)) = mine.first() {
-            quests.push(QuestFolder { id: *id, name, workspace: None, temps: mine.into_iter().map(|(_, path)| path).collect() });
+            let matching_id = *id;
+            let owned_temps: Vec<PathBuf> = if STRICT_ROOT_VERIFICATION {
+                if mine.iter().all(|(entry_id, _)| *entry_id == matching_id) {
+                    mine.into_iter().map(|(_, path)| path).collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                mine.into_iter().map(|(_, path)| path).collect()
+            };
+            if !owned_temps.is_empty() {
+                quests.push(QuestFolder { id: matching_id, name, workspace: None, temps: owned_temps });
+            }
         }
     }
     QuestFolders { quests, unowned }
@@ -281,7 +342,7 @@ pub(crate) const CACHE_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f0
 pub(crate) const BUILD_SEARCH_DEPTH: u8 = 4;
 
 pub(crate) fn real_dir(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+    is_real_dir(path)
 }
 
 pub(crate) fn tagged_as_cache(dir: &Path) -> bool {
@@ -318,6 +379,9 @@ pub(crate) fn rebuildable_below(folder: &Path, depth: u8, found: &mut Vec<PathBu
 }
 
 pub(crate) fn rebuildable_dirs(folder: &Path) -> Vec<PathBuf> {
+    if STRICT_ROOT_VERIFICATION && !is_own_folder(folder) {
+        return Vec::new();
+    }
     let mut found = Vec::new();
     rebuildable_below(folder, 0, &mut found);
     found
@@ -332,10 +396,33 @@ pub(crate) fn in_use(listing: &str, dir: &Path) -> bool {
 }
 
 pub(crate) struct Rebuildable {
+    pub(crate) id: Uuid,
     pub(crate) quest: String,
+    pub(crate) root: PathBuf,
+    pub(crate) is_temp: bool,
     pub(crate) dir: PathBuf,
     pub(crate) bytes: u64,
     pub(crate) touched: SystemTime,
+}
+
+fn verify_build_path(root: &Path, target: &Path) -> bool {
+    if !is_own_folder(root) {
+        return false;
+    }
+    let Ok(rel) = target.strip_prefix(root) else {
+        return false;
+    };
+    let mut current = root.to_path_buf();
+    for comp in rel.components() {
+        let std::path::Component::Normal(name) = comp else {
+            return false;
+        };
+        current.push(name);
+        if !real_dir(&current) {
+            return false;
+        }
+    }
+    current == target
 }
 
 pub(crate) fn longest_idle_first<T>(items: &mut [T], key: impl Fn(&T) -> (SystemTime, u64)) {
@@ -351,9 +438,22 @@ pub(crate) fn idle_rebuildables(layout: &Layout, only: Option<&HashSet<String>>,
         .into_iter()
         .filter(|folder| only.is_none_or(|only| only.contains(&folder.name)))
         .flat_map(|folder| {
-            let builds: Vec<PathBuf> = folder.rebuildable().into_iter().filter(|dir| !folder.kept_by_a_process(listing, dir)).collect();
+            let builds: Vec<(PathBuf, bool, PathBuf)> = folder
+                .rebuildable_with_roots()
+                .into_iter()
+                .filter(|(_, _, dir)| !folder.kept_by_a_process(listing, dir))
+                .collect();
+            let id = folder.id;
             let quest = folder.name;
-            builds.into_iter().map(move |dir| Rebuildable { quest: quest.clone(), bytes: dir_size(&dir), touched: touched(&dir), dir })
+            builds.into_iter().map(move |(root, is_temp, dir)| Rebuildable {
+                id,
+                quest: quest.clone(),
+                root,
+                is_temp,
+                bytes: dir_size(&dir),
+                touched: touched(&dir),
+                dir,
+            })
         })
         .collect();
     longest_idle_first(&mut found, |build| (build.touched, build.bytes));
@@ -361,6 +461,7 @@ pub(crate) fn idle_rebuildables(layout: &Layout, only: Option<&HashSet<String>>,
 }
 
 pub(crate) struct Scratch {
+    pub(crate) id: Uuid,
     pub(crate) quest: String,
     pub(crate) dir: PathBuf,
     pub(crate) touched: SystemTime,
@@ -371,8 +472,9 @@ pub(crate) fn idle_scratch(layout: &Layout, listing: &str) -> Vec<Scratch> {
         .into_iter()
         .filter(|folder| !folder.rebuildable().iter().any(|build| folder.kept_by_a_process(listing, build)))
         .flat_map(|folder| {
+            let id = folder.id;
             let quest = folder.name;
-            folder.temps.into_iter().map(move |dir| Scratch { quest: quest.clone(), touched: touched(&dir), dir })
+            folder.temps.into_iter().map(move |dir| Scratch { id, quest: quest.clone(), touched: touched(&dir), dir })
         })
         .collect();
     longest_idle_first(&mut found, |scratch| (scratch.touched, 0));
@@ -392,7 +494,7 @@ pub(crate) async fn clear_idle_scratch(layout: &Layout, listing: String, mut eno
         if quest_running(&candidate.quest) {
             continue;
         }
-        freed += remove_temp_dir(candidate.dir).await.unwrap_or(0);
+        freed += remove_verified_temp_dir(candidate.dir, candidate.id, &layout.owner).await.unwrap_or(0);
     }
     freed
 }
@@ -414,6 +516,14 @@ pub(crate) async fn clear_idle_builds(layout: &Layout, only: Option<HashSet<Stri
         if quest_running(&candidate.quest) {
             continue;
         }
+        if STRICT_ROOT_VERIFICATION {
+            let ok = verify_build_path(&candidate.root, &candidate.dir)
+                && (!candidate.is_temp || crate::cli::verify_private_temp_owner(&candidate.root, candidate.id, &layout.owner));
+            if !ok {
+                warn!(dir = %candidate.dir.display(), "Skipping build cache whose root is not verified");
+                continue;
+            }
+        }
         match tokio::fs::remove_dir_all(&candidate.dir).await {
             Ok(()) => freed += candidate.bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -424,6 +534,9 @@ pub(crate) async fn clear_idle_builds(layout: &Layout, only: Option<HashSet<Stri
 }
 
 pub(crate) fn dir_size(path: &Path) -> u64 {
+    if STRICT_ROOT_VERIFICATION && !real_dir(path) {
+        return 0;
+    }
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -431,19 +544,30 @@ pub(crate) fn dir_size(path: &Path) -> u64 {
             continue;
         };
         for entry in entries.flatten() {
+            let entry_path = entry.path();
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
             total += disk_bytes(&meta);
-            if meta.is_dir() {
-                stack.push(entry.path());
+            if meta.is_dir() && (!STRICT_ROOT_VERIFICATION || real_dir(&entry_path)) {
+                stack.push(entry_path);
             }
         }
     }
     total + std::fs::symlink_metadata(path).map(|meta| disk_bytes(&meta)).unwrap_or(0)
 }
 
+pub(crate) async fn remove_verified_temp_dir(dir: PathBuf, expected_id: Uuid, expected_owner: &Path) -> Option<u64> {
+    if STRICT_ROOT_VERIFICATION && !crate::cli::verify_private_temp_owner(&dir, expected_id, expected_owner) {
+        return None;
+    }
+    remove_temp_dir(dir).await
+}
+
 pub(crate) async fn remove_temp_dir(dir: PathBuf) -> Option<u64> {
+    if STRICT_ROOT_VERIFICATION && !is_own_folder(&dir) {
+        return None;
+    }
     if !dir.is_dir() {
         return None;
     }
