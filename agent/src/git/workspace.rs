@@ -3201,39 +3201,105 @@ mod tests {
         let repo = test_repo().await?;
         let pid_file = repo.0.join(".git/signer.pid");
         let helper_file = repo.0.join(".git/helper.pid");
-        let signer = repo.0.join(".git/waiting-signer");
         #[cfg(unix)]
-        let script = format!(
-            "#!/bin/sh\nsleep 30 &\necho $! > '{}'\necho $$ > '{}'\nwait\n",
-            helper_file.display(),
-            pid_file.display(),
-        );
-        #[cfg(windows)]
-        let script = format!(
-            "#!/bin/sh\nsleep 30 &\nhelper=$!\nread p < /proc/$$/winpid 2>/dev/null || p=$$\nprintf '%s\\n' \"$p\" > '{}'\ni=0\nwhile [ $i -lt 50 ]; do\n  if read h < /proc/$helper/winpid 2>/dev/null && [ -n \"$h\" ]; then break; fi\n  i=$((i + 1))\ndone\nprintf '%s\\n' \"${{h:-$helper}}\" > '{}'\nwait\n",
-            pid_file.display(),
-            helper_file.display(),
-        );
-        tokio::fs::write(&signer, script).await?;
-        #[cfg(unix)]
-        {
+        let signer = {
+            let signer = repo.0.join(".git/waiting-signer");
+            let script = format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\necho $$ > '{}'\nwait\n",
+                helper_file.display(),
+                pid_file.display(),
+            );
+            tokio::fs::write(&signer, script).await?;
             use std::os::unix::fs::PermissionsExt;
             tokio::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755)).await?;
-        }
+            signer
+        };
+        #[cfg(windows)]
+        let signer = {
+            let src = repo.0.join(".git/waiting-signer.rs");
+            let exe = repo.0.join(".git/waiting-signer.exe");
+            let program = concat!(
+                "use std::process::{Command, Stdio};\n",
+                "use std::time::Duration;\n",
+                "fn main() {\n",
+                "    if std::env::args().nth(1).as_deref() == Some(\"--helper\") {\n",
+                "        std::fs::write(std::env::args().nth(2).unwrap(), format!(\"{}\\n\", std::process::id())).unwrap();\n",
+                "        std::thread::sleep(Duration::from_secs(30));\n",
+                "        return;\n",
+                "    }\n",
+                "    let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();\n",
+                "    std::fs::write(dir.join(\"signer.pid\"), format!(\"{}\\n\", std::process::id())).unwrap();\n",
+                "    let mut child = Command::new(std::env::current_exe().unwrap())\n",
+                "        .args([\"--helper\", &dir.join(\"helper.pid\").to_string_lossy()])\n",
+                "        .stdin(Stdio::null())\n",
+                "        .stdout(Stdio::null())\n",
+                "        .stderr(Stdio::null())\n",
+                "        .spawn()\n",
+                "        .unwrap();\n",
+                "    let _ = child.wait();\n",
+                "}\n",
+            );
+            tokio::fs::write(&src, program).await?;
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            let built = tokio::process::Command::new(rustc)
+                .args(["--edition", "2021", "-o"])
+                .arg(&exe)
+                .arg(&src)
+                .output()
+                .await?;
+            assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+            exe
+        };
         tokio::fs::write(repo.0.join("left"), "left").await?;
         run_git(&repo.0, &["add", "left"]).await?;
         let program = format!("gpg.program={}", signer.display());
+        let args = ["-c", "gpg.format=openpgp", "-c", &program, "-c", "user.signingkey=waiting", "commit", "-S", "-m", "feat: wait"];
         let started = std::time::Instant::now();
-        let error = run_signing_git(
-            &repo.0,
-            &["-c", "gpg.format=openpgp", "-c", &program, "-c", "user.signingkey=waiting", "commit", "-S", "-m", "feat: wait"],
-            None,
-            std::time::Duration::from_secs(2),
-        )
-        .await
-        .unwrap_err();
+        #[cfg(unix)]
+        let error = run_signing_git(&repo.0, &args, None, std::time::Duration::from_secs(2)).await.unwrap_err();
+        #[cfg(windows)]
+        let (error, observed) = {
+            use loka_shared::platform::process::{ProcessId, ProcessLookup, process_exe_checked, process_start};
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let run = async {
+                let result = run_signing_git(&repo.0, &args, None, std::time::Duration::from_secs(2)).await;
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+                result.unwrap_err()
+            };
+            let observe = async {
+                let mut seen: [Option<(ProcessId, String)>; 2] = [None, None];
+                let files = [&pid_file, &helper_file];
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    for (slot, file) in seen.iter_mut().zip(files) {
+                        if slot.is_some() {
+                            continue;
+                        }
+                        let Some(pid) = tokio::fs::read_to_string(file)
+                            .await
+                            .ok()
+                            .and_then(|text| text.strip_suffix('\n').and_then(|s| s.trim().parse::<u32>().ok()))
+                        else {
+                            continue;
+                        };
+                        if let (Some(started_at), ProcessLookup::Found(exe)) =
+                            (process_start(pid), process_exe_checked(pid))
+                        {
+                            let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_ascii_lowercase();
+                            *slot = Some((ProcessId { pid, started_at: Some(started_at) }, name));
+                        }
+                    }
+                    if seen.iter().all(Option::is_some) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                seen
+            };
+            tokio::join!(run, observe)
+        };
         assert!(error.to_string().contains("did not finish within 2 s"), "{error:#}");
         assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        #[cfg(unix)]
         for file in [&pid_file, &helper_file] {
             let pid = tokio::fs::read_to_string(file).await?;
             let pid: u32 = pid.trim().parse()?;
@@ -3246,6 +3312,25 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
             assert!(!alive, "{} still runs after signing was given up", file.display());
+        }
+        #[cfg(windows)]
+        {
+            let (signer_id, signer_exe) = observed[0].clone().expect("signer native winpid was not observed live before timeout");
+            let (helper_id, helper_exe) = observed[1].clone().expect("helper native winpid was not observed live before timeout");
+            assert_ne!(signer_id.pid, helper_id.pid, "signer and helper resolved to the same native pid");
+            assert_eq!(signer_exe, "waiting-signer.exe", "unexpected signer exe: {signer_exe}");
+            assert_eq!(helper_exe, "waiting-signer.exe", "unexpected helper exe: {helper_exe}");
+            for (label, id) in [("signer", signer_id), ("helper", helper_id)] {
+                let mut alive = true;
+                for _ in 0..50 {
+                    alive = loka_shared::platform::process::is_process_alive(id.pid) && id.still_matches();
+                    if !alive {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                assert!(!alive, "{label} (pid {}) still runs after signing was given up", id.pid);
+            }
         }
         Ok(())
     }
