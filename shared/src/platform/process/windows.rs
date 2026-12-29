@@ -1848,12 +1848,38 @@ mod tests {
         });
     }
 
+    struct RemoveFileOnDrop(PathBuf);
+
+    impl Drop for RemoveFileOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn wait_std_exit(child: &mut std::process::Child, limit: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn process_job_sequential_lifecycle_does_not_leak_handles() {
         if std::env::var_os(HANDLE_LEAK_CHILD_ENV).is_some() {
             measure_process_job_handle_delta();
             return;
         }
+        let log_file = RemoveFileOnDrop(
+            std::env::temp_dir().join(format!("loka-handle-leak-{}.log", Uuid::new_v4().simple())),
+        );
+        let log_out = std::fs::File::create(&log_file.0).unwrap();
+        let log_err = log_out.try_clone().unwrap();
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.args([
             "--exact",
@@ -1862,39 +1888,18 @@ mod tests {
         ])
         .env(HANDLE_LEAK_CHILD_ENV, "1")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_err));
         let (mut child, guard) = ProcessTreeGuard::spawn_std(&mut cmd).unwrap();
-        let mut out_reader = child.stdout.take().unwrap();
-        let mut err_reader = child.stderr.take().unwrap();
-        let out_thread = std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = std::io::Read::read_to_string(&mut out_reader, &mut s);
-            s
-        });
-        let err_thread = std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = std::io::Read::read_to_string(&mut err_reader, &mut s);
-            s
-        });
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break Some(status);
-            }
-            if std::time::Instant::now() >= deadline {
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
+        let status = wait_std_exit(&mut child, Duration::from_secs(60));
         if status.is_none() {
             guard.terminate_force();
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = wait_std_exit(&mut child, Duration::from_secs(5));
         }
-        let stdout = out_thread.join().unwrap_or_default();
-        let stderr = err_thread.join().unwrap_or_default();
-        let status = status.unwrap_or_else(|| panic!("isolated handle-leak child timed out\n{stdout}\n{stderr}"));
-        assert!(status.success(), "isolated handle-leak child failed ({status:?})\n{stdout}\n{stderr}");
+        drop(guard);
+        let output = std::fs::read_to_string(&log_file.0).unwrap_or_default();
+        let status = status.unwrap_or_else(|| panic!("isolated handle-leak child timed out\n{output}"));
+        assert!(status.success(), "isolated handle-leak child failed ({status:?})\n{output}");
     }
 }
