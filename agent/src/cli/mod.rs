@@ -493,8 +493,27 @@ pub(crate) enum PrivateTempOwner {
     Invalid,
 }
 
+fn parent_is_real_dir(dir: &Path) -> bool {
+    dir.parent().is_none_or(|parent| parent.as_os_str().is_empty() || loka_shared::platform::is_real_dir(parent))
+}
+
+fn owner_matches(existing: &Path, expected: &Path) -> bool {
+    if existing.as_os_str().is_empty() && expected.as_os_str().is_empty() {
+        return true;
+    }
+    if existing.as_os_str().is_empty() || expected.as_os_str().is_empty() {
+        return false;
+    }
+    if loka_shared::platform::is_same_folder(existing, expected) {
+        return true;
+    }
+    !existing.exists() && !expected.exists() && existing == expected
+}
+
 pub(crate) fn inspect_private_temp_owner(dir: &Path) -> PrivateTempOwner {
-    if loka_shared::platform::STRICT_ROOT_VERIFICATION && !loka_shared::platform::is_own_folder(dir) {
+    if loka_shared::platform::STRICT_ROOT_VERIFICATION
+        && (!parent_is_real_dir(dir) || !loka_shared::platform::is_own_folder(dir))
+    {
         return PrivateTempOwner::Invalid;
     }
     let marker = dir.join(PRIVATE_TEMP_OWNER);
@@ -542,7 +561,9 @@ pub(crate) fn verify_private_temp_owner(dir: &Path, expected_id: uuid::Uuid, exp
 }
 
 pub(crate) fn mark_private_temp_owner(dir: &Path, id: uuid::Uuid, root: &Path) -> std::io::Result<()> {
-    if loka_shared::platform::STRICT_ROOT_VERIFICATION && !loka_shared::platform::is_own_folder(dir) {
+    if loka_shared::platform::STRICT_ROOT_VERIFICATION
+        && (!parent_is_real_dir(dir) || !loka_shared::platform::is_own_folder(dir))
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "refusing to mark an unverified or linked temp folder",
@@ -551,15 +572,25 @@ pub(crate) fn mark_private_temp_owner(dir: &Path, id: uuid::Uuid, root: &Path) -
     let marker = dir.join(PRIVATE_TEMP_OWNER);
     if loka_shared::platform::STRICT_ROOT_VERIFICATION {
         match std::fs::symlink_metadata(&marker) {
-            Ok(_) => {
-                if private_temp_owner(dir).is_some() {
+            Ok(_) => match inspect_private_temp_owner(dir) {
+                PrivateTempOwner::Valid(existing_id, existing_owner)
+                    if existing_id == id && owner_matches(&existing_owner, root) =>
+                {
                     return Ok(());
                 }
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "refusing to overwrite an invalid temp owner marker",
-                ));
-            }
+                PrivateTempOwner::Valid(_, _) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "refusing to reuse a temp folder owned by another quest or runner",
+                    ));
+                }
+                PrivateTempOwner::Missing | PrivateTempOwner::Invalid => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "refusing to overwrite an invalid temp owner marker",
+                    ));
+                }
+            },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 use std::io::Write;
                 let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&marker)?;
