@@ -118,17 +118,41 @@ async fn hub_end_to_end() {
     proxy_forwards_and_mirrors_mcp_param_headers_for_main_and_quest_jobs().await;
 }
 
-async fn shares_one_process_between_sessions_and_restarts_it() {
-    if std::process::Command::new("python3").arg("--version").output().is_err() {
-        return;
+fn test_python() -> Option<&'static str> {
+    let candidates: &[&str] = if cfg!(windows) { &["python3", "python"] } else { &["python3"] };
+    for candidate in candidates {
+        if std::process::Command::new(candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            return Some(candidate);
+        }
     }
+    None
+}
+
+fn sanitized_reply(reply: &Value, secrets: &[&str]) -> String {
+    let mut text = reply.to_string();
+    for secret in secrets {
+        text = text.replace(secret, "[redacted]");
+    }
+    text
+}
+
+async fn shares_one_process_between_sessions_and_restarts_it() {
+    let Some(python) = test_python() else {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "python is required on CI to run MCP hub rotation tests");
+        return;
+    };
     let hub = hub().await;
     let dir = tempfile_dir();
     let script = dir.join("fake.py");
     std::fs::write(&script, FAKE_SERVER).unwrap();
-    let definition = |token: &str| json!({ "command": "python3", "args": [script.to_string_lossy()], "env": { "TOKEN": token }, "shared": true });
+    let definition = |token: &str| json!({ "command": python, "args": [script.to_string_lossy()], "env": { "TOKEN": token }, "shared": true });
     let owner = Some(Uuid::new_v4());
     let agent = Uuid::new_v4();
+    let secrets = ["first-secret", "second-secret", "remote-secret-123"];
     let servers = |token: &str| {
         let mut servers = Map::new();
         servers.insert("fake".into(), definition(token));
@@ -151,22 +175,27 @@ async fn shares_one_process_between_sessions_and_restarts_it() {
     a.initialize().await;
     b.initialize().await;
     let (one, two) = (a.tool(1, "x").await, b.tool(1, "x").await);
-    assert_eq!(one["pid"], two["pid"], "both sessions reach one process");
-    assert_eq!(one["token"], "first-secret");
+    assert!(one.get("error").is_none(), "first call returned error: {}", sanitized_reply(&one, &secrets));
+    assert!(two.get("error").is_none(), "second session call returned error: {}", sanitized_reply(&two, &secrets));
+    assert_eq!(one["pid"], two["pid"], "both sessions reach one process: {} vs {}", sanitized_reply(&one, &secrets), sanitized_reply(&two, &secrets));
+    assert_eq!(one["token"], "first-secret", "{}", sanitized_reply(&one, &secrets));
     assert_ne!(one["id"], two["id"], "ids are rewritten per session");
     assert_eq!(hub.instance_count().await, 1);
 
     let crashed = a.tool(2, "die").await;
     assert!(crashed["error"]["message"].as_str().unwrap().contains("restarted"), "{crashed}");
     let again = b.tool(3, "x").await;
-    assert_ne!(again["pid"], one["pid"], "a crashed server comes back on the next call");
+    assert!(again.get("error").is_none(), "call after crash returned error: {}", sanitized_reply(&again, &secrets));
+    assert_eq!(again["token"], "first-secret", "{}", sanitized_reply(&again, &secrets));
+    assert_ne!(again["pid"], one["pid"], "a crashed server comes back on the next call: {}", sanitized_reply(&again, &secrets));
 
     drop(prepared);
     drop(other_agent);
     let rotated = hub.prepare(job(agent), &servers("second-secret")).await.unwrap();
     let fresh = a.tool(4, "x").await;
-    assert_eq!(fresh["token"], "second-secret", "a changed key starts a new process");
-    assert_ne!(fresh["pid"], again["pid"]);
+    assert!(fresh.get("error").is_none(), "call after key rotation returned error: {}", sanitized_reply(&fresh, &secrets));
+    assert_eq!(fresh["token"], "second-secret", "a changed key starts a new process: {}", sanitized_reply(&fresh, &secrets));
+    assert_ne!(fresh["pid"], again["pid"], "{}", sanitized_reply(&fresh, &secrets));
     assert_eq!(hub.instance_count().await, 1, "the instance with the old key stops at once");
 
     let running = cli::identify_processes([fresh["pid"].as_u64().unwrap() as u32]);
