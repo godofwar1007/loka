@@ -3,6 +3,7 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(unix)]
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -99,6 +100,7 @@ pub use unix::{
     process_exe_checked,
     process_parents,
     process_start,
+    recent_descendants,
     terminate_checked,
     terminate_checked_blocking,
 };
@@ -121,6 +123,8 @@ pub use windows::{
     process_exe_checked,
     process_parents,
     process_start,
+    process_trees,
+    recent_descendants,
     terminate_checked,
     terminate_checked_blocking,
 };
@@ -145,6 +149,7 @@ pub fn identify_processes(pids: impl IntoIterator<Item = u32>) -> Vec<ProcessId>
         .collect()
 }
 
+#[cfg(unix)]
 fn descendants_of(roots: &[u32], parents: BTreeMap<u32, u32>) -> Vec<u32> {
     let mut children = BTreeMap::<u32, Vec<u32>>::new();
     for (pid, parent) in parents {
@@ -163,6 +168,7 @@ fn descendants_of(roots: &[u32], parents: BTreeMap<u32, u32>) -> Vec<u32> {
     found
 }
 
+#[cfg(unix)]
 async fn process_trees_with<F, Fut>(roots: &[ProcessRoot], read_parents: F) -> Vec<ProcessId>
 where
     F: FnOnce() -> Fut,
@@ -179,6 +185,7 @@ where
     found
 }
 
+#[cfg(unix)]
 pub async fn process_trees(roots: &[ProcessRoot]) -> Vec<ProcessId> {
     process_trees_with(roots, process_parents).await
 }
@@ -286,6 +293,7 @@ mod tests {
         assert_eq!(identify_processes([me, u32::MAX - 7]), vec![ProcessId { pid: me, started_at }]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn descendants_are_found_under_an_exited_root_and_never_include_a_root() {
         let parents = BTreeMap::from([(20, 10), (30, 20), (40, 30), (50, 1), (60, 50)]);
@@ -446,6 +454,7 @@ mod tests {
         assert_eq!(list(false, ""), None);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn process_trees_skips_parent_scan_when_no_root_can_be_stopped() {
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

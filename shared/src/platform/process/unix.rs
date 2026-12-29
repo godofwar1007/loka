@@ -179,6 +179,60 @@ pub async fn list_commands_with_age() -> Option<ProcessList> {
     Some(process_list(output))
 }
 
+fn elapsed_secs(etime: &str) -> Option<u64> {
+    let (days, rest) = match etime.split_once('-') {
+        Some((days, rest)) => (days.parse::<u64>().ok()?, rest),
+        None => (0, etime),
+    };
+    let mut secs = 0;
+    for part in rest.split(':') {
+        secs = secs * 60 + part.parse::<u64>().ok()?;
+    }
+    Some(days * 86_400 + secs)
+}
+
+pub async fn recent_descendants(root: &ProcessRoot, within: Duration, skip: &[&str]) -> Vec<ProcessId> {
+    let Some(listing) = list_commands_with_age().await else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for line in listing.text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pid), Some(parent), Some(etime)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(parent), Some(age)) = (pid.parse::<u32>(), parent.parse::<u32>(), elapsed_secs(etime)) else {
+            continue;
+        };
+        rows.push((pid, parent, age, fields.collect::<Vec<_>>().join(" ")));
+    }
+    if !root.id.can_be_stopped() {
+        return Vec::new();
+    }
+    let root_pid = root.id.pid;
+    let mut tree = vec![root_pid];
+    let mut index = 0;
+    while index < tree.len() {
+        let parent = tree[index];
+        tree.extend(rows.iter().filter(|row| row.1 == parent).map(|row| row.0));
+        index += 1;
+    }
+    let started = super::identify_processes(tree.iter().copied().filter(|pid| *pid != root_pid));
+    let recent: Vec<u32> = rows
+        .iter()
+        .filter(|row| row.0 != root_pid && tree.contains(&row.0))
+        .filter(|row| row.2 <= within.as_secs())
+        .filter(|row| !skip.iter().any(|pattern| row.3.contains(pattern)))
+        .map(|row| row.0)
+        .collect();
+    let tops: Vec<u32> = recent
+        .iter()
+        .copied()
+        .filter(|pid| rows.iter().find(|row| row.0 == *pid).is_none_or(|row| !recent.contains(&row.1)))
+        .collect();
+    started.into_iter().filter(|process| tops.contains(&process.pid)).collect()
+}
+
 pub async fn list_commands_with_parent() -> Option<ProcessList> {
     let output = tokio::process::Command::new("ps").args(["axewwo", "pid=,ppid=,command="]).output().await.ok()?;
     Some(process_list(output))

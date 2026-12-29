@@ -363,7 +363,7 @@ async fn idle(backend: &str, run: usize, dir: &Path, model: &str) {
     report(backend, "idle", run, json!({ "ready_ms": ready_ms, "rss_mb": tree_rss_kb(std::process::id()) / 1024, "procs": breakdown() }));
     drop(keep);
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let left: Vec<crate::cli::ProcessRoot> = crate::cli::identify_processes(tree(std::process::id()).iter().map(|(pid, _, _)| *pid)).into_iter().map(Into::into).collect();
+    let left: Vec<crate::cli::ProcessRoot> = loka_shared::platform::process::identify_processes(tree(std::process::id()).iter().map(|(pid, _, _)| *pid)).into_iter().map(Into::into).collect();
     crate::cli::kill_process_trees(&left).await;
 }
 

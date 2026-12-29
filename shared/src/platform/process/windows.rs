@@ -32,7 +32,7 @@ use super::{ProcessId, ProcessLookup, ProcessRoot, Termination};
 
 pub use listing::{
     CLEANS_UP_WITHOUT_PROCESS_LIST, list_commands, list_commands_with_age, list_commands_with_parent,
-    list_commands_with_parent_blocking, mentions,
+    list_commands_with_parent_blocking, mentions, recent_descendants,
 };
 pub use ports::port_listeners;
 
@@ -251,57 +251,6 @@ fn verify_parent_birth_order(child_start: Option<u64>, parent_start: Option<u64>
     }
 }
 
-fn filter_stale_parent_edges(
-    raw_edges: BTreeMap<u32, u32>,
-    mut read_start: impl FnMut(u32) -> Option<u64>,
-) -> BTreeMap<u32, u32> {
-    let mut starts: BTreeMap<u32, Option<u64>> = BTreeMap::new();
-    let mut start_of = |pid: u32| -> Option<u64> { *starts.entry(pid).or_insert_with(|| read_start(pid)) };
-    let mut filtered = BTreeMap::new();
-    for (pid, ppid) in raw_edges {
-        if ppid == 0 {
-            filtered.insert(pid, 0);
-            continue;
-        }
-        let child_start = start_of(pid);
-        let parent_start = start_of(ppid);
-        if verify_parent_birth_order(child_start, parent_start) {
-            filtered.insert(pid, ppid);
-        } else {
-            filtered.insert(pid, 0);
-        }
-    }
-    filtered
-}
-
-fn add_exited_parents(edges: &mut BTreeMap<u32, u32>, mut parent_of: impl FnMut(u32) -> Option<u32>) {
-    let mut looked_up = BTreeSet::new();
-    let mut missing: BTreeSet<u32> = edges.values().copied().collect();
-    for _ in 0..EXITED_PARENT_DEPTH {
-        let mut next = BTreeSet::new();
-        for pid in missing {
-            if pid == 0 || edges.contains_key(&pid) || !looked_up.insert(pid) {
-                continue;
-            }
-            if let Some(ppid) = parent_of(pid) {
-                edges.insert(pid, ppid);
-                next.insert(ppid);
-            }
-        }
-        if next.is_empty() {
-            return;
-        }
-        missing = next;
-    }
-}
-
-fn exited_parent(pid: u32) -> Option<u32> {
-    match open_process_checked(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
-        ProcessLookup::Found(handle) => recorded_parent(handle.0),
-        ProcessLookup::Denied | ProcessLookup::Missing => None,
-    }
-}
-
 fn snapshot_parents() -> Option<BTreeMap<u32, u32>> {
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if raw.is_null() || raw == INVALID_HANDLE_VALUE {
@@ -329,14 +278,121 @@ fn whole_snapshot(parents: BTreeMap<u32, u32>, stopped_by: Option<i32>) -> Optio
     (stopped_by == Some(ERROR_NO_MORE_FILES as i32)).then_some(parents)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ObservedLink {
+    id: ProcessId,
+    parent: u32,
+}
+
+fn observe_process(pid: u32) -> Option<ObservedLink> {
+    let ProcessLookup::Found(handle) = open_process_checked(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
+        return None;
+    };
+    let started_at = process_start_from_handle(handle.0)?;
+    let parent = recorded_parent(handle.0)?;
+    Some(ObservedLink { id: ProcessId { pid, started_at: Some(started_at) }, parent })
+}
+
+fn add_exited_links(
+    links: &mut BTreeMap<u32, ObservedLink>,
+    mut observe: impl FnMut(u32) -> Option<ObservedLink>,
+) {
+    let mut looked_up = BTreeSet::new();
+    let mut missing: BTreeSet<u32> = links.values().map(|link| link.parent).collect();
+    for _ in 0..EXITED_PARENT_DEPTH {
+        let mut next = BTreeSet::new();
+        for pid in missing {
+            if pid == 0 || links.contains_key(&pid) || !looked_up.insert(pid) {
+                continue;
+            }
+            if let Some(link) = observe(pid) {
+                let parent = link.parent;
+                links.insert(pid, link);
+                next.insert(parent);
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        missing = next;
+    }
+}
+
+fn observe_all_links() -> Option<BTreeMap<u32, ObservedLink>> {
+    let snapshot = snapshot_parents()?;
+    let mut links = BTreeMap::new();
+    for pid in snapshot.into_keys() {
+        if let Some(link) = observe_process(pid) {
+            links.insert(pid, link);
+        }
+    }
+    add_exited_links(&mut links, observe_process);
+    Some(links)
+}
+
+fn parents_from_links(links: &BTreeMap<u32, ObservedLink>) -> BTreeMap<u32, u32> {
+    let mut parents = BTreeMap::new();
+    for (&pid, link) in links {
+        if link.parent == 0 {
+            parents.insert(pid, 0);
+            continue;
+        }
+        let parent_start = links.get(&link.parent).and_then(|parent| parent.id.started_at);
+        if verify_parent_birth_order(link.id.started_at, parent_start) {
+            parents.insert(pid, link.parent);
+        } else {
+            parents.insert(pid, 0);
+        }
+    }
+    parents
+}
+
+fn select_verified_descendants(roots: &[ProcessId], observed: &BTreeMap<u32, ObservedLink>) -> Vec<ProcessId> {
+    let mut found: Vec<ProcessId> = roots.to_vec();
+    let mut visited: BTreeSet<u32> = found.iter().map(|id| id.pid).collect();
+    let mut queue: Vec<(u32, u64)> = found
+        .iter()
+        .filter_map(|id| id.started_at.map(|started| (id.pid, started)))
+        .collect();
+    let mut children: BTreeMap<u32, Vec<ObservedLink>> = BTreeMap::new();
+    for &link in observed.values() {
+        children.entry(link.parent).or_default().push(link);
+    }
+    while let Some((parent_pid, parent_start)) = queue.pop() {
+        for link in children.get(&parent_pid).into_iter().flatten() {
+            let Some(child_start) = link.id.started_at else {
+                continue;
+            };
+            if link.parent != parent_pid || !verify_parent_birth_order(Some(child_start), Some(parent_start)) {
+                continue;
+            }
+            if visited.insert(link.id.pid) {
+                found.push(link.id);
+                queue.push((link.id.pid, child_start));
+            }
+        }
+    }
+    found
+}
+
 fn process_parents_blocking() -> Option<BTreeMap<u32, u32>> {
-    let mut map = snapshot_parents()?;
-    add_exited_parents(&mut map, exited_parent);
-    Some(filter_stale_parent_edges(map, process_start))
+    let links = observe_all_links()?;
+    Some(parents_from_links(&links))
 }
 
 pub async fn process_parents() -> Option<BTreeMap<u32, u32>> {
     tokio::task::spawn_blocking(process_parents_blocking).await.ok().flatten()
+}
+
+pub async fn process_trees(roots: &[ProcessRoot]) -> Vec<ProcessId> {
+    let verified_roots: Vec<ProcessId> = roots.iter().map(|root| root.id).filter(ProcessId::can_be_stopped).collect();
+    if verified_roots.is_empty() {
+        return verified_roots;
+    }
+    let Some(observed) = tokio::task::spawn_blocking(observe_all_links).await.ok().flatten() else {
+        return verified_roots;
+    };
+    select_verified_descendants(&verified_roots, &observed)
 }
 
 fn alive_from_wait(wait: ProcessLookup<u32>) -> bool {
@@ -767,52 +823,47 @@ mod tests {
     }
 
     #[test]
-    fn filter_stale_parent_edges_drops_recycled_parents_and_caches_lookups() {
-        let raw = BTreeMap::from([
-            (10, 0),
-            (20, 10),
-            (30, 20),
-            (40, 20),
-            (50, 99),
+    fn parents_from_links_drops_recycled_parents_and_unknown_parents() {
+        let link = |pid, started, parent| (pid, ObservedLink { id: ProcessId { pid, started_at: Some(started) }, parent });
+        let links = BTreeMap::from([
+            link(10, 100, 0),
+            link(20, 200, 10),
+            link(30, 300, 20),
+            link(40, 150, 20),
+            link(50, 500, 99),
+            link(99, 600, 0),
+            link(60, 700, 777),
         ]);
-        let starts = BTreeMap::from([
-            (10, 100u64),
-            (20, 200u64),
-            (30, 300u64),
-            (40, 150u64),
-            (50, 500u64),
-            (99, 600u64),
-        ]);
-        let mut calls: BTreeMap<u32, usize> = BTreeMap::new();
-        let filtered = filter_stale_parent_edges(raw, |pid| {
-            *calls.entry(pid).or_default() += 1;
-            starts.get(&pid).copied()
-        });
+        let filtered = parents_from_links(&links);
         assert_eq!(filtered.get(&10), Some(&0));
         assert_eq!(filtered.get(&20), Some(&10));
         assert_eq!(filtered.get(&30), Some(&20));
         assert_eq!(filtered.get(&40), Some(&0));
         assert_eq!(filtered.get(&50), Some(&0));
-        assert!(calls.values().all(|&count| count == 1), "expected cached start lookups: {calls:?}");
+        assert_eq!(filtered.get(&60), Some(&0));
     }
 
     #[test]
-    fn exited_parents_are_looked_up_once_each_and_to_a_limited_depth() {
-        let exited = BTreeMap::from([(100, 200), (200, 10), (300, 400)]);
+    fn exited_links_are_looked_up_once_each_and_to_a_limited_depth() {
+        let mk = |pid, parent| ObservedLink { id: ProcessId { pid, started_at: Some(100) }, parent };
+        let exited = BTreeMap::from([(100, mk(100, 200)), (200, mk(200, 10)), (300, mk(300, 400))]);
         let mut calls: BTreeMap<u32, usize> = BTreeMap::new();
-        let mut edges = BTreeMap::from([(10, 0), (20, 100), (30, 100), (40, 300), (50, 10)]);
-        add_exited_parents(&mut edges, |pid| {
+        let mut links = BTreeMap::from([
+            (10, mk(10, 0)),
+            (20, mk(20, 100)),
+            (30, mk(30, 100)),
+            (40, mk(40, 300)),
+            (50, mk(50, 10)),
+        ]);
+        add_exited_links(&mut links, |pid| {
             *calls.entry(pid).or_default() += 1;
             exited.get(&pid).copied()
         });
-        assert_eq!(
-            edges,
-            BTreeMap::from([(10, 0), (20, 100), (30, 100), (40, 300), (50, 10), (100, 200), (200, 10), (300, 400)])
-        );
+        assert!(links.contains_key(&100) && links.contains_key(&200) && links.contains_key(&300));
         assert_eq!(calls, BTreeMap::from([(100, 1), (200, 1), (300, 1), (400, 1)]));
 
-        let mut endless = BTreeMap::from([(1, 2)]);
-        add_exited_parents(&mut endless, |pid| Some(pid + 1));
+        let mut endless = BTreeMap::from([(1, mk(1, 2))]);
+        add_exited_links(&mut endless, |pid| Some(mk(pid, pid + 1)));
         assert_eq!(endless.len(), 1 + EXITED_PARENT_DEPTH);
     }
 
@@ -1313,33 +1364,27 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_and_chained_unknown_links_never_reach_a_foreign_app() {
-        let raw = BTreeMap::from([
-            (100, 0),
-            (101, 100),
-            (200, 100),
-            (300, 200),
-            (301, 200),
-            (400, 100),
-            (401, 400),
-            (402, 401),
+    fn select_verified_descendants_rejects_reused_newer_child_and_missing_parent() {
+        let link = |pid, started, parent| (pid, ObservedLink { id: ProcessId { pid, started_at: Some(started) }, parent });
+        let root = ProcessId { pid: 100, started_at: Some(500) };
+        let observed = BTreeMap::from([
+            link(100, 500, 0),
+            link(101, 550, 100),
+            link(102, 560, 101),
+            link(200, 900, 888),
+            link(300, 400, 100),
+            link(301, 600, 300),
+            link(402, 700, 401),
         ]);
-        let starts = BTreeMap::from([
-            (100, 500u64),
-            (101, 550u64),
-            (300, 400u64),
-            (301, 600u64),
-            (402, 700u64),
-        ]);
-        let filtered = filter_stale_parent_edges(raw, |pid| starts.get(&pid).copied());
-        assert_eq!(filtered.get(&101), Some(&100));
-        assert_eq!(filtered.get(&200), Some(&0));
-        assert_eq!(filtered.get(&300), Some(&0));
-        assert_eq!(filtered.get(&301), Some(&0));
-        assert_eq!(filtered.get(&400), Some(&0));
-        assert_eq!(filtered.get(&401), Some(&0));
-        assert_eq!(filtered.get(&402), Some(&0));
-        assert_eq!(crate::platform::process::descendants_of(&[100], filtered), vec![101]);
+        let selected = select_verified_descendants(&[root], &observed);
+        assert_eq!(
+            selected,
+            vec![
+                ProcessId { pid: 100, started_at: Some(500) },
+                ProcessId { pid: 101, started_at: Some(550) },
+                ProcessId { pid: 102, started_at: Some(560) },
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1347,23 +1392,44 @@ mod tests {
         let me = std::process::id();
         let (mid, child) = exited_parent_with_running_child();
         let mid_pid = mid.id();
-        let mut raw = snapshot_parents().expect("snapshot_parents");
-        add_exited_parents(&mut raw, exited_parent);
-        assert_eq!(raw.get(&child.0), Some(&mid_pid));
-        assert_eq!(raw.get(&mid_pid), Some(&me));
+        let before = observe_all_links().expect("observe_all_links");
+        assert_eq!(before.get(&child.0).map(|l| l.parent), Some(mid_pid));
+        assert_eq!(before.get(&mid_pid).map(|l| l.parent), Some(me));
         drop(mid);
         let deadline = Instant::now() + Duration::from_secs(5);
         while process_start(mid_pid).is_some() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(process_start(mid_pid).is_none());
-        let filtered = filter_stale_parent_edges(raw, process_start);
-        assert_eq!(filtered.get(&mid_pid), Some(&0));
-        assert_eq!(filtered.get(&child.0), Some(&0));
-        let found = crate::platform::process::descendants_of(&[me], filtered);
-        assert!(!found.contains(&mid_pid));
-        assert!(!found.contains(&child.0));
+        let after = observe_all_links().expect("observe_all_links after drop");
+        assert!(!after.contains_key(&mid_pid));
+        let root = ProcessId { pid: me, started_at: process_start(me) };
+        let found = select_verified_descendants(&[root], &after);
+        assert!(!found.iter().any(|id| id.pid == mid_pid || id.pid == child.0));
         assert!(is_process_alive(child.0));
+    }
+
+    #[tokio::test]
+    async fn carried_identity_prevents_killing_replacement_after_selection() {
+        let mut cmd = std::process::Command::new("cmd.exe");
+        cmd.args(["/d", "/c", "ping -n 60 127.0.0.1 >nul"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let (mut replacement, _guard) = ProcessTreeGuard::spawn_std_hidden(&mut cmd).unwrap();
+        let pid = replacement.id();
+        let actual_start = process_start(pid).expect("replacement start");
+        let stale_selected = ProcessId { pid, started_at: Some(actual_start.saturating_sub(1)) };
+        let root = ProcessId { pid: 100, started_at: Some(1) };
+        let observed = BTreeMap::from([
+            (100, ObservedLink { id: root, parent: 0 }),
+            (pid, ObservedLink { id: stale_selected, parent: 100 }),
+        ]);
+        let targets = select_verified_descendants(&[root], &observed);
+        assert!(targets.contains(&stale_selected));
+        let result = terminate_checked(&targets, Duration::from_millis(50)).await;
+        assert!(!result.forced.contains(&pid));
+        assert!(replacement.try_wait().unwrap().is_none(), "replacement pid {pid} must not be killed by stale carried identity");
     }
 
     #[test]

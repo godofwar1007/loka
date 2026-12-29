@@ -1365,25 +1365,6 @@ pub async fn kill_process_trees(roots: &[ProcessRoot]) {
     let _ = loka_shared::platform::process::terminate_checked(&targets, Duration::from_millis(500)).await;
 }
 
-async fn descendants_of(root: u32) -> Vec<ProcessId> {
-    let Some(parents) = process_parents().await else {
-        return Vec::new();
-    };
-    let mut children = std::collections::BTreeMap::<u32, Vec<u32>>::new();
-    for (pid, parent) in parents {
-        children.entry(parent).or_default().push(pid);
-    }
-    let mut out = Vec::new();
-    let mut pending = vec![root];
-    while let Some(parent) = pending.pop() {
-        for child in children.remove(&parent).unwrap_or_default() {
-            out.push(ProcessId { pid: child, started_at: process_start(child) });
-            pending.push(child);
-        }
-    }
-    out
-}
-
 fn shutdown_targets(root: Option<&ProcessRoot>, before: Vec<ProcessId>, exited: bool) -> Vec<ProcessRoot> {
     let mut targets = Vec::new();
     if let Some(root) = root.filter(|_| !exited) {
@@ -1405,7 +1386,11 @@ pub(crate) async fn shutdown_child_tree<T>(
     label: &str,
 ) {
     let before = match root.filter(|root| root.id.still_matches()) {
-        Some(root) => descendants_of(root.id.pid).await,
+        Some(root) => loka_shared::platform::process::process_trees(std::slice::from_ref(root))
+            .await
+            .into_iter()
+            .filter(|id| id.pid != root.id.pid)
+            .collect(),
         None => Vec::new(),
     };
     drop(stdin);
@@ -1423,67 +1408,18 @@ pub(crate) async fn shutdown_child_tree<T>(
 }
 
 pub(crate) use loka_shared::platform::process::{
-    ProcessId, ProcessLookup, ProcessRoot, identify_processes, parent_pid, parent_pid_checked, process_exe_checked,
-    process_parents, process_start,
+    ProcessId, ProcessLookup, ProcessRoot, parent_pid, parent_pid_checked, process_exe_checked, process_start,
 };
 #[cfg(test)]
-pub(crate) use loka_shared::platform::process::process_exe;
-
-fn elapsed_secs(etime: &str) -> Option<u64> {
-    let (days, rest) = match etime.split_once('-') {
-        Some((days, rest)) => (days.parse::<u64>().ok()?, rest),
-        None => (0, etime),
-    };
-    let mut secs = 0;
-    for part in rest.split(':') {
-        secs = secs * 60 + part.parse::<u64>().ok()?;
-    }
-    Some(days * 86_400 + secs)
-}
+pub(crate) use loka_shared::platform::process::{identify_processes, process_exe};
 
 pub async fn kill_recent_descendants(root: ProcessRoot, within: Duration, skip: &[&str]) {
-    let Some(listing) = loka_shared::platform::process::list_commands_with_age().await else {
-        return;
-    };
-    let mut rows = Vec::new();
-    for line in listing.text.lines() {
-        let mut fields = line.split_whitespace();
-        let (Some(pid), Some(parent), Some(etime)) = (fields.next(), fields.next(), fields.next()) else {
-            continue;
-        };
-        let (Ok(pid), Ok(parent), Some(age)) = (pid.parse::<u32>(), parent.parse::<u32>(), elapsed_secs(etime)) else {
-            continue;
-        };
-        rows.push((pid, parent, age, fields.collect::<Vec<_>>().join(" ")));
-    }
-    if !root.id.can_be_stopped() {
-        return;
-    }
-    let root = root.id.pid;
-    let mut tree = vec![root];
-    let mut index = 0;
-    while index < tree.len() {
-        let parent = tree[index];
-        tree.extend(rows.iter().filter(|row| row.1 == parent).map(|row| row.0));
-        index += 1;
-    }
-    let started = identify_processes(tree.iter().copied().filter(|pid| *pid != root));
-    let recent: Vec<u32> = rows
-        .iter()
-        .filter(|row| row.0 != root && tree.contains(&row.0))
-        .filter(|row| row.2 <= within.as_secs())
-        .filter(|row| !skip.iter().any(|pattern| row.3.contains(pattern)))
-        .map(|row| row.0)
-        .collect();
-    let tops: Vec<u32> = recent
-        .iter()
-        .copied()
-        .filter(|pid| rows.iter().find(|row| row.0 == *pid).is_none_or(|row| !recent.contains(&row.1)))
-        .collect();
-    if !tops.is_empty() {
+    let recent = loka_shared::platform::process::recent_descendants(&root, within, skip).await;
+    if !recent.is_empty() {
+        let tops: Vec<u32> = recent.iter().map(|id| id.pid).collect();
         info!(?tops, "Stopping interrupted commands");
-        let tops: Vec<ProcessRoot> = started.into_iter().filter(|process| tops.contains(&process.pid)).map(ProcessRoot::from).collect();
-        kill_process_trees(&tops).await;
+        let roots: Vec<ProcessRoot> = recent.into_iter().map(ProcessRoot::from).collect();
+        kill_process_trees(&roots).await;
     }
 }
 
