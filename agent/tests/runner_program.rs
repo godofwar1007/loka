@@ -1358,15 +1358,57 @@ mod windows {
         let cli1 = wait_pid(&cli1_pid_file, &runner.text());
         let cli2 = wait_pid(&cli2_pid_file, &runner.text());
         assert!(wait_for(|| shell1_done.exists()), "run 1 shell did not exit:\n{}", runner.text());
+        assert!(api.result_of(&lease1).is_none(), "run 1 ended before cancellation:\n{}", runner.text());
+        assert!(api.result_of(&lease2).is_none(), "run 2 ended before release:\n{}", runner.text());
         *api.asked.cancel_lease.lock().unwrap() = Some(lease1.clone());
         assert!(wait_for(|| api.result_of(&lease1).is_some()), "run 1 did not stop after cancel:\n{}", runner.text());
+        let r1 = api.result_of(&lease1).unwrap();
+        assert_eq!(
+            r1["error"].as_str(),
+            Some("runner lease was cancelled or revoked"),
+            "run 1 did not end from cancellation: {r1}\n{}",
+            runner.text()
+        );
+        assert_eq!(r1["exit_code"].as_i64(), Some(1), "cancelled run 1 exit code: {r1}\n{}", runner.text());
         assert!(wait_for(|| !cli1.runs()), "stopped run 1 cli {} still alive", cli1.0);
         std::thread::sleep(Duration::from_millis(300));
+        assert!(api.result_of(&lease2).is_none(), "run 2 ended when run 1 was cancelled:\n{}", runner.text());
         assert!(cli2.runs(), "run 2 cli {} died when run 1 stopped", cli2.0);
         assert!(server.runs(), "quest server {} died while run 2 was still active", server.0);
         std::fs::write(&release2, "go").unwrap();
         assert!(wait_for(|| api.result_of(&lease2).is_some()), "run 2 did not finish:\n{}", runner.text());
+        let r2 = api.result_of(&lease2).unwrap();
+        assert_eq!(r2["exit_code"].as_i64(), Some(0), "run 2 did not finish cleanly: {r2}\n{}", runner.text());
+        assert!(r2["error"].is_null(), "run 2 reported an error: {r2}\n{}", runner.text());
         assert!(wait_for(|| !server.runs()), "quest server {} survived after last run ended:\n{}", server.0, runner.text());
+    }
+
+    #[test]
+    fn timed_out_quest_run_stops_cli_and_reports_timeout() {
+        let (api, place) = (Api::new(), Place::new());
+        fake_opencode(&place.0.join("bin"));
+        let id = uuid::Uuid::new_v4();
+        let task_id = uuid::Uuid::new_v4();
+        let cli_pid_file = place.0.join("timeout_cli.pid");
+        let prompt = format!("sleep_ms: 30000\nmarker: {}\n", cli_pid_file.display());
+        let run = quest_with(id, task_id, "task", None, 2, &prompt);
+        let lease = run["lease_id"].as_str().unwrap().to_string();
+        api.asked.jobs.lock().unwrap().push(run);
+        let runner = place.runner_with(&api.address, id, |command| {
+            with_the_fake_cli(&place, command);
+            command.env("WORLD_TASK_SANDBOX", "off");
+        });
+        let cli = wait_pid(&cli_pid_file, &runner.text());
+        assert!(wait_for(|| api.result_of(&lease).is_some()), "run did not time out:\n{}", runner.text());
+        let result = api.result_of(&lease).unwrap();
+        assert_eq!(
+            result["error"].as_str(),
+            Some("runner job timed out"),
+            "run did not report timeout: {result}\n{}",
+            runner.text()
+        );
+        assert_eq!(result["exit_code"].as_i64(), Some(1), "timed-out run exit code: {result}\n{}", runner.text());
+        assert!(wait_for(|| !cli.runs()), "timed-out cli {} still alive:\n{}", cli.0, runner.text());
     }
 
     #[test]
