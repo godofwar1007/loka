@@ -3202,11 +3202,19 @@ mod tests {
         let pid_file = repo.0.join(".git/signer.pid");
         let helper_file = repo.0.join(".git/helper.pid");
         let signer = repo.0.join(".git/waiting-signer");
-        tokio::fs::write(
-            &signer,
-            format!("#!/bin/sh\nnumber() {{ cat /proc/$1/winpid 2>/dev/null || echo $1; }}\nsleep 30 &\nhelper=$!\nsleep 0.5\nnumber $helper > '{}'\nnumber $$ > '{}'\nwait\n", helper_file.display(), pid_file.display()),
-        )
-        .await?;
+        #[cfg(unix)]
+        let script = format!(
+            "#!/bin/sh\nsleep 30 &\necho $! > '{}'\necho $$ > '{}'\nwait\n",
+            helper_file.display(),
+            pid_file.display(),
+        );
+        #[cfg(windows)]
+        let script = format!(
+            "#!/bin/sh\nsleep 30 &\nhelper=$!\nread p < /proc/$$/winpid 2>/dev/null || p=$$\nprintf '%s\\n' \"$p\" > '{}'\ni=0\nwhile [ $i -lt 50 ]; do\n  if read h < /proc/$helper/winpid 2>/dev/null && [ -n \"$h\" ]; then break; fi\n  i=$((i + 1))\ndone\nprintf '%s\\n' \"${{h:-$helper}}\" > '{}'\nwait\n",
+            pid_file.display(),
+            helper_file.display(),
+        );
+        tokio::fs::write(&signer, script).await?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
