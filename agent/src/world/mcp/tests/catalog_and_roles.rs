@@ -27,6 +27,7 @@ async fn scheduled_check_enforces_agent_permissions_and_fails_closed() {
         "kit",
         "search_catalog",
         "devices",
+        "list_devices",
         "read_canvas",
         "list_connections",
         "calendar_list_events",
@@ -598,6 +599,103 @@ async fn kit_catalog_tools_respect_roles_and_install_power() {
     let idx = no_install.catalog(Some(Delivery::Index));
     assert!(idx.find("select:search_catalog").contains("## search_catalog\n"));
     assert!(!idx.find("select:install_catalog_item").contains("## install_catalog_item\n"));
+}
+#[tokio::test]
+async fn list_devices_is_read_only_and_discoverable_in_catalog() {
+    let main = offline_server(|s| s);
+    assert!(main.tools().iter().any(|t| t["name"] == "list_devices"));
+    let idx = main.catalog(Some(Delivery::Index));
+    assert!(idx.find("select:list_devices").contains("## list_devices\n"));
+    assert!(idx.find("t3code tailscale devices").contains("list_devices"));
+
+    let quest = offline_server(|s| s.in_quest(Some(Uuid::new_v4()), Some(Uuid::new_v4())).read_only());
+    assert!(quest.allows("list_devices"));
+}
+
+#[tokio::test]
+async fn list_devices_enforces_org_isolation() {
+    let Some(pool) = loka_shared::test_db::connect().await.unwrap() else { return };
+    let store = WorldStore::new(pool.clone());
+    let runners = loka_shared::runners::RunnerStore::new(pool.clone());
+    let tag = Uuid::new_v4().simple().to_string()[..12].to_string();
+    let owner: Uuid = sqlx::query_scalar("INSERT INTO users (email, name, world_role) VALUES ($1, 'ListDevOwner', 'admin') RETURNING id")
+        .bind(format!("list-dev-{tag}@example.test"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let org_a: Uuid = sqlx::query_scalar("INSERT INTO orgs (slug, name, created_by) VALUES ($1, 'ListDev A', $2) RETURNING id")
+        .bind(format!("list-dev-a-{tag}"))
+        .bind(owner)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let org_b: Uuid = sqlx::query_scalar("INSERT INTO orgs (slug, name, created_by) VALUES ($1, 'ListDev B', $2) RETURNING id")
+        .bind(format!("list-dev-b-{tag}"))
+        .bind(owner)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let bridge = runners
+        .register(owner, &loka_shared::runners::CreateRunner { name: format!("Mac {tag}"), platform: "macos".into() })
+        .await
+        .unwrap()
+        .runner;
+    runners.heartbeat(bridge.id, &json!({})).await.unwrap();
+    let t3_a = runners
+        .register_t3_device(
+            owner,
+            org_a,
+            &loka_shared::runners::CreateT3Device {
+                name: format!("Devbox A {tag}"),
+                bridge_runner_id: Some(bridge.id),
+                remote_url: format!("https://a-{tag}.tailnet.ts.net"),
+                remote_environment_id: Some(format!("env-a-{tag}")),
+            },
+        )
+        .await
+        .unwrap()
+        .runner;
+    runners
+        .heartbeat(
+            t3_a.id,
+            &json!({
+                "backends": { "claude": true, "codex": true },
+                "models": { "claude": ["sonnet-4"] },
+                "projects": [{ "id": "p1", "name": "world", "path": "/repo/world" }],
+            }),
+        )
+        .await
+        .unwrap();
+
+    let caller_for = |org_id: Uuid| -> Server {
+        let mut caller: WorldAgent = serde_json::from_value(json!({
+            "id": Uuid::new_v4(), "slug": "main", "name": "Main", "avatar_emoji": "a", "cli": "claude", "model": "sonnet",
+            "role": "worker", "look": null, "gear": null, "status": "idle", "visibility": "private", "tags": [],
+            "created_at": chrono::Utc::now(), "revoked_powers": [], "is_main": true, "jobs": [], "owner_user_id": owner
+        }))
+        .unwrap();
+        caller.org_id = Some(org_id);
+        Server::new(store.clone(), Database::from_pool(pool.clone()), caller)
+    };
+
+    let res_a: Value = serde_json::from_str(&caller_for(org_a).call("list_devices", &json!({})).await.unwrap()).unwrap();
+    let devices_a = res_a["devices"].as_array().unwrap();
+    let found_a = devices_a.iter().find(|d| d["id"] == t3_a.id.to_string()).expect("Org A should see its T3 device");
+    assert_eq!(found_a["platform"], "t3code");
+    assert_eq!(found_a["online"], true);
+    assert_eq!(found_a["bridge_name"], format!("Mac {tag}"));
+    assert_eq!(found_a["providers"], json!(["claude", "codex"]));
+    assert_eq!(found_a["projects"][0]["name"], "world");
+    assert_eq!(found_a["ref"], format!("device:{}", t3_a.id));
+
+    let res_b: Value = serde_json::from_str(&caller_for(org_b).call("list_devices", &json!({})).await.unwrap()).unwrap();
+    let devices_b = res_b["devices"].as_array().unwrap();
+    assert!(!devices_b.iter().any(|d| d["id"] == t3_a.id.to_string()), "Org B must not see Org A's T3 device");
+    assert!(devices_b.iter().any(|d| d["id"] == bridge.id.to_string()), "Org B still sees owner's personal Mac");
+
+    sqlx::query("DELETE FROM world_runners WHERE id = ANY($1)").bind(vec![t3_a.id, bridge.id]).execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM orgs WHERE id = ANY($1)").bind(vec![org_a, org_b]).execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(owner).execute(&pool).await.unwrap();
 }
 
 #[tokio::test]

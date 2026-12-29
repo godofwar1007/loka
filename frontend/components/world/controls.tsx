@@ -172,6 +172,7 @@ export function WSelect({
   options,
   placeholder,
   className,
+  contentClassName,
   size = "md",
   ariaLabel,
   disabled,
@@ -182,6 +183,7 @@ export function WSelect({
   options: Option[];
   placeholder?: string;
   className?: string;
+  contentClassName?: string;
   size?: "sm" | "md";
   ariaLabel?: string;
   disabled?: boolean;
@@ -202,7 +204,7 @@ export function WSelect({
         </SelectPrimitive.Icon>
       </SelectPrimitive.Trigger>
       <SelectPrimitive.Portal>
-        <SelectPrimitive.Content position="popper" sideOffset={6} className={CONTENT}>
+        <SelectPrimitive.Content position="popper" sideOffset={6} className={cn(CONTENT, contentClassName)}>
           <SelectPrimitive.Viewport className="relative">
             <Glide target="[data-highlighted]" className={PILL} />
             {options.map((o) => (

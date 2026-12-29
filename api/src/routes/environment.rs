@@ -118,7 +118,7 @@ pub async fn provider_statuses(state: &AppState, user: Uuid, org: Uuid) -> anyho
     let own: HashSet<String> = state.world.own_provider_names(user, org).await?.into_iter().collect();
     let mut shared: HashSet<String> = providers::server_key_names().into_iter().map(str::to_string).collect();
     if providers::share_server_keys() {
-        for runner in state.runners.list(user).await.unwrap_or_default() {
+        for runner in state.runners.list_in(user, org).await.unwrap_or_default() {
             let advertised = runner.capabilities.get("provider_keys").and_then(serde_json::Value::as_array);
             shared.extend(advertised.into_iter().flatten().filter_map(|name| name.as_str().map(str::to_string)));
         }

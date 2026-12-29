@@ -53,8 +53,8 @@ export function messageUrl(ref: string): string {
   return `${window.location.origin}/app?msg=${ref}`;
 }
 
-export type WorldLinkKind = "quest" | "report" | "todo" | "practice" | "team" | "list" | "place" | "region";
-const WORLD_LINK_KINDS: WorldLinkKind[] = ["quest", "report", "todo", "practice", "team", "list", "place", "region"];
+export type WorldLinkKind = "quest" | "report" | "todo" | "practice" | "team" | "list" | "place" | "region" | "device";
+const WORLD_LINK_KINDS: WorldLinkKind[] = ["quest", "report", "todo", "practice", "team", "list", "place", "region", "device"];
 const EXACT_WORLD_LINK_KINDS = new Set<WorldLinkKind>(["team", "list", "place", "region"]);
 const WORLD_ID = /^[0-9a-fA-F][0-9a-fA-F-]{5,35}$/;
 const EXACT_WORLD_ID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;

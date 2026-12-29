@@ -601,13 +601,24 @@ impl WorldStore {
                ) card ON TRUE
                WHERE active.task_id = ANY($4) AND active.status <> 'archived' AND active.plan_state = 'clarifying'
                  AND {clarification_room} = $1
-             ),
-             wanted AS (SELECT id FROM passed_questions UNION SELECT id FROM pending_cards UNION SELECT id FROM legacy)
-             SELECT card.*, session.role AS session_role
-             FROM wanted
-             JOIN agent_messages card ON card.id = wanted.id
-             LEFT JOIN agent_sessions session ON session.id = card.session_id
-             ORDER BY card.created_at, card.id",
+            ),
+            runtime_requests AS (
+              SELECT m.id
+              FROM agent_messages m
+              JOIN agent_profiles card_agent ON card_agent.id = m.agent_id AND card_agent.owner_user_id = $2
+              WHERE m.meta ? 't3_runtime_request'
+                AND m.meta->>'task_id' = ANY($5)
+                AND m.needs_input
+                AND m.input_resolved_at IS NULL
+                AND m.agent_id = ANY($3) AND {}
+            ),
+            wanted AS (SELECT id FROM passed_questions UNION SELECT id FROM pending_cards UNION SELECT id FROM legacy UNION SELECT id FROM runtime_requests)
+            SELECT card.*, session.role AS session_role
+            FROM wanted
+            JOIN agent_messages card ON card.id = wanted.id
+            LEFT JOIN agent_sessions session ON session.id = card.session_id
+            ORDER BY card.created_at, card.id",
+            crate::guests::thread_filter("m.agent_id", "$2"),
             crate::guests::thread_filter("m.agent_id", "$2"),
             crate::guests::thread_filter("m.agent_id", "$2")
         ))

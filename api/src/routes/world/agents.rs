@@ -148,7 +148,7 @@ pub(super) async fn insert_agent(state: AppState, user: UserId, body: CreateAgen
             _ => "sonnet",
         });
     let mut catalog = loka_shared::effort::EffortCatalog::default();
-    for runner in state.runners.list(user.0).await.unwrap_or_default() {
+    for runner in state.runners.list_in(user.0, viewer.org()).await.unwrap_or_default() {
         catalog.merge_capabilities(&runner.capabilities);
     }
     let reasoning_effort = match loka_shared::effort::parse_agent_reasoning_effort_with_catalog(

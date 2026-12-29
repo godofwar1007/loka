@@ -177,7 +177,7 @@ function ChannelMembersPopover({
         <PopoverPrimitive.Content side="bottom" align="end" sideOffset={8} collisionPadding={12} className={cn(MENU, "w-64 max-w-(--radix-popover-content-available-width) p-0")}>
           {topic && (
             <div className="border-b border-w-line px-3 py-2">
-              <p className="whitespace-pre-wrap break-words text-w-xs leading-relaxed text-w-text2">{topic}</p>
+              <p className="whitespace-pre-wrap wrap-break-word text-w-xs leading-relaxed text-w-text2">{topic}</p>
             </div>
           )}
           <div className="px-3 pt-2 pb-1">
@@ -1575,7 +1575,7 @@ export function ChatPanel({
                             <p className="truncate text-w-xs font-semibold text-w-muted">
                               {shown.kind === "team" ? shown.name : shown.kind === "dm" ? dmTitle(shown) : `#${shown.name}`}
                             </p>
-                            <p className="mt-1 whitespace-pre-wrap break-words text-w-xs leading-relaxed text-w-text">{shown.topic}</p>
+                            <p className="mt-1 whitespace-pre-wrap wrap-break-word text-w-xs leading-relaxed text-w-text">{shown.topic}</p>
                           </PopoverPrimitive.Content>
                         </PopoverPrimitive.Portal>
                       </PopoverPrimitive.Root>

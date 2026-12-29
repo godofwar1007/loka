@@ -18,7 +18,7 @@ export type TranscriptState = "ok" | "offline" | "missing" | "encrypted" | "unsu
 export type SubmessagePhase = "commentary" | "final";
 export type ReadinessState = "ready" | "needs_setup" | "unavailable";
 export type ReadinessAction = "devices" | "keys" | "github" | "storage";
-export type FeatureKey = "devices" | "clis" | "signing" | "terminal" | "browser" | "screen" | "apps" | "slack" | "github_feed" | "live_voice" | "keys" | "opencode" | "disk";
+export type FeatureKey = "devices" | "t3code" | "clis" | "signing" | "terminal" | "browser" | "screen" | "apps" | "slack" | "github_feed" | "live_voice" | "keys" | "opencode" | "disk";
 export type ReportKind = "doc" | "canvas";
 export type PageFormat = "markdown" | "html";
 export type CanvasKind = "image" | "video" | "model" | "note" | "sticky" | "ref" | "run" | "frame" | "ink" | "ui" | "embed";
@@ -360,6 +360,10 @@ export interface RunnerView {
   shared?: boolean;
   screen_access?: boolean;
   app_control?: boolean;
+  org_id?: string | null;
+  bridge_runner_id?: string | null;
+  remote_url?: string | null;
+  remote_environment_id?: string | null;
 }
 
 export interface RunnerRegistration {

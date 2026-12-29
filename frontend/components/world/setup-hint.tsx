@@ -1,9 +1,10 @@
 "use client";
 
 import { useCallback, useContext, useEffect, useState, type ReactNode } from "react";
-import { ArrowClockwise, ArrowRight, Check, CheckCircle, Copy, Play, Prohibit, Terminal, Wrench } from "@phosphor-icons/react";
+import { ArrowClockwise, ArrowRight, Check, CheckCircle, Copy, LinkSimple, Play, Prohibit, Terminal, Wrench } from "@phosphor-icons/react";
 import { cn } from "@/lib/utils";
 import { desktopApi, isDesktopApp } from "@/lib/desktop";
+import { requestT3Pair } from "@/lib/t3-devices";
 import { worldApi, type FeatureKey, type FeatureReadiness, type Readiness, type SetupAction, type SetupFix } from "@/lib/world";
 import { BTN_PRIMARY_SM, BTN_SECONDARY_SM, CHAT_CARD, CHAT_CARD_ACTIONS, CHAT_CARD_ICON, CHAT_CARD_TEXT, CHAT_CARD_TITLE, FOCUS } from "./styles";
 import { OPEN_TERMINAL_EVENT, RunCommandContext } from "./run-command";
@@ -308,12 +309,30 @@ export function SetupCard({ featureKey }: { featureKey: string }) {
           <span className={CHAT_CARD_TITLE}>{feature.label} is ready</span>
           <span className={cn(CHAT_CARD_TEXT, "truncate")} title={feature.reason}>{feature.reason}</span>
         </span>
+        {feature.key === "t3code" && (
+          <button type="button" onClick={() => requestT3Pair()} className={BTN_SECONDARY_SM}>
+            <LinkSimple size={12} weight="bold" />
+            Connect another
+          </button>
+        )}
       </span>
     );
   }
   const off = feature.state === "unavailable";
   const Icon = off ? Prohibit : Wrench;
-  const extra = feature.action ? (
+  const isT3Code = feature.key === "t3code";
+  const extra = isT3Code ? (
+    <>
+      <button type="button" onClick={() => requestT3Pair()} className={BTN_PRIMARY_SM}>
+        <LinkSimple size={12} weight="bold" />
+        Connect T3 Code server
+      </button>
+      <button type="button" onClick={() => requestSetup("devices")} className={BTN_SECONDARY_SM}>
+        {ACTION_LABEL.devices}
+        <ArrowRight size={12} weight="bold" />
+      </button>
+    </>
+  ) : feature.action ? (
     <button type="button" onClick={() => requestSetup(feature.action as SetupAction)} className={feature.fix ? BTN_SECONDARY_SM : BTN_PRIMARY_SM}>
       {ACTION_LABEL[feature.action]}
       <ArrowRight size={12} weight="bold" />

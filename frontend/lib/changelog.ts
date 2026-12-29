@@ -13,6 +13,13 @@ export const CHANGELOG: ChangelogEntry[] = [
     ],
   },
   {
+    date: "2026-12-17",
+    title: "Remote T3 Code servers over Tailscale",
+    items: [
+      "**Remote T3 Code servers**: pair remote devboxes running T3 Code over Tailscale through your Mac from Settings > Devices on web, Mac, and iPhone, with macOS Keychain credentials, remote folder browsing and git diffs, live approvals and questions in chat, and one-click connect cards.",
+    ],
+  },
+  {
     date: "2026-12-16",
     title: "Isolated organizations and optional carry-forward setup",
     items: [

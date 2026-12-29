@@ -170,3 +170,11 @@ export function requestWorkshop(detail: OpenWorkshopDetail): void {
   }
   window.dispatchEvent(new CustomEvent<OpenWorkshopDetail>("world:open-workbench", { detail }));
 }
+
+export interface PickedFolder {
+  id: string;
+  name: string;
+  path: string;
+  projectId?: string;
+  remotePath?: string;
+}

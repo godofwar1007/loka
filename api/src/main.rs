@@ -315,6 +315,14 @@ async fn main() -> anyhow::Result<()> {
             "/world/runners/{id}",
             patch(routes::runners::update).delete(routes::runners::revoke),
         )
+        .route("/world/runners/t3/pair", post(routes::runners::t3_pair))
+        .route("/world/runners/{id}/t3/repair", post(routes::runners::t3_repair))
+        .route("/world/runners/{id}/t3/retry", post(routes::runners::t3_retry))
+        .route("/world/runners/{id}/t3/runtime-requests/respond", post(routes::runners::t3_respond_runtime_request))
+        .route("/world/runners/{id}/t3/projects", get(routes::runners::t3_projects_list))
+        .route("/world/runners/{id}/t3/projects/entries", get(routes::runners::t3_projects_list_entries))
+        .route("/world/runners/{id}/t3/threads/{thread_id}/diff", get(routes::runners::t3_thread_diff))
+        .route("/world/sessions/{id}/t3/diff", get(routes::runners::t3_session_diff))
         .route(
             "/world/agents/{id}/runner",
             get(routes::runners::get_agent_runner).patch(routes::runners::set_agent_runner),
@@ -525,12 +533,17 @@ async fn main() -> anyhow::Result<()> {
         .route("/{runner_id}/disk", post(routes::runners::disk_low))
         .route("/{runner_id}/stream", get(routes::runners::stream))
         .route("/{runner_id}/rpc", get(routes::runners::rpc_socket))
+        .route("/{runner_id}/t3/devices", get(routes::runners::t3_bridged_devices))
+        .route("/{runner_id}/t3/{device_id}/heartbeat", post(routes::runners::t3_virtual_heartbeat))
+        .route("/{runner_id}/t3/{device_id}/poll", post(routes::runners::t3_virtual_poll))
         .route(
             "/leases/{lease_id}/heartbeat",
             post(routes::runners::lease_heartbeat),
         )
         .route("/leases/{lease_id}/events", post(routes::runners::events))
         .route("/leases/{lease_id}/live", post(routes::runners::live))
+        .route("/leases/{lease_id}/runtime-request", post(routes::runners::runtime_request))
+        .route("/leases/{lease_id}/runtime-request/clear", post(routes::runners::clear_runtime_requests))
         .route(
             "/leases/{lease_id}/complete",
             post(routes::runners::complete),
@@ -884,17 +897,45 @@ async fn relay_signals(database_url: String, tx: tokio::sync::broadcast::Sender<
     }
 }
 
+async fn wake_runner_and_bridge(
+    pool: &sqlx::PgPool,
+    tx: &runner_wakes::RunnerWakes,
+    runner_id: uuid::Uuid,
+) {
+    tx.wake(runner_id);
+    if let Ok(Some(bridge_id)) = loka_shared::runners::RunnerStore::new(pool.clone())
+        .bridge_runner_of(runner_id)
+        .await
+    {
+        tx.wake(bridge_id);
+    }
+}
+
 async fn wake_pending_runners(pool: &sqlx::PgPool, tx: &runner_wakes::RunnerWakes) {
     if let Ok(runner_ids) = sqlx::query_scalar::<_, uuid::Uuid>(
-        "SELECT DISTINCT runner_id FROM (
-           SELECT a.runner_id FROM agent_profiles a
-           JOIN agent_inbox i ON i.agent_id = a.id
-           WHERE a.runner_id IS NOT NULL AND a.paused_reason IS NULL AND i.status = 'pending'
+        "SELECT DISTINCT wake_id FROM (
+           SELECT pending.runner_id AS wake_id FROM (
+             SELECT a.runner_id FROM agent_profiles a
+             JOIN agent_inbox i ON i.agent_id = a.id
+             WHERE a.runner_id IS NOT NULL AND a.paused_reason IS NULL AND i.status = 'pending'
+             UNION
+             SELECT r.runner_id FROM session_runs r
+             JOIN agent_profiles a ON a.id = r.agent_id
+             WHERE r.runner_id IS NOT NULL AND a.paused_reason IS NULL AND r.status = 'queued'
+           ) pending
            UNION
-           SELECT r.runner_id FROM session_runs r
-           JOIN agent_profiles a ON a.id = r.agent_id
-           WHERE r.runner_id IS NOT NULL AND a.paused_reason IS NULL AND r.status = 'queued'
-         ) pending",
+           SELECT w.bridge_runner_id AS wake_id FROM (
+             SELECT a.runner_id FROM agent_profiles a
+             JOIN agent_inbox i ON i.agent_id = a.id
+             WHERE a.runner_id IS NOT NULL AND a.paused_reason IS NULL AND i.status = 'pending'
+             UNION
+             SELECT r.runner_id FROM session_runs r
+             JOIN agent_profiles a ON a.id = r.agent_id
+             WHERE r.runner_id IS NOT NULL AND a.paused_reason IS NULL AND r.status = 'queued'
+           ) pending
+           JOIN world_runners w ON w.id = pending.runner_id
+           WHERE w.bridge_runner_id IS NOT NULL AND w.status <> 'revoked'
+         ) wakes",
     )
     .fetch_all(pool)
     .await
@@ -931,7 +972,7 @@ async fn relay_runner_events(
                                 if payload.is_empty() {
                                     wake_pending_runners(&pool, &tx).await;
                                 } else if let Ok(runner_id) = payload.parse() {
-                                    tx.wake(runner_id);
+                                    wake_runner_and_bridge(&pool, &tx, runner_id).await;
                                 }
                             }
                             loka_shared::world::CHANNEL_INBOX => {
@@ -955,15 +996,16 @@ async fn relay_runner_events(
                                         .fetch_optional(&pool)
                                         .await
                                     {
-                                        tx.wake(runner_id);
+                                        wake_runner_and_bridge(&pool, &tx, runner_id).await;
                                         if let Ok(Some(secs)) = loka_shared::world::WorldStore::new(pool.clone())
                                             .inbox_settle_secs(Some(agent_id), false)
                                             .await
                                         {
                                             let tx = tx.clone();
+                                            let pool = pool.clone();
                                             tokio::spawn(async move {
                                                 tokio::time::sleep(Duration::from_secs_f64(secs + 0.25)).await;
-                                                tx.wake(runner_id);
+                                                wake_runner_and_bridge(&pool, &tx, runner_id).await;
                                             });
                                         }
                                     }

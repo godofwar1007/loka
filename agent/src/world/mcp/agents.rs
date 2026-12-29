@@ -587,7 +587,8 @@ impl Server {
                 };
                 let cloud = if runners.cloud_online().await? { "online" } else { "offline, no world server is running, do not move agents here" };
                 let mut out = vec![format!("- cloud (the world server) {cloud}{}{}", if here.is_none() { " <- you are here" } else { "" }, residents(None))];
-                for r in runners.list(owner).await? {
+                let org = self.caller.org_id.unwrap_or(loka_shared::orgs::DEFAULT_ORG);
+                for r in runners.list_in(owner, org).await? {
                     let clis = r
                         .capabilities
                         .get("backends")
@@ -609,6 +610,90 @@ impl Server {
                 }
                 Ok(out.join("\n"))
             }
+            "list_devices" => {
+                let runners = RunnerStore::new(self.store.pool().clone());
+                let owner = self.owner()?;
+                let org = self.caller.org_id.unwrap_or(loka_shared::orgs::DEFAULT_ORG);
+                let here = runners.agent_runner(owner, self.caller.id).await?.map(|r| r.id);
+                let agents = self.store.list_agents_in(self.caller.org_id).await?;
+                let cloud_online = runners.cloud_online().await?;
+                let list = runners.list_in(owner, org).await?;
+                let names_by_id: std::collections::HashMap<Uuid, String> = list.iter().map(|r| (r.id, r.name.clone())).collect();
+                let devices: Vec<Value> = list
+                    .iter()
+                    .map(|r| {
+                        let mut providers: Vec<String> = r
+                            .capabilities
+                            .get("backends")
+                            .and_then(Value::as_object)
+                            .map(|b| b.iter().filter(|(_, v)| v.as_bool() == Some(true)).map(|(k, _)| k.clone()).collect())
+                            .unwrap_or_default();
+                        providers.sort();
+                        let models = r
+                            .capabilities
+                            .get("models")
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        let projects = r
+                            .capabilities
+                            .get("projects")
+                            .cloned()
+                            .unwrap_or_else(|| json!([]));
+                        let bridge_name = r
+                            .capabilities
+                            .get("bridge_name")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .or_else(|| r.bridge_runner_id.and_then(|id| names_by_id.get(&id).cloned()));
+                        let status_reason = r
+                            .capabilities
+                            .get("t3_error")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                if r.status != "online" {
+                                    r.capabilities
+                                        .get("t3_status")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.trim().is_empty())
+                                        .map(str::to_string)
+                                } else {
+                                    None
+                                }
+                            });
+                        let resident_agents: Vec<String> = agents
+                            .iter()
+                            .filter(|a| a.owner_user_id == Some(owner) && a.runner_id == Some(r.id))
+                            .map(|a| format!("{} ({})", a.name, a.slug))
+                            .collect();
+                        json!({
+                            "id": r.id,
+                            "ref": format!("device:{}", r.id),
+                            "name": r.name,
+                            "platform": r.platform,
+                            "status": r.status,
+                            "online": r.status == "online",
+                            "status_reason": status_reason,
+                            "bridge_runner_id": r.bridge_runner_id,
+                            "bridge_name": bridge_name,
+                            "remote_url": r.remote_url,
+                            "providers": providers,
+                            "models": models,
+                            "projects": projects,
+                            "shared_folders": control::folder_lines(&r.capabilities),
+                            "agents": resident_agents,
+                            "is_current": here == Some(r.id),
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::to_string_pretty(&json!({
+                    "cloud_online": cloud_online,
+                    "current_device_id": here,
+                    "devices": devices,
+                    "setup_hint": "setup:t3code",
+                }))?)
+            }
             "move_to_device" => {
                 self.require(powers::MANAGE_AGENTS)?;
                 let a = self.managed_agent(need("agent")?).await?;
@@ -619,7 +704,7 @@ impl Server {
                 let target = if matches!(wanted.as_str(), "cloud" | "server" | "world" | "none") {
                     None
                 } else {
-                    let list = runners.list(owner).await?;
+                    let list = runners.list_in(owner, a.org_id.unwrap_or(loka_shared::orgs::DEFAULT_ORG)).await?;
                     let exact = list.iter().find(|r| r.name.to_lowercase() == wanted || r.id.to_string().starts_with(&wanted)).cloned();
                     let target = match exact {
                         Some(r) => r,

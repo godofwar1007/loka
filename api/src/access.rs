@@ -51,6 +51,7 @@ pub fn min_role(method: &Method, path: &str) -> Role {
         ["world", "input-tags", ..] => Role::Write,
         ["world", "readiness"] => Role::View,
         ["world", "notifications"] | ["world", "notifications", "seen"] => Role::View,
+        ["world", "runners", "t3", "pair"] => Role::Admin,
         ["world", "runners", ..] => Role::Write,
         ["world", "storage", ..] => Role::Write,
         ["world", "factory-reset"] => Role::Admin,

@@ -34,7 +34,7 @@ pub async fn resolved(state: &AppState, user: uuid::Uuid, org: uuid::Uuid) -> Re
     if let Some(fields) = result.as_object_mut() {
         fields.insert("voiceRealtime".into(), Value::Bool(crate::routes::voice::fal_key_for(state, user, org).await.is_some()));
     }
-    let runners = state.runners.list(user).await.unwrap_or_default();
+    let runners = state.runners.list_in(user, org).await.unwrap_or_default();
     let discovered = runners.iter().map(|r| &r.capabilities).collect::<Vec<_>>();
     let opencode = loka_shared::backends::opencode_enabled()
         || discovered.iter().any(|caps| loka_shared::backends::runner_offers_opencode(caps));

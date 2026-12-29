@@ -1087,6 +1087,10 @@ pub fn build_registry() -> ContractRegistry {
         shared: false,
         screen_access: true,
         app_control: false,
+        org_id: Some(org_id),
+        bridge_runner_id: Some(runner_id),
+        remote_url: Some("https://box.tailnet.ts.net".into()),
+        remote_environment_id: Some("env-studio".into()),
     };
     let runner_min = RunnerView {
         id: runner_id,
@@ -1100,6 +1104,10 @@ pub fn build_registry() -> ContractRegistry {
         shared: false,
         screen_access: false,
         app_control: false,
+        org_id: None,
+        bridge_runner_id: None,
+        remote_url: None,
+        remote_environment_id: None,
     };
 
     let runner_reg_pop = RunnerRegistration {
@@ -2556,6 +2564,10 @@ pub fn build_registry() -> ContractRegistry {
                 FieldSpec::opt("shared", "boolean", JsonKind::Bool),
                 FieldSpec::opt("screen_access", "boolean", JsonKind::Bool),
                 FieldSpec::opt("app_control", "boolean", JsonKind::Bool),
+                FieldSpec::opt_null("org_id", "string", JsonKind::String),
+                FieldSpec::opt_null("bridge_runner_id", "string", JsonKind::String),
+                FieldSpec::opt_null("remote_url", "string", JsonKind::String),
+                FieldSpec::opt_null("remote_environment_id", "string", JsonKind::String),
             ],
             populated: serde_json::to_value(&runner_pop).unwrap(),
             minimal: serde_json::to_value(&runner_min).unwrap(),

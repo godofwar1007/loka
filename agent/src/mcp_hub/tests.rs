@@ -599,15 +599,15 @@ async fn proxy_forwards_and_mirrors_mcp_param_headers_for_main_and_quest_jobs() 
         .post(&main_url)
         .header(TOKEN_HEADER, &main_token)
         .header("Authorization", "Bearer attacker")
-        .header("Mcp-Param-owner", "Warlord-K")
-        .header("Mcp-Param-repo", "world")
+        .header("Mcp-Param-owner", "acme")
+        .header("Mcp-Param-repo", "castle")
         .header("Mcp-Method", "tools/call")
         .header("Mcp-Name", "pull_request_read")
         .json(&json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": { "name": "pull_request_read", "arguments": { "owner": "Warlord-K", "repo": "world", "pullNumber": 389 } }
+            "params": { "name": "pull_request_read", "arguments": { "owner": "acme", "repo": "castle", "pullNumber": 389 } }
         }))
         .send()
         .await
@@ -616,8 +616,8 @@ async fn proxy_forwards_and_mirrors_mcp_param_headers_for_main_and_quest_jobs() 
     assert_eq!(direct_resp.headers().get("mcp-custom-echo").and_then(|v| v.to_str().ok()), Some("ok"));
     let direct: Value = direct_resp.json().await.unwrap();
     assert_eq!(direct["auth"], "Bearer real-github-secret");
-    assert_eq!(direct["owner"], "Warlord-K");
-    assert_eq!(direct["repo"], "world");
+    assert_eq!(direct["owner"], "acme");
+    assert_eq!(direct["repo"], "castle");
     assert_eq!(direct["mcp_method"], "tools/call");
     assert_eq!(direct["mcp_name"], "pull_request_read");
 

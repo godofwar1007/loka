@@ -1724,7 +1724,7 @@ export function AskChoices({
           <WSelect size="sm" className="w-52 max-w-full" ariaLabel="Who it applies to" value={scope} onChange={setScope} options={scopes.map((value) => ({ value, label: value.charAt(0).toUpperCase() + value.slice(1) }))} />
         </div>
       )}
-      {(choices.length > 0 || (allowReply && !replying)) && (
+      {choices.length > 0 && (
         <ChoiceList
           choices={choices}
           recommended={recommended}

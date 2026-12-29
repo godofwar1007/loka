@@ -6,6 +6,7 @@ import { collectRunEventPages } from "./run-event-pages";
 import { runCommandPayload, type RunShell } from "./run-device";
 import { rememberAvatars } from "./avatars";
 import { formatDateTime } from "./date-format";
+import { postT3Pair, postT3Repair, postT3Retry, type T3PairBody, type T3RepairBody } from "./t3-devices";
 import type {
   ScheduleCheckConfig,
   ScheduleCompareOp,
@@ -480,12 +481,66 @@ export interface MessageMeta {
   failed?: boolean;
   browser_help?: { task_id: string; session_id: string; site: string; url: string; title?: string };
   host_access?: { task_id: string; session_id: string; command: string; similar?: string | null; repo?: string | null; scopes?: string[] };
+  t3_runtime_request?: {
+    request_id: string;
+    kind: string;
+    device_id: string;
+    thread_id: string;
+    turn_id?: string | null;
+    item_id?: string | null;
+    command?: string | null;
+    cwd?: string | null;
+    path?: string | null;
+    allow_reply?: boolean;
+    question_ids?: string[];
+    resolved?: boolean;
+  };
   rule_offer?: RuleOfferMeta;
   rule_offer_answered?: RuleOfferAnswer;
   outcome_offer?: OutcomeOfferMeta;
   outcome_offer_answered?: OutcomeOfferAnswer;
 }
+export interface T3ProjectItem {
+  id: string;
+  name: string;
+  cwd?: string | null;
+  branch?: string | null;
+  repo?: string | null;
+}
 
+export interface T3ProjectsListResult {
+  projects: T3ProjectItem[];
+}
+
+export interface T3ProjectEntry {
+  name: string;
+  path: string;
+  kind: string;
+  size?: number | null;
+}
+
+export interface T3ProjectsListEntriesResult {
+  project_id?: string | null;
+  cwd?: string | null;
+  path: string;
+  entries: T3ProjectEntry[];
+  truncated?: boolean;
+}
+
+export interface T3DiffFileSummary {
+  path: string;
+  status: string;
+  additions?: number;
+  deletions?: number;
+}
+
+export interface T3ThreadDiffResult {
+  thread_id: string;
+  turn_id?: string | null;
+  diff: string;
+  files: T3DiffFileSummary[];
+  truncated?: boolean;
+}
 
 export interface QuickChat {
   id: string;
@@ -1216,7 +1271,7 @@ export interface SearchResults {
   places?: { id: string; kind: "building" | "npc" | "challenge" | "adventure"; name: string; region_id: string | null; region_name: string | null; data: Record<string, unknown> }[];
   rules?: { id: string; scope: string; excerpt: string; enabled: boolean; global: boolean }[];
   kit?: { id: string; kind: "skill" | "mcp"; name: string; description: string; agent_id: string }[];
-  devices?: { id: string; name: string; platform: string; status: string }[];
+  devices?: { id: string; name: string; platform: string; status: string; bridge_name?: string | null; remote_url?: string | null }[];
   people?: { id: string; name: string | null; email: string; role: string }[];
   shared_kits?: { id: string; token: string; kind: "agent" | "team"; title: string; summary: string; version: number; install_count: number; revoked_at: string | null }[];
   connections?: { id: string; provider: string; name: string; account: string | null; state: string }[];
@@ -1323,6 +1378,57 @@ export const worldApi = {
     }
     return res.json() as Promise<RunnerView>;
   },
+  t3ProjectsList: async (deviceId: string) => {
+    const res = await fetch(`/api/world/runners/${deviceId}/t3/projects`, { cache: "no-store" });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
+      throw new WorldApiError(res.status, body?.message ?? body?.error ?? res.statusText, body?.error);
+    }
+    return res.json() as Promise<T3ProjectsListResult>;
+  },
+  t3ProjectsListEntries: async (deviceId: string, projectId: string, path?: string) => {
+    const query = new URLSearchParams({ project_id: projectId });
+    if (path) query.set("path", path);
+    const res = await fetch(`/api/world/runners/${deviceId}/t3/projects/entries?${query.toString()}`, { cache: "no-store" });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
+      throw new WorldApiError(res.status, body?.message ?? body?.error ?? res.statusText, body?.error);
+    }
+    return res.json() as Promise<T3ProjectsListEntriesResult>;
+  },
+  t3ThreadDiff: async (deviceId: string, threadId: string, turnId?: string | null, signal?: AbortSignal) => {
+    const query = turnId ? `?turn_id=${encodeURIComponent(turnId)}` : "";
+    const res = await fetch(`/api/world/runners/${deviceId}/t3/threads/${encodeURIComponent(threadId)}/diff${query}`, { cache: "no-store", signal });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
+      throw new WorldApiError(res.status, body?.message ?? body?.error ?? res.statusText, body?.error);
+    }
+    return res.json() as Promise<T3ThreadDiffResult>;
+  },
+  t3SessionDiff: async (sessionId: string, turnId?: string | null, signal?: AbortSignal) => {
+    const query = turnId ? `?turn_id=${encodeURIComponent(turnId)}` : "";
+    const res = await fetch(`/api/world/sessions/${sessionId}/t3/diff${query}`, { cache: "no-store", signal });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
+      throw new WorldApiError(res.status, body?.message ?? body?.error ?? res.statusText, body?.error);
+    }
+    return res.json() as Promise<T3ThreadDiffResult>;
+  },
+  t3RespondRuntimeRequest: async (
+    deviceId: string,
+    body: { request_id: string; kind?: string; thread_id?: string; decision?: string; response?: string; answers?: Record<string, unknown> },
+  ) => {
+    const res = await fetch(`/api/world/runners/${deviceId}/t3/runtime-requests/respond`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const data = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
+      throw new WorldApiError(res.status, data?.message ?? data?.error ?? res.statusText, data?.error);
+    }
+    return res.json() as Promise<{ ok: boolean; already_resolved?: boolean }>;
+  },
   openTerminal: async (runnerId: string, cols: number, rows: number) => {
     const res = await fetch("/api/world/terminal/sessions", {
       method: "POST",
@@ -1353,6 +1459,36 @@ export const worldApi = {
       throw new WorldApiError(res.status, body?.message ?? res.statusText, body?.error);
     }
     return res.json() as Promise<TerminalOpened>;
+  },
+  createRunner: (name: string, platform: string) =>
+    fetch("/api/world/runners", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name, platform }),
+    }).then((r) => json<RunnerRegistration>(r)),
+  t3Pair: async (body: T3PairBody) => {
+    const res = await postT3Pair(body);
+    if (!res.ok) throw new WorldApiError(res.status, res.message, res.code);
+    return res.data;
+  },
+  t3Repair: async (id: string, body: T3RepairBody) => {
+    const res = await postT3Repair(id, body);
+    if (!res.ok) throw new WorldApiError(res.status, res.message, res.code);
+    return res.data;
+  },
+  t3Retry: async (id: string) => {
+    const res = await postT3Retry(id);
+    if (!res.ok) throw new WorldApiError(res.status, res.message, res.code);
+    return res.data;
+  },
+  revokeRunner: async (id: string) => {
+    const res = await fetch(`/api/world/runners/${id}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
+      throw new WorldApiError(res.status, err?.message ?? res.statusText, err?.error);
+    }
   },
   agentRunner: (id: string) =>
     fetch(`/api/world/agents/${id}/runner`, { cache: "no-store" }).then((r) => json<{ runner: RunnerView | null }>(r)),
@@ -1553,7 +1689,7 @@ export const worldApi = {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ question, ...choice, spoken }),
     }).then((r) => json<{ session_id: string }>(r)),
-  startDirect: async (id: string, body: { folder_id: string; folder_name?: string; text?: string; cli?: string; model?: string }) => {
+  startDirect: async (id: string, body: { folder_id?: string; folder_name?: string; runner_id?: string; project_id?: string; remote_path?: string; text?: string; cli?: string; model?: string }) => {
     const res = await fetch(`/api/world/agents/${id}/direct`, {
       method: "POST",
       headers: { "content-type": "application/json" },

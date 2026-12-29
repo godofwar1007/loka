@@ -22,7 +22,7 @@ import {
 } from "@/lib/world-queries";
 import { deviceLabel, formatUsage, tradeFor, worldApi, type AgentMessage, type Attachment, type ChatInputAnchor, type WorldAgent, type WorldEvent } from "@/lib/world";
 import { INPUTS_CLEARED_EVENT, applyInputEventToMessages, applyInputsClearedToMessages, cleanAnchorLabel, filterAnchorsByTag, isMessageInputOpen, mergeAnchorsWithMessages, shortMessageRef, trimRecentMessages, type InputsClearedDetail } from "@/lib/chat-input-anchors";
-import { choiceAnswers, needsYouItems, uiReplyChoices, withoutReplyButtons, type NeedsYouItem } from "@/lib/needs-you";
+import { askAllowsReply, choiceAnswers, needsYouItems, uiReplyChoices, withoutReplyButtons, type NeedsYouItem } from "@/lib/needs-you";
 import { matchShortcut } from "@/lib/shortcuts";
 import { isOwnNotificationsSync } from "@/lib/notifications-sync";
 import { notifyPresenceMessageSent } from "@/lib/presence";
@@ -327,7 +327,7 @@ const AgentMessageRowItem = memo(function AgentMessageRowItem({
             choices={m.meta.choices ?? []}
             answered={answered}
             recommended={m.meta.suggestion}
-            allowReply={!!m.meta.clarify_request || !!m.meta.clarification}
+            allowReply={askAllowsReply(m.meta)}
             scopes={m.meta.host_access?.scopes}
             scoped={m.meta.host_access ? HOST_SCOPED_CHOICES : undefined}
             onAnswer={(c) => handlers.onAnswerWithPending(m.id, c)}
@@ -979,7 +979,13 @@ export const AgentDialog = memo(function AgentDialog({
       follow.stick();
       return true;
     } catch (err) {
-      setError(`That did not go through. ${sendFailure(err).reason} Try again.`);
+      const target = messagesRef.current.find((m) => m.id === askId);
+      const isT3Offline = !!target?.meta?.t3_runtime_request && err instanceof Error && /\b50[34]\b/.test(err.message);
+      setError(
+        isT3Offline
+          ? "That did not go through. Your T3 Code device or bridge Mac is offline. Reconnect it and try again."
+          : `That did not go through. ${sendFailure(err).reason} Try again.`,
+      );
       return false;
     }
   };

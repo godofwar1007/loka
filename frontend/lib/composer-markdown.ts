@@ -18,7 +18,7 @@ const ACTIVE_QUERY = /(^|\s)([@#])([a-zA-Z0-9_-]*)$/;
 const MARK_PATTERN = /(^|[\s(])([@#])([A-Za-z0-9_.-]*[A-Za-z0-9_-])/g;
 const CODE_FENCE_OPEN = /^```([a-zA-Z0-9_+-]+)?$/;
 const CODE_FENCE_CLOSE = /^```[ \t]*$/;
-const UNESCAPED_TOKENS = /\[\[[^\]\n]+\]\]|(?:^|[\s(])(?:[@#][A-Za-z0-9_.-]+|(?:msg|todo|quest|report|practice|team|list|place|region|challenge|course|schedule):(?:ch\d{1,18}|[0-9a-fA-F][0-9a-fA-F-]{5,35})(?:#[A-Za-z0-9_-]{1,40})?|open:(?:terminal|devices)|setup:[A-Za-z][A-Za-z_-]{1,31})/g;
+const UNESCAPED_TOKENS = /\[\[[^\]\n]+\]\]|(?:^|[\s(])(?:[@#][A-Za-z0-9_.-]+|(?:msg|todo|quest|report|practice|team|list|place|region|challenge|course|schedule|device):(?:ch\d{1,18}|[0-9a-fA-F][0-9a-fA-F-]{5,35})(?:#[A-Za-z0-9_-]{1,40})?|open:(?:terminal|devices)|setup:[A-Za-z][A-Za-z0-9_-]{1,31})/g;
 
 export function mentionQuery(before: string, caret = before.length): MentionQueryMatch | null {
   const slice = before.slice(0, caret);

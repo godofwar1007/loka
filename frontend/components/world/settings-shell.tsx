@@ -281,7 +281,7 @@ export function SettingsShell({
             {!query && <Keycap size="sm">/</Keycap>}
           </label>
         </div>
-        <div ref={navList} className="scrollbar-hover relative min-h-0 flex-1 space-y-4 overflow-y-auto [scrollbar-gutter:stable] px-3 pb-4 pt-1 [&_button]:scroll-my-3">
+        <div ref={navList} className="scrollbar-hover relative min-h-0 flex-1 space-y-4 overflow-y-auto scrollbar-gutter-stable px-3 pb-4 pt-1 [&_button]:scroll-my-3">
           <Glide hover=".nav-off" className="rounded-lg bg-w-paper/70" />
           {groups.length === 0 && <ListEmpty search>Nothing matches.</ListEmpty>}
           <LayoutGroup id={navLayoutId}>
@@ -396,7 +396,7 @@ export function SettingsShell({
           </div>
         )}
 
-        <div ref={scroller} className={cn("min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]", level === "menu" ? "hidden @2xl:block" : moved && "motion-safe:animate-w-push-in @2xl:animate-none")}>
+        <div ref={scroller} className={cn("min-h-0 flex-1 overflow-y-auto scrollbar-gutter-stable", level === "menu" ? "hidden @2xl:block" : moved && "motion-safe:animate-w-push-in @2xl:animate-none")}>
             <div
               key={current.id}
               className={cn("motion-safe:animate-w-fade mx-auto w-full space-y-8 px-4 pb-10 pt-6 @2xl:px-8 @2xl:pt-8", wide ? "max-w-6xl @7xl:max-w-7xl" : "max-w-3xl @7xl:max-w-5xl", flow && "@5xl:grid @5xl:max-w-6xl @5xl:grid-cols-2 @5xl:items-start @5xl:gap-x-10 @5xl:gap-y-8 @5xl:space-y-0 @5xl:[&>*:has(table)]:col-span-full @5xl:[&>*:has([data-wide])]:col-span-full @5xl:[&>*:only-child]:col-span-full")}
@@ -678,7 +678,7 @@ export function EmptyStage({ children, className }: { children: React.ReactNode;
     return () => observer.disconnect();
   }, []);
   return (
-    <div ref={stageRef} className={cn("flex min-h-0 flex-1 flex-col overflow-y-auto px-5 pb-6 pt-[var(--empty-top,2rem)]", className)}>
+    <div ref={stageRef} className={cn("flex min-h-0 flex-1 flex-col overflow-y-auto px-5 pb-6 pt-(--empty-top,2rem)", className)}>
       <div ref={bodyRef} className="flex w-full flex-col items-center">
         {children}
       </div>

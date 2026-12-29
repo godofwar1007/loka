@@ -47,6 +47,7 @@ import { ShortcutSheet } from "../shortcuts";
 import { TodoPeek } from "../todos-ui";
 import { ListPeekHost } from "../items-ui";
 import { KitInstallHost } from "../kits-ui";
+import { T3PairHost } from "../t3-device-modal";
 import { SpeechPill } from "../voice-ui";
 import { WorldSplash } from "../world-splash";
 import { focusCompanionTabButton } from "./helpers";
@@ -430,6 +431,7 @@ export const ShellGlobalOverlays = memo(function ShellGlobalOverlays() {
         bannerHeight={data.bannerHeight}
         avoidBottom={desktopApp && (nav.browserFrontRef.current || allTabs(companionStore.companion).some((t) => t.kind === "web" && tabShown(companionStore.companion, t.key)))}
       />
+      <T3PairHost />
       <AnimatePresence>{splashUp && <WorldSplash key="splash" exit />}</AnimatePresence>
     </>
   );

@@ -256,6 +256,18 @@ pub fn native_tool_search(cli: &str) -> NativeToolSearch {
     meta(cli).map_or(NativeToolSearch::Never, |entry| entry.native_tool_search)
 }
 
+pub fn map_t3_driver_to_cli(driver: &str) -> Option<&'static str> {
+    match driver.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claudeagent" | "claude-agent" | "claude_agent" | "claude-code" | "claude_code" => {
+            Some("claude")
+        }
+        "codex" | "openai-codex" | "openai_codex" => Some("codex"),
+        "cursor" | "cursor-agent" | "cursor_agent" => Some("cursor"),
+        "opencode" | "open-code" | "open_code" => Some("opencode"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

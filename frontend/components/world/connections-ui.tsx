@@ -683,7 +683,7 @@ export function ConnectionsSection({
       >
         <SettingsCard>
           <p className="text-w-xs leading-relaxed text-w-text2">
-            Ask an agent: &ldquo;Check my calendar every 15 minutes and wake me only when a meeting starts in the next 10 minutes&rdquo; or &ldquo;Watch my Gmail for invoices and create a to-do when a new one arrives.&rdquo;
+            Ask an agent: &ldquo;Monitor my calendar and alert me before meetings&rdquo; or &ldquo;Watch my Gmail for invoices and create a to-do when one arrives.&rdquo;
           </p>
         </SettingsCard>
       </SettingsGroup>

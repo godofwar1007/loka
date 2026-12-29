@@ -705,6 +705,31 @@ impl LiveCoalescer {
         }
         out
     }
+    pub fn demote_text_to_submessage(&mut self, now_ms: u64) -> Vec<LiveFrame> {
+        let mut out = Vec::new();
+        if let Some(active) = self.active.as_mut() {
+            if active.kind == LiveKind::Text {
+                active.kind = LiveKind::Submessage;
+                if active.emitted_any {
+                    out.extend(self.close_active(now_ms));
+                }
+                self.last_text_block = None;
+                return out;
+            }
+        }
+        if let Some((block_id, next_seq, started_at_ms)) = self.last_text_block.take() {
+            out.push(LiveFrame {
+                kind: LiveKind::Submessage,
+                block_id,
+                seq: next_seq,
+                delta: String::new(),
+                done: true,
+                started_at_ms,
+                duration_ms: Some(now_ms.saturating_sub(started_at_ms)),
+            });
+        }
+        out
+    }
     pub fn flush_due(&mut self, now_ms: u64) -> Vec<LiveFrame> {
         let Some(active) = &self.active else {
             return Vec::new();
@@ -976,5 +1001,28 @@ mod tests {
         });
         assert_eq!(payload["chat_surface"], json!("main"));
         assert_eq!(payload["chat"], json!(true));
+    }
+
+    #[test]
+    fn coalescer_demote_text_to_submessage_flips_unflushed_and_demotes_flushed_blocks() {
+        let mut unflushed = LiveCoalescer::new("turn", Redactor::new::<&str>([]));
+        assert!(unflushed.push_text("I'll check T3 Code.", false, 100).is_empty());
+        assert!(unflushed.demote_text_to_submessage(105).is_empty());
+        let closed = unflushed.finish(120);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].kind, LiveKind::Submessage);
+        assert_eq!(closed[0].delta, "I'll check T3 Code.");
+        assert!(closed[0].done);
+
+        let mut flushed = LiveCoalescer::new("turn", Redactor::new::<&str>([]));
+        assert!(flushed.push_text("I'll check ", false, 100).is_empty());
+        let first = flushed.push_text("T3 Code.", false, 450);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].kind, LiveKind::Text);
+        let demoted = flushed.demote_text_to_submessage(460);
+        assert_eq!(demoted.len(), 1);
+        assert_eq!(demoted[0].block_id, first[0].block_id);
+        assert_eq!(demoted[0].kind, LiveKind::Submessage);
+        assert!(demoted[0].done);
     }
 }

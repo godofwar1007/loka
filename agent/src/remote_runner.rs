@@ -1033,7 +1033,30 @@ async fn runner_loop(
     let nudge = Arc::new(Notify::new());
     let listener = tokio::spawn(wake_stream(api.clone(), wake.clone(), nudge.clone()));
     let _listener = AbortOnDrop(listener);
-    let _rpc_listener = api.http_api().cloned().map(|http| AbortOnDrop(rpc::spawn(http)));
+    let t3_bridge = api.http_api().cloned().and_then(|http| {
+        let bridge_api = Arc::new(crate::runner_transport::HttpBridgeApi::new(http));
+        let secret_store = Arc::new(loka_agent::t3::auth::KeychainSecretStore::new(
+            root.join("t3-secrets"),
+        ));
+        match loka_agent::t3::bridge::T3BridgeManager::new(
+            bridge_api,
+            secret_store,
+            loka_agent::t3::bridge::T3BridgeConfig::default(),
+        ) {
+            Ok(manager) => Some(Arc::new(manager)),
+            Err(error) => {
+                warn!(%error, "Failed to initialize T3 Code bridge manager");
+                None
+            }
+        }
+    });
+    let _t3_bridge_sync = t3_bridge
+        .as_ref()
+        .map(|bridge| AbortOnDrop(bridge.spawn_background()));
+    let _rpc_listener = api
+        .http_api()
+        .cloned()
+        .map(|http| AbortOnDrop(rpc::spawn(http, t3_bridge.clone())));
     let github_switch = github_feed::Switch::new();
     if let Some(http) = api.http_api().cloned() {
         github_feed::spawn(http, root.clone(), github_switch.clone());
@@ -1051,11 +1074,19 @@ async fn runner_loop(
     let mut poll_outage = Outage::new("poll");
     loop {
         if stop_rx.try_recv().is_ok() {
+            drop(_t3_bridge_sync);
+            if let Some(bridge) = &t3_bridge {
+                bridge.shutdown().await;
+            }
             return stop_after_sigterm(api.as_ref(), &root, &warm, &running, &active_progress, &outbox, &freed, &control_dir).await;
         }
         if control.is_draining() {
             drop(_listener);
             drop(_rpc_listener);
+            drop(_t3_bridge_sync);
+            if let Some(bridge) = &t3_bridge {
+                bridge.shutdown().await;
+            }
             return drain_until_idle(api.as_ref(), &root, &warm, &running, &active_progress, &outbox, &freed, &mut stop_rx, &control_dir).await;
         }
         let cleanup_due = cleaned_at.elapsed() >= WORKSPACE_CLEANUP_INTERVAL
@@ -1385,15 +1416,27 @@ async fn runner_loop(
         let busy = !running.lock().unwrap().is_empty() || !outbox.finishing().is_empty();
         let idle = idle_wait_for(poll.kinds.is_empty(), disk_low, busy);
         tokio::select! {
-            _ = wake.notified() => {}
+            _ = wake.notified() => {
+                if let Some(bridge) = &t3_bridge {
+                    bridge.wake_all().await;
+                }
+            }
             _ = freed.notified() => {}
             _ = tokio::time::sleep(idle) => {}
             _ = control.drain_requested() => {
                 drop(_listener);
                 drop(_rpc_listener);
+                drop(_t3_bridge_sync);
+                if let Some(bridge) = &t3_bridge {
+                    bridge.shutdown().await;
+                }
                 return drain_until_idle(api.as_ref(), &root, &warm, &running, &active_progress, &outbox, &freed, &mut stop_rx, &control_dir).await;
             }
             Some(()) = stop_rx.recv() => {
+                drop(_t3_bridge_sync);
+                if let Some(bridge) = &t3_bridge {
+                    bridge.shutdown().await;
+                }
                 return stop_after_sigterm(api.as_ref(), &root, &warm, &running, &active_progress, &outbox, &freed, &control_dir).await;
             }
         }
@@ -1448,6 +1491,8 @@ async fn execute_shell(api: &dyn RunnerTransport, root: &Path, job: ShellJob) ->
             base_branch: None,
             create: true,
             detached_review: false,
+            folder_path: None,
+            project_id: None,
         },
     )
     .await?;

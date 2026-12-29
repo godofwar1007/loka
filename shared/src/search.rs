@@ -183,8 +183,11 @@ pub struct DeviceHit {
     pub name: String,
     pub platform: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
 }
-
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct PersonHit {
     pub id: Uuid,
@@ -708,17 +711,26 @@ impl WorldStore {
         let devices = when(
             write,
             sqlx::query_as::<_, DeviceHit>(
-                "SELECT id, name, platform,
-                        CASE WHEN status = 'online' AND last_seen_at < NOW() - INTERVAL '75 seconds' THEN 'offline' ELSE status END AS status
-                 FROM world_runners
-                 WHERE owner_user_id = $1 AND status <> 'revoked' AND name ILIKE $2
-                 ORDER BY created_at
-                 LIMIT $3",
-            )
-            .bind(user)
-            .bind(&pattern)
-            .bind(limit)
-            .fetch_all(pool),
+            "SELECT r.id, r.name, r.platform,
+                    CASE
+                        WHEN r.status = 'online' AND (r.last_seen_at IS NULL OR r.last_seen_at < NOW() - INTERVAL '75 seconds') THEN 'offline'
+                        WHEN r.status = 'online' AND r.platform = 't3code' AND r.bridge_runner_id IS NOT NULL
+                             AND (b.id IS NULL OR b.status <> 'online' OR b.last_seen_at IS NULL OR b.last_seen_at < NOW() - INTERVAL '75 seconds') THEN 'offline'
+                        ELSE r.status
+                    END AS status,
+                    b.name AS bridge_name,
+                    r.remote_url
+             FROM world_runners r
+             LEFT JOIN world_runners b ON b.id = r.bridge_runner_id AND b.status <> 'revoked'
+             WHERE r.owner_user_id = $1 AND r.status <> 'revoked' AND (r.org_id IS NULL OR r.org_id = $4)
+               AND (r.name ILIKE $2 OR r.platform ILIKE $2 OR COALESCE(r.remote_url, '') ILIKE $2)
+             ORDER BY r.created_at DESC LIMIT $3",
+        )
+        .bind(user)
+        .bind(&pattern)
+        .bind(limit)
+        .bind(org)
+        .fetch_all(pool),
         );
 
         let people = when(
@@ -1305,6 +1317,69 @@ mod tests {
         sqlx::query("DELETE FROM channels WHERE id = ANY($1)").bind(vec![dm, room, team_room]).execute(&pool).await?;
         sqlx::query("DELETE FROM agent_profiles WHERE id = ANY($1)").bind(vec![private, public]).execute(&pool).await?;
         sqlx::query("DELETE FROM users WHERE id = ANY($1)").bind(vec![alice, bob, carol]).execute(&pool).await?;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn search_t3code_devices_stays_org_scoped() -> Result<()> {
+        let Some(pool) = crate::test_db::connect().await? else { return Ok(()) };
+        let store = WorldStore::new(pool.clone());
+        let runners = crate::runners::RunnerStore::new(pool.clone());
+        let tag = Uuid::new_v4().simple().to_string()[..12].to_string();
+        let owner: Uuid = sqlx::query_scalar("INSERT INTO users (email, name, world_role) VALUES ($1, 'T3Owner', 'admin') RETURNING id")
+            .bind(format!("t3-search-{tag}@example.test"))
+            .fetch_one(&pool)
+            .await?;
+        let org_a: Uuid = sqlx::query_scalar("INSERT INTO orgs (slug, name, created_by) VALUES ($1, 'Org A', $2) RETURNING id")
+            .bind(format!("t3-search-a-{tag}"))
+            .bind(owner)
+            .fetch_one(&pool)
+            .await?;
+        let org_b: Uuid = sqlx::query_scalar("INSERT INTO orgs (slug, name, created_by) VALUES ($1, 'Org B', $2) RETURNING id")
+            .bind(format!("t3-search-b-{tag}"))
+            .bind(owner)
+            .fetch_one(&pool)
+            .await?;
+        let bridge = runners
+            .register(owner, &crate::runners::CreateRunner { name: format!("Bridge {tag}"), platform: "macos".into() })
+            .await?
+            .runner;
+        runners.heartbeat(bridge.id, &json!({})).await?;
+        let t3 = runners
+            .register_t3_device(
+                owner,
+                org_a,
+                &crate::runners::CreateT3Device {
+                    name: format!("Devbox {tag}"),
+                    bridge_runner_id: Some(bridge.id),
+                    remote_url: format!("https://devbox-{tag}.tailnet.ts.net"),
+                    remote_environment_id: Some(format!("env-{tag}")),
+                },
+            )
+            .await?
+            .runner;
+        runners.heartbeat(t3.id, &json!({ "backends": { "claude": true } })).await?;
+
+        let hit_by_name = store.search(owner, Role::Admin, org_a, &format!("Devbox {tag}"), 20).await?;
+        assert_eq!(hit_by_name.devices.len(), 1);
+        assert_eq!(hit_by_name.devices[0].id, t3.id);
+        assert_eq!(hit_by_name.devices[0].platform, "t3code");
+        assert_eq!(hit_by_name.devices[0].bridge_name.as_deref(), Some(format!("Bridge {tag}").as_str()));
+
+        let hit_by_platform = store.search(owner, Role::Admin, org_a, "t3code", 20).await?;
+        assert!(hit_by_platform.devices.iter().any(|d| d.id == t3.id));
+
+        let hit_by_host = store.search(owner, Role::Admin, org_a, &format!("devbox-{tag}.tailnet"), 20).await?;
+        assert_eq!(hit_by_host.devices.len(), 1);
+        assert_eq!(hit_by_host.devices[0].id, t3.id);
+
+        let leak = store.search(owner, Role::Admin, org_b, &format!("Devbox {tag}"), 20).await?;
+        assert!(leak.devices.is_empty(), "Org B must never see Org A t3code devices");
+        let leak_platform = store.search(owner, Role::Admin, org_b, "t3code", 20).await?;
+        assert!(!leak_platform.devices.iter().any(|d| d.id == t3.id));
+
+        sqlx::query("DELETE FROM world_runners WHERE id = ANY($1)").bind(vec![t3.id, bridge.id]).execute(&pool).await?;
+        sqlx::query("DELETE FROM orgs WHERE id = ANY($1)").bind(vec![org_a, org_b]).execute(&pool).await?;
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(owner).execute(&pool).await?;
         Ok(())
     }
 }

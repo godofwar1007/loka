@@ -51,6 +51,7 @@ import { useDraft } from "./drafts";
 import { CopyButton, DayDivider, MessageStamp, RichText, useAgentHandles } from "./chat-kit";
 import { openMessage } from "./message-links";
 import { Shimmer } from "./work-ui";
+import { OpenT3DiffButton } from "./ui-patch";
 import { ChatSkeleton, ListSkeleton } from "./skeleton";
 import { LocalPathContext } from "./local-path";
 import { LiveThinkingBlock, TranscriptThinkingBlock, useThinkingPref } from "./live-thinking";
@@ -1432,6 +1433,14 @@ export function SessionDetail({
           {workshop && session.role === "direct" && <OpenWorkshop detail={{ sessionId: session.id, agentId: session.agent_id }} label="Folder" />}
           {workshop && (session.role === "task" || session.role === "review") && (
             <OpenWorkshop detail={{ sessionId: session.role === "task" ? session.id : null, taskId: session.task_id, agentId: session.agent_id }} label="Folder" />
+          )}
+          {(session.role === "direct" || session.role === "task" || session.role === "review") && (
+            <OpenT3DiffButton
+              runnerId={agent?.runner_id}
+              sessionId={session.id}
+              title={`Changes · ${sessionTitle(session, agent?.name)}`}
+              summary={agent ? `${agent.name} · ${ROLE_LABEL[session.role] ?? session.role}` : ROLE_LABEL[session.role] ?? session.role}
+            />
           )}
         </div>
         <p className="mt-0.5 truncate text-w-xs text-w-text2">

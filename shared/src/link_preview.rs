@@ -1283,15 +1283,15 @@ mod tests {
 
     #[test]
     fn parses_github_targets_and_payloads() {
-        let pr_url = reqwest::Url::parse("https://github.com/Warlord-K/world/pull/291").unwrap();
+        let pr_url = reqwest::Url::parse("https://github.com/acme/castle/pull/291").unwrap();
         assert_eq!(
             github_target(&pr_url),
-            Some(GitHubTarget::Pull { owner: "Warlord-K".into(), repo: "world".into(), number: 291 })
+            Some(GitHubTarget::Pull { owner: "acme".into(), repo: "castle".into(), number: 291 })
         );
-        let issue_url = reqwest::Url::parse("https://github.com/Warlord-K/world/issues/42").unwrap();
+        let issue_url = reqwest::Url::parse("https://github.com/acme/castle/issues/42").unwrap();
         assert_eq!(
             github_target(&issue_url),
-            Some(GitHubTarget::Issue { owner: "Warlord-K".into(), repo: "world".into(), number: 42 })
+            Some(GitHubTarget::Issue { owner: "acme".into(), repo: "castle".into(), number: 42 })
         );
         let repo_url = reqwest::Url::parse("https://github.com/mjmirza/app-store-compliance").unwrap();
         assert_eq!(
@@ -1302,7 +1302,7 @@ mod tests {
         assert_eq!(github_target(&explore_url), None);
 
         let pr_json = br###"{"title":"Improve chat embeds","body":"## Summary\nCleaner cards for X and GitHub.","state":"closed","merged":true,"draft":false,"additions":142,"deletions":38,"comments":5,"review_comments":2,"created_at":"2026-11-29T10:00:00Z","user":{"login":"ashwin","avatar_url":"https://avatars.githubusercontent.com/u/1?v=4"}}"###;
-        let pr = parse_github_pull("https://github.com/Warlord-K/world/pull/291", "Warlord-K", "world", 291, pr_json).unwrap();
+        let pr = parse_github_pull("https://github.com/acme/castle/pull/291", "acme", "castle", 291, pr_json).unwrap();
         assert_eq!(pr.kind.as_deref(), Some("github_pr"));
         assert_eq!(pr.title.as_deref(), Some("Improve chat embeds"));
         assert_eq!(pr.author.as_deref(), Some("ashwin"));
@@ -1317,8 +1317,8 @@ mod tests {
         assert_eq!(repo.meta.as_ref().and_then(|x| x.language.as_deref()), Some("Swift"));
 
         let priv_pr = github_restricted_fallback(
-            "https://github.com/Warlord-K/world/pull/291",
-            &GitHubTarget::Pull { owner: "Warlord-K".into(), repo: "world".into(), number: 291 },
+            "https://github.com/acme/castle/pull/291",
+            &GitHubTarget::Pull { owner: "acme".into(), repo: "castle".into(), number: 291 },
         );
         assert_eq!(priv_pr.title.as_deref(), Some("GitHub Pull Request #291"));
         assert_eq!(priv_pr.meta.as_ref().and_then(|x| x.restricted), Some(true));

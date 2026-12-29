@@ -11,7 +11,7 @@ import { FilterField } from "./filter-field";
 import Glide from "./glide";
 import { AgentFace } from "./channel-ui";
 import { WSelect, TextArea } from "./controls";
-import { requestWorkshop, workbenchSupport } from "./workbench/bridge";
+import { requestWorkshop, workbenchSupport, type PickedFolder } from "./workbench/bridge";
 import { Shimmer } from "./work-ui";
 import { EmptyStage, EmptyState, ListEmpty, Loaded, SidebarEdgeToggle, WindowHeader } from "./settings-shell";
 import { PaneResizer, usePaneWidth } from "./pane-resizer";
@@ -53,19 +53,39 @@ function saveLast(last: Last) {
   } catch {}
 }
 
+function isT3Device(runner: RunnerView | undefined): boolean {
+  return !!runner && runner.platform === "t3code";
+}
+
 function onMac(runner: RunnerView | undefined): boolean {
   return !!runner && (runner.platform === "macos" || runner.capabilities?.platform === "macos");
 }
 
+
 interface PlacedFolder extends SharedFolder {
   runner: RunnerView;
+  projectId?: string;
+  remotePath?: string;
+  picked?: boolean;
 }
 
-function runnerFolders(runner: RunnerView | undefined): SharedFolder[] {
-  const list = runner?.capabilities?.folders;
+function runnerFolders(runner: RunnerView | undefined): (SharedFolder & { projectId?: string; remotePath?: string })[] {
+  if (!runner) return [];
+  if (isT3Device(runner)) {
+    const projects = runner.capabilities?.projects;
+    if (!Array.isArray(projects)) return [];
+    return (projects as { id?: unknown; name?: unknown; cwd?: unknown }[])
+      .filter((p) => typeof p?.id === "string" && typeof p?.cwd === "string")
+      .map((p) => ({
+        id: `t3:${runner.id}:${p.id as string}`,
+        name: typeof p.name === "string" && p.name.trim() ? p.name : (p.cwd as string).split("/").filter(Boolean).pop() ?? (p.id as string),
+        path: p.cwd as string,
+        projectId: p.id as string,
+      }));
+  }
+  const list = runner.capabilities?.folders;
   return Array.isArray(list) ? (list as SharedFolder[]).filter((f) => typeof f?.id === "string") : [];
 }
-
 function ago(iso: string): string {
   const mins = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
   if (mins < 60) return mins <= 1 ? "just now" : `${mins} min ago`;
@@ -126,6 +146,7 @@ export function FolderWorkshop({
       return !hidden;
     });
   };
+  const [added, setAdded] = useState<Record<string, PickedFolder[]>>({});
   const [dropped, setDropped] = useState<Set<string>>(() => new Set());
   const desktop = isDesktopApp();
 
@@ -181,7 +202,7 @@ export function FolderWorkshop({
   }, [loadLocal]);
 
   const mine = useMemo(() => agents.filter((a) => !meId || a.owner_user_id === meId), [agents, meId]);
-  const macs = useMemo(() => (runners ?? []).filter((r) => onMac(r) && (!meId || r.owner_user_id === meId)), [runners, meId]);
+  const macs = useMemo(() => (runners ?? []).filter((r) => (onMac(r) || isT3Device(r)) && (!meId || r.owner_user_id === meId)), [runners, meId]);
 
   useEffect(() => {
     if (agentId || mine.length === 0) return;
@@ -194,7 +215,13 @@ export function FolderWorkshop({
     const seen = new Map<string, PlacedFolder>();
     for (const runner of macs) {
       const own = local && local.runner === runner.id ? local.folders : [];
-      for (const f of [...own, ...runnerFolders(runner)]) {
+      for (const f of own) {
+        if (!seen.has(f.id) && !dropped.has(f.id)) seen.set(f.id, { ...f, runner });
+      }
+      for (const f of added[runner.id] ?? []) {
+        if (!seen.has(f.id) && !dropped.has(f.id)) seen.set(f.id, { ...f, runner, picked: true });
+      }
+      for (const f of runnerFolders(runner)) {
         if (!seen.has(f.id) && !dropped.has(f.id)) seen.set(f.id, { ...f, runner });
       }
     }
@@ -217,13 +244,29 @@ export function FolderWorkshop({
   };
 
   const start = async () => {
-    if (!agent || !folderId || busy) return;
+    if (!agent || !folderId || !folder || busy) return;
     setBusy(true);
     setProblem(null);
     try {
-      const made = await worldApi.startDirect(agent.id, { folder_id: folderId, folder_name: folder?.name, text: text.trim() || undefined });
+      const isT3 = isT3Device(folder.runner);
+      const made = await worldApi.startDirect(
+        agent.id,
+        isT3
+          ? {
+              runner_id: folder.runner.id,
+              project_id: folder.projectId,
+              remote_path: folder.remotePath,
+              folder_name: folder.name,
+              text: text.trim() || undefined,
+            }
+          : { folder_id: folderId, folder_name: folder.name, text: text.trim() || undefined },
+      );
       saveLast({ agent: agent.id, folder: folderId });
-      await open({ sessionId: made.session_id, agentId: agent.id });
+      if (isT3) {
+        onHistory();
+      } else {
+        await open({ sessionId: made.session_id, agentId: agent.id });
+      }
     } catch (error) {
       setProblem(error instanceof Error ? error.message : "Could not start the session.");
     } finally {
@@ -245,8 +288,15 @@ export function FolderWorkshop({
   const removeFolder = async (f: PlacedFolder) => {
     setProblem(null);
     try {
-      const left = await desktopApi.removeFolder(f.id);
-      setLocal((current) => (current ? { ...current, folders: left } : current));
+      if (isT3Device(f.runner)) {
+        setAdded((current) => ({
+          ...current,
+          [f.runner.id]: (current[f.runner.id] ?? []).filter((item) => item.id !== f.id),
+        }));
+      } else {
+        const left = await desktopApi.removeFolder(f.id);
+        setLocal((current) => (current ? { ...current, folders: left } : current));
+      }
       setDropped((current) => new Set(current).add(f.id));
       if (folderId === f.id) setFolderId(null);
     } catch (error) {
@@ -448,12 +498,12 @@ export function FolderWorkshop({
                           </span>
                         </span>
                       </button>
-                      {local?.runner === f.runner.id && nativeAdd && (
+                      {((!isT3Device(f.runner) && local?.runner === f.runner.id && nativeAdd) || (isT3Device(f.runner) && f.picked)) && (
                         <button
                           type="button"
                           onClick={() => void removeFolder(f)}
-                          aria-label={`Stop sharing ${f.name}`}
-                          title="Stop sharing"
+                          aria-label={isT3Device(f.runner) ? `Remove ${f.name}` : `Stop sharing ${f.name}`}
+                          title={isT3Device(f.runner) ? "Remove folder" : "Stop sharing"}
                           className={cn(FOCUS, "absolute right-2 top-1/2 grid size-7 -translate-y-1/2 place-items-center rounded-md text-w-muted transition-colors hover:bg-w-rose hover:text-w-danger")}
                         >
                           <Trash size={14} weight="bold" />

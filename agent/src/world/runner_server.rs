@@ -144,6 +144,7 @@ impl RunnerCoordinator {
                 self.handle_expired(&[run_id]).await?;
             }
         }
+        let _ = self.store.clear_t3_runtime_requests(None, Some(run_id), &[]).await;
         Ok(true)
     }
 
@@ -1344,6 +1345,10 @@ impl RunnerCoordinator {
         lease: &LeaseContext,
         completion: &RunnerCompletion,
     ) -> Result<()> {
+        let _ = self
+            .store
+            .clear_t3_runtime_requests(Some(lease.lease_id), Some(lease.run_id), &[])
+            .await;
         let session = self
             .store
             .get_session(lease.session_id)
@@ -4713,6 +4718,23 @@ fn workspace_for(
     if key.starts_with('/') || key.split('/').any(|part| part == ".." || part.is_empty()) {
         bail!("invalid runner workspace key")
     }
+    let folder_meta = session
+        .asked_by
+        .as_ref()
+        .and_then(|v| v.get("folder"))
+        .and_then(Value::as_object);
+    let folder_path = folder_meta
+        .and_then(|f| f.get("remote_path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let project_id = folder_meta
+        .and_then(|f| f.get("project_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     Ok(RunnerWorkspace {
         key,
         repo: task.and_then(|task| task.repo.clone()),
@@ -4723,6 +4745,8 @@ fn workspace_for(
         detached_review: kind == "review"
             && task.and_then(|task| task.repo.as_deref()).is_some()
             && loka_shared::quests::compare_candidates(session).is_none(),
+        folder_path,
+        project_id,
     })
 }
 

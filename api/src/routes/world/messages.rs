@@ -947,7 +947,59 @@ pub async fn post_message(
         Some(card) if !text.is_empty() && setup_card.is_none() => state.world.quest_card(id, card).await.map_err(internal)?,
         _ => None,
     };
-    let apps_card = quest_card.is_some();
+    let t3_runtime_card = match body.answers {
+        Some(card) if !text.is_empty() && setup_card.is_none() && quest_card.is_none() => {
+            state.world.t3_runtime_request_card(id, card).await.map_err(internal)?
+        }
+        _ => None,
+    };
+    if let Some(card_meta) = &t3_runtime_card {
+        let agent = load(&state, id).await?;
+        if agent.org_id != Some(viewer.org()) || agent.owner_user_id != Some(user.0) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if card_meta.resolved {
+            return Err(StatusCode::CONFLICT);
+        }
+        let rpc_args = if card_meta.kind == "user_input" {
+            let answers = card_meta
+                .question_ids
+                .first()
+                .map(|first_q| json!({ first_q: text }));
+            loka_shared::runners::T3RuntimeRequestRespondRpcArgs {
+                device_id: card_meta.device_id,
+                request_id: card_meta.request_id.clone(),
+                kind: card_meta.kind.clone(),
+                thread_id: card_meta.thread_id.clone(),
+                run_id: card_meta.run_id.clone(),
+                decision: None,
+                response: Some(text.to_string()),
+                answers,
+            }
+        } else {
+            loka_shared::runners::T3RuntimeRequestRespondRpcArgs {
+                device_id: card_meta.device_id,
+                request_id: card_meta.request_id.clone(),
+                kind: card_meta.kind.clone(),
+                thread_id: card_meta.thread_id.clone(),
+                run_id: card_meta.run_id.clone(),
+                decision: Some(loka_shared::app_control::t3_approval_decision(text).to_string()),
+                response: Some(text.to_string()),
+                answers: None,
+            }
+        };
+        if let Err((status, _)) = crate::routes::runners::relay_t3_runtime_request_response(
+            &state,
+            user.0,
+            viewer.org(),
+            rpc_args,
+        )
+        .await
+        {
+            return Err(status);
+        }
+    }
+    let apps_card = quest_card.is_some() || t3_runtime_card.is_some();
     let clarification = match body.answers {
         Some(ask) if (!text.is_empty() || !body.attachments.is_empty()) && setup_card.is_none() && !apps_card => {
             let mut meta = json!({

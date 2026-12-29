@@ -864,7 +864,7 @@ function GettingStarted({ agentName, steps, starting, locked, grow, onDismiss }:
               {done} of {steps.length}
             </span>
           </div>
-          <p className="mt-0.5 text-pretty text-w-xs text-w-muted">{setupDone ? "Setup is done. " : ""}A few quick wins with {agentName}. Each one ticks itself off.</p>
+          <p className="mt-0.5 text-pretty text-w-xs text-w-muted">{setupDone ? "Setup is done. " : ""}A few quick wins with {agentName}.</p>
         </div>
         {onDismiss && (
           <button

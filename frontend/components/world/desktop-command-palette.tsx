@@ -51,7 +51,8 @@ import { boardQuests, summaryText } from "@/lib/quest-board";
 import { useLiveQuests } from "./live-quests";
 import { needsYouFirst, questNeedsYou } from "@/lib/quest-status";
 import { OPEN_WORKSPACE } from "@/lib/workspace-layout";
-
+import { ConnectionMark, deviceConnection } from "./connection-mark";
+import { requestT3Pair, t3DeviceHost } from "@/lib/t3-devices";
 import { paletteScore, TELL, termsScore, words } from "@/lib/palette-search";
 
 export { paletteScore, TELL };
@@ -522,7 +523,8 @@ export function DesktopCommandPalette({
     { id: "usage", label: "Usage and daily budgets", hint: "", icon: Coins, available: canWrite, run: go({ kind: "surface", surface: "usage" }), keywords: "cost spend money tokens budget limits market" },
     { id: "schedules", label: "Schedules and routines", hint: "", icon: CalendarDots, available: canWrite, run: go({ kind: "surface", surface: "schedules" }), keywords: "cron heartbeat timers clock tower" },
     { id: "feeds", label: "Feeds and webhooks", hint: "", icon: Rss, available: canWrite, run: go({ kind: "surface", surface: "feeds" }), keywords: "rss observatory" },
-    { id: "devices", label: "Manage execution devices", hint: "", icon: DeviceMobile, available: canWrite, run: onOpenDevices, keywords: "runners mac computers machines" },
+    { id: "devices", label: "Manage execution devices", hint: "", icon: DeviceMobile, available: canWrite, run: onOpenDevices, keywords: "runners mac computers machines t3code tailscale" },
+    { id: "connect-t3code", label: "Connect T3 Code server", hint: "", icon: Plugs, available: canWrite, run: () => requestT3Pair(), keywords: "t3code t3 pair tailscale remote server device bridge" },
     { id: "you", label: "Open settings", hint: "Y", icon: GearSix, available: true, run: onOpenYou, keywords: "settings preferences profile account you powers permissions", core: true },
     { id: "new-quest", label: mainAgent ? `New task for ${mainAgent.name}` : "New task", hint: "", icon: Scroll, available: canWrite, run: newQuest, group: "Create", keywords: "create quest task assign work start" },
     { id: "new-practice", label: "New practice with a coach", hint: "", icon: Student, available: canWrite, run: startPractice, group: "Create", keywords: "practise practice japanese kanji kana drawing handwriting sketch coach pencil pen canvas" },
@@ -1157,16 +1159,23 @@ export function DesktopCommandPalette({
               )}
               {(results.devices?.length ?? 0) > 0 && (
                 <HitGroup heading="Devices">
-                  {results.devices?.map((d) => (
-                    <HitRow
-                      key={d.id}
-                      value={`hit:device:${d.id}`}
-                      icon={<Desktop size={16} weight="duotone" className={cn("shrink-0", d.status === "online" ? "text-w-ok" : "text-w-muted")} />}
-                      title={d.name}
-                      detail={`${d.platform === "macos" ? "Mac" : d.platform} · ${d.status}`}
-                      onSelect={jump({ kind: "device", id: d.id })}
-                    />
-                  ))}
+                  {results.devices?.map((d) => {
+                    const isT3 = d.platform === "t3code";
+                    const host = isT3 ? t3DeviceHost(d.remote_url) : null;
+                    const detail = isT3
+                      ? ["T3 Code", d.bridge_name ? `via ${d.bridge_name}` : host, d.status].filter(Boolean).join(" · ")
+                      : `${d.platform === "macos" ? "Mac" : d.platform} · ${d.status}`;
+                    return (
+                      <HitRow
+                        key={d.id}
+                        value={`hit:device:${d.id}`}
+                        icon={<ConnectionMark state={deviceConnection(d.status)} />}
+                        title={d.name}
+                        detail={detail}
+                        onSelect={jump({ kind: "device", id: d.id })}
+                      />
+                    );
+                  })}
                 </HitGroup>
               )}
               {(results.connections?.length ?? 0) > 0 && (

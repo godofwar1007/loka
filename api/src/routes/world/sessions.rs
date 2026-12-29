@@ -114,9 +114,16 @@ pub async fn ask_aside(
 
 #[derive(Deserialize)]
 pub struct StartDirect {
-    folder_id: Uuid,
+    #[serde(default)]
+    folder_id: Option<Uuid>,
     #[serde(default)]
     folder_name: Option<String>,
+    #[serde(default)]
+    runner_id: Option<Uuid>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    remote_path: Option<String>,
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
@@ -132,32 +139,95 @@ pub(super) fn direct_problem(status: StatusCode, message: &str) -> (StatusCode, 
 pub async fn start_direct(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Path(id): Path<Uuid>,
     Json(body): Json<StartDirect>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     let choice = loka_shared::world::AsideChoice::parse(body.cli.as_deref(), body.model.as_deref())
         .map_err(|e| direct_problem(StatusCode::BAD_REQUEST, &e.to_string()))?;
     let agent = load(&state, id).await.map_err(|s| direct_problem(s, "Agent not found."))?;
-    if agent.owner_user_id != Some(user.0) {
+    if agent.owner_user_id != Some(user.0) || agent.org_id != Some(viewer.org()) {
         return Err(direct_problem(StatusCode::FORBIDDEN, "Only the agent's owner can work with it in a folder."));
     }
     let wants_opencode = choice.cli.as_deref().unwrap_or(&agent.cli) == loka_shared::backends::OPENCODE;
     if wants_opencode && !opencode_allowed_for(&state, &agent).await.map_err(|s| direct_problem(s, "Could not check OpenCode."))? {
         return Err(direct_problem(StatusCode::BAD_REQUEST, "OpenCode is not enabled for this agent."));
     }
-    let found = state
-        .runners
-        .folder_device(user.0, body.folder_id)
-        .await
-        .map_err(|e| direct_problem(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-    let Some((runner, shared)) = found else {
-        return Err(direct_problem(
-            StatusCode::CONFLICT,
-            "That folder is not shared on any of your Macs. Add it again under Workshop.",
-        ));
+    if let Some(path) = body.remote_path.as_deref() {
+        if path.contains('\0') || path.split(['/', '\\']).any(|seg| seg == "..") {
+            return Err(direct_problem(StatusCode::BAD_REQUEST, "Invalid remote folder path."));
+        }
+    }
+    let (runner, folder_id, shared_name, project_id, remote_path) = if let Some(runner_id) = body.runner_id {
+        let Some(runner) = state
+            .runners
+            .get_live_in(runner_id, viewer.org())
+            .await
+            .map_err(|e| direct_problem(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+        else {
+            return Err(direct_problem(StatusCode::NOT_FOUND, "Device not found."));
+        };
+        if runner.owner_user_id != user.0
+            || runner.platform != loka_shared::runners::PLATFORM_T3CODE
+            || runner.org_id != Some(viewer.org())
+        {
+            return Err(direct_problem(StatusCode::NOT_FOUND, "T3 Code device not found."));
+        }
+        let pid = body.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let rpath = body.remote_path.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let key = match (pid.as_deref(), rpath.as_deref()) {
+            (Some(p), Some(r)) => format!("{p}:{r}"),
+            (Some(p), None) => p.to_string(),
+            (None, Some(r)) => r.to_string(),
+            (None, None) => {
+                return Err(direct_problem(StatusCode::BAD_REQUEST, "Pick a project or folder on that device."));
+            }
+        };
+        let fid = body
+            .folder_id
+            .unwrap_or_else(|| loka_shared::runners::t3_project_folder_id(runner.id, &key));
+        let fallback_name = rpath
+            .as_deref()
+            .and_then(|p| p.trim_end_matches('/').rsplit('/').next())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        (runner, fid, fallback_name, pid, rpath)
+    } else {
+        let Some(fid) = body.folder_id else {
+            return Err(direct_problem(StatusCode::BAD_REQUEST, "A folder id is required."));
+        };
+        let found = state
+            .runners
+            .folder_device_in(user.0, viewer.org(), fid)
+            .await
+            .map_err(|e| direct_problem(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+        let Some((runner, shared, proj_id, proj_cwd)) = found else {
+            return Err(direct_problem(
+                StatusCode::CONFLICT,
+                "That folder is not shared on any of your devices. Add it again under Folders.",
+            ));
+        };
+        let rpath = body
+            .remote_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(proj_cwd);
+        let pid = body
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(proj_id);
+        (runner, fid, Some(shared), pid, rpath)
     };
-    let name = Some(shared)
-        .or(body.folder_name.clone())
+    let name = body
+        .folder_name
+        .clone()
+        .filter(|n| !n.trim().is_empty())
+        .or(shared_name)
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| "Folder".to_string());
     let who = state
@@ -166,9 +236,20 @@ pub async fn start_direct(
         .await
         .map_err(|e| direct_problem(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
         .unwrap_or_else(|| "someone".to_string());
+    let mut asked_by = json!({ "kind": "user", "user_id": user.0, "name": who });
+    if project_id.is_some() || remote_path.is_some() {
+        let mut folder_obj = serde_json::Map::new();
+        if let Some(pid) = project_id {
+            folder_obj.insert("project_id".into(), json!(pid));
+        }
+        if let Some(rpath) = remote_path {
+            folder_obj.insert("remote_path".into(), json!(rpath));
+        }
+        asked_by["folder"] = Value::Object(folder_obj);
+    }
     let session = state
         .world
-        .start_direct(id, body.folder_id, runner.id, &name, json!({ "kind": "user", "user_id": user.0, "name": who }), &choice)
+        .start_direct(id, folder_id, runner.id, &name, asked_by, &choice)
         .await
         .map_err(|e| direct_problem(StatusCode::CONFLICT, &e.to_string()))?;
     let run_id = match body.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {

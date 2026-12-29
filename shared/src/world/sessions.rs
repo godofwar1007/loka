@@ -411,7 +411,14 @@ impl WorldStore {
         let title: String = folder_name.trim().chars().take(80).collect();
         let mut asked_by = asked_by;
         if let Some(obj) = asked_by.as_object_mut() {
-            obj.insert("folder".into(), json!({ "id": folder, "name": title, "runner_id": runner }));
+            let mut folder_obj = match obj.remove("folder") {
+                Some(Value::Object(existing)) => existing,
+                _ => serde_json::Map::new(),
+            };
+            folder_obj.insert("id".into(), json!(folder));
+            folder_obj.insert("name".into(), json!(title));
+            folder_obj.insert("runner_id".into(), json!(runner));
+            obj.insert("folder".into(), Value::Object(folder_obj));
         }
         Ok(sqlx::query_as::<_, AgentSession>(
             "INSERT INTO agent_sessions

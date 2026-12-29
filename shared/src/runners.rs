@@ -245,8 +245,10 @@ pub const RUNNER_MOVED_ERROR: &str = "run stopped: the agent was moved to anothe
 pub const WORLD_WORKER_APP: &str = "loka-world";
 const LEGACY_WORLD_WORKER_APP: &str = "karna-world";
 
+pub const PLATFORM_T3CODE: &str = "t3code";
+
 pub fn serves_sql(agent: &str, runner: &str) -> String {
-    format!("({agent}.owner_user_id = {runner}.owner_user_id)")
+    format!("({agent}.owner_user_id = {runner}.owner_user_id AND ({runner}.org_id IS NULL OR {runner}.org_id = {agent}.org_id))")
 }
 
 const FRESH_AGENT_SQL: &str = "NOT EXISTS (
@@ -258,12 +260,63 @@ fn own_device_sql(agent: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM world_runners own
                   WHERE own.owner_user_id = {agent}.owner_user_id AND own.status <> 'revoked'
+                    AND (own.org_id IS NULL OR own.org_id = {agent}.org_id)
                     AND COALESCE((own.capabilities->'backends'->>{agent}.cli)::boolean, false))"
     )
 }
 
+fn bridge_offline_sql(runner: &str, bridge: &str) -> String {
+    format!(
+        "({runner}.platform = 't3code' AND {runner}.bridge_runner_id IS NOT NULL
+          AND ({bridge}.id IS NULL OR {bridge}.status <> 'online' OR {bridge}.last_seen_at IS NULL OR {bridge}.last_seen_at < NOW() - INTERVAL '75 seconds'))"
+    )
+}
+
+fn effective_status_sql(runner: &str, bridge: &str) -> String {
+    format!(
+        "CASE
+           WHEN {runner}.status = 'online' AND ({runner}.last_seen_at IS NULL OR {runner}.last_seen_at < NOW() - INTERVAL '75 seconds') THEN 'offline'
+           WHEN {runner}.status = 'online' AND {bridge_offline} THEN 'offline'
+           ELSE {runner}.status
+         END AS status",
+        bridge_offline = bridge_offline_sql(runner, bridge),
+    )
+}
+
+fn effective_capabilities_sql(runner: &str, bridge: &str) -> String {
+    format!(
+        "CASE
+           WHEN {runner}.platform = 't3code' AND {runner}.bridge_runner_id IS NOT NULL THEN
+             CASE
+               WHEN {bridge_offline} THEN
+                 COALESCE({runner}.capabilities, '{{}}'::jsonb) || jsonb_build_object(
+                   'bridge_name', {bridge}.name,
+                   'bridge_online', false,
+                   't3_status', 'bridge_offline',
+                   't3_error_code', 'bridge_offline',
+                   't3_error', 'Bridge Mac (' || COALESCE({bridge}.name, 'unknown') || ') is offline'
+                 )
+               ELSE
+                 COALESCE({runner}.capabilities, '{{}}'::jsonb) || jsonb_build_object(
+                   'bridge_name', {bridge}.name,
+                   'bridge_online', true
+                 )
+             END
+           ELSE {runner}.capabilities
+         END AS capabilities",
+        bridge_offline = bridge_offline_sql(runner, bridge),
+    )
+}
+
 fn live_runner_sql(runner: &str) -> String {
-    format!("{runner}.status = 'online' AND {runner}.last_seen_at > NOW() - INTERVAL '75 seconds'")
+    format!(
+        "{runner}.status = 'online' AND {runner}.last_seen_at > NOW() - INTERVAL '75 seconds'
+         AND ({runner}.platform <> 't3code' OR {runner}.bridge_runner_id IS NULL OR EXISTS (
+           SELECT 1 FROM world_runners br
+           WHERE br.id = {runner}.bridge_runner_id AND br.status = 'online'
+             AND br.last_seen_at > NOW() - INTERVAL '75 seconds'
+         ))"
+    )
 }
 
 const RUNS_HERE: &str = "COALESCE(a.runner_id = l.runner_id OR (r.kind = 'direct' AND r.runner_id = l.runner_id AND a.owner_user_id = w.owner_user_id), false)";
@@ -287,6 +340,9 @@ pub const CLOUD_OFFLINE: &str = "No world server is running, so the cloud cannot
 pub fn is_mac(runner: &RunnerView) -> bool {
     runner.platform == "macos" || runner.capabilities.get("platform").and_then(Value::as_str) == Some("macos")
 }
+pub fn is_t3code(runner: &RunnerView) -> bool {
+    runner.platform == PLATFORM_T3CODE
+}
 
 pub fn shared_folders(capabilities: &Value) -> Vec<(Uuid, String)> {
     capabilities
@@ -295,6 +351,55 @@ pub fn shared_folders(capabilities: &Value) -> Vec<(Uuid, String)> {
         .into_iter()
         .flatten()
         .filter_map(|f| Some((f.get("id")?.as_str()?.parse().ok()?, f.get("name")?.as_str()?.to_string())))
+        .collect()
+}
+pub fn t3_project_folder_id(device_id: Uuid, key: &str) -> Uuid {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("loka:t3-folder:{device_id}:{}", key.trim()).as_bytes(),
+    )
+}
+
+pub fn t3_project_folders(
+    device_id: Uuid,
+    capabilities: &Value,
+) -> Vec<(Uuid, String, Option<String>, Option<String>)> {
+    capabilities
+        .get("projects")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|project| {
+            let id = project
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let cwd = project
+                .get("workspaceRoot")
+                .or_else(|| project.get("cwd"))
+                .or_else(|| project.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let key = id.or(cwd)?;
+            let name = project
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    cwd.and_then(|p| p.trim_end_matches('/').rsplit('/').next())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or(key);
+            Some((
+                t3_project_folder_id(device_id, key),
+                name.to_string(),
+                id.map(str::to_string),
+                cwd.map(str::to_string),
+            ))
+        })
         .collect()
 }
 
@@ -316,6 +421,18 @@ pub struct RunnerView {
     #[serde(default)]
     #[sqlx(default)]
     pub app_control: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub org_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub bridge_runner_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub remote_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub remote_environment_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -329,6 +446,435 @@ pub struct CreateRunner {
     pub name: String,
     #[serde(default = "default_platform")]
     pub platform: String,
+}
+pub const RPC_CMD_T3_PAIR: &str = "t3.pair";
+pub const RPC_CMD_T3_REPAIR: &str = "t3.repair";
+pub const RPC_CMD_T3_UNPAIR: &str = "t3.unpair";
+pub const RPC_CMD_T3_RETRY: &str = "t3.retry";
+pub const RPC_CMD_T3_RUNTIME_REQUEST_RESPOND: &str = "t3.runtime_request.respond";
+pub const RPC_CMD_T3_PROJECTS_LIST: &str = "t3.projects.list";
+pub const RPC_CMD_T3_PROJECTS_LIST_ENTRIES: &str = "t3.projects.list_entries";
+pub const RPC_CMD_T3_THREAD_DIFF: &str = "t3.thread.diff";
+
+const FORBIDDEN_T3_CAPABILITY_KEYS: &[&str] = &[
+    "access_token",
+    "accessToken",
+    "refresh_token",
+    "refreshToken",
+    "pairing_code",
+    "pairingCode",
+    "dpop_pkcs8_b64",
+    "dpop_key",
+    "private_key",
+    "privateKey",
+    "pkcs8",
+    "jwk_private",
+    "ws_ticket",
+    "wsTicket",
+    "secret",
+    "secrets",
+    "token",
+    "tokens",
+];
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateT3Device {
+    pub name: String,
+    #[serde(default)]
+    pub bridge_runner_id: Option<Uuid>,
+    pub remote_url: String,
+    #[serde(default)]
+    pub remote_environment_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3PairRequest {
+    pub bridge_runner_id: Uuid,
+    #[serde(default)]
+    pub pairing_url: Option<String>,
+    #[serde(default)]
+    pub pairing_code: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3RepairRequest {
+    #[serde(default)]
+    pub bridge_runner_id: Option<Uuid>,
+    #[serde(default)]
+    pub pairing_url: Option<String>,
+    #[serde(default)]
+    pub pairing_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3PairRpcArgs {
+    pub device_id: Uuid,
+    pub base_url: String,
+    pub pairing_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3RepairRpcArgs {
+    pub device_id: Uuid,
+    pub base_url: String,
+    pub pairing_code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3UnpairRpcArgs {
+    pub device_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3RetryRpcArgs {
+    pub device_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3PairRpcResult {
+    pub environment_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
+    #[serde(default)]
+    pub capabilities: Value,
+    #[serde(default)]
+    pub projects: Vec<Value>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3UserInputQuestion {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub allow_other: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3RuntimeRequestReport {
+    pub request_id: String,
+    pub kind: String,
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    #[serde(default)]
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub questions: Vec<T3UserInputQuestion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3RuntimeRequestClear {
+    #[serde(default)]
+    pub request_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3RuntimeRequestRespondRpcArgs {
+    pub device_id: Uuid,
+    pub request_id: String,
+    pub kind: String,
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3RuntimeRequestRespondRpcResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub already_resolved: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3ProjectsListRpcArgs {
+    pub device_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3ProjectListItem {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3ProjectsListRpcResult {
+    #[serde(default)]
+    pub projects: Vec<T3ProjectListItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3ProjectsListEntriesRpcArgs {
+    pub device_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3ProjectEntry {
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3ProjectsListEntriesRpcResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub entries: Vec<T3ProjectEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3ThreadDiffRpcArgs {
+    pub device_id: Uuid,
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_turn_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_turn_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3DiffFileSummary {
+    pub path: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub additions: u64,
+    #[serde(default)]
+    pub deletions: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3ThreadDiffRpcResult {
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub diff: String,
+    #[serde(default)]
+    pub files: Vec<T3DiffFileSummary>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3VirtualHeartbeat {
+    pub online: bool,
+    #[serde(default)]
+    pub capabilities: Value,
+    #[serde(default)]
+    pub projects: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_environment_id: Option<String>,
+    #[serde(default)]
+    pub leases: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct T3BridgedDevice {
+    pub id: Uuid,
+    pub name: String,
+    pub status: String,
+    pub remote_url: Option<String>,
+    pub remote_environment_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3VirtualPoll {
+    #[serde(default)]
+    pub kinds: Vec<String>,
+}
+
+pub fn parse_t3_pairing_input(
+    pairing_url: Option<&str>,
+    pairing_code: Option<&str>,
+    fallback_base_url: Option<&str>,
+) -> std::result::Result<(String, String), String> {
+    let raw = pairing_url.unwrap_or("").trim();
+    let mut url_candidate = raw.to_string();
+    let mut code_candidate = pairing_code
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+
+    if !raw.is_empty() && !raw.starts_with("http://") && !raw.starts_with("https://") {
+        let mut found_url: Option<String> = None;
+        for token in raw.split_whitespace() {
+            let trimmed = token.trim_matches(|ch: char| matches!(ch, '"' | '\'' | ',' | ';' | ')' | '(' | '<' | '>'));
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                found_url = Some(trimmed.to_string());
+                break;
+            }
+        }
+        if let Some(found) = found_url {
+            url_candidate = found;
+        }
+    }
+
+    let parsed = if !url_candidate.is_empty() {
+        url::Url::parse(&url_candidate).map_err(|_| "pairing_url must be a valid http or https URL".to_string())?
+    } else if let Some(fallback) = fallback_base_url.map(str::trim).filter(|value| !value.is_empty()) {
+        url::Url::parse(fallback).map_err(|_| "remote_url must be a valid http or https URL".to_string())?
+    } else {
+        return Err("pairing_url is required".to_string());
+    };
+
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("pairing_url must be an http or https URL with a host".to_string());
+    }
+
+    if code_candidate.is_none() {
+        for (key, value) in parsed.query_pairs() {
+            if matches!(key.as_ref(), "code" | "pairing_code" | "pairingCode" | "token") {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    code_candidate = Some(trimmed.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    if code_candidate.is_none() {
+        if let Some(fragment) = parsed.fragment() {
+            for pair in fragment.split('&') {
+                if let Some((key, value)) = pair.split_once('=') {
+                    if matches!(key, "code" | "pairing_code" | "pairingCode" | "token") {
+                        let decoded = urlencoding::decode(value)
+                            .map(|v| v.into_owned())
+                            .unwrap_or_else(|_| value.to_string());
+                        let trimmed = decoded.trim();
+                        if !trimmed.is_empty() {
+                            code_candidate = Some(trimmed.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(code) = code_candidate.filter(|c| !c.is_empty()) else {
+        return Err("pairing_code is required (pass pairing_code or a T3 pairing link containing ?code=...)".to_string());
+    };
+    if code.chars().count() > 512 {
+        return Err("pairing_code is too long".to_string());
+    }
+
+    let mut clean = parsed.clone();
+    clean.set_query(None);
+    clean.set_fragment(None);
+    let path = clean.path().trim_end_matches('/').to_string();
+    if path.is_empty() || path == "/pair" || path == "/pairing" {
+        clean.set_path("");
+    } else if let Some(prefix) = path.strip_suffix("/pair") {
+        clean.set_path(prefix);
+    }
+    let base_url = clean.to_string().trim_end_matches('/').to_string();
+    if base_url.chars().count() > 500 {
+        return Err("remote_url cannot exceed 500 characters".to_string());
+    }
+    Ok((base_url, code))
+}
+
+fn strip_secret_keys(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|key, _| !FORBIDDEN_T3_CAPABILITY_KEYS.iter().any(|bad| bad.eq_ignore_ascii_case(key)));
+            for child in map.values_mut() {
+                strip_secret_keys(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_secret_keys(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn sanitize_t3_capabilities(capabilities: &Value, projects: &[Value]) -> Value {
+    let mut root = capabilities
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let mut clean = Value::Object(root.clone());
+    strip_secret_keys(&mut clean);
+    if let Value::Object(map) = clean {
+        root = map;
+    }
+    root.insert("platform".to_string(), Value::String(PLATFORM_T3CODE.to_string()));
+    if !projects.is_empty() || !root.contains_key("projects") {
+        let mut clean_projects = Value::Array(projects.to_vec());
+        strip_secret_keys(&mut clean_projects);
+        root.insert("projects".to_string(), clean_projects);
+    }
+    Value::Object(root)
+}
+
+pub fn default_t3_device_name(base_url: &str, label: Option<&str>) -> String {
+    if let Some(name) = label.map(str::trim).filter(|value| !value.is_empty()) {
+        return name.chars().take(80).collect();
+    }
+    if let Ok(parsed) = url::Url::parse(base_url) {
+        if let Some(host) = parsed.host_str() {
+            let short = host.split('.').next().unwrap_or(host).trim();
+            if !short.is_empty() {
+                return short.chars().take(80).collect();
+            }
+        }
+    }
+    "T3 Code server".to_string()
 }
 
 pub const ONE_RUNNER: &str = "Loka runs on one Mac. Multi-device support is part of Loka Pro.";
@@ -459,6 +1005,10 @@ pub struct RunnerWorkspace {
     pub create: bool,
     #[serde(default)]
     pub detached_review: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerPriorWorkspace {
@@ -1147,6 +1697,15 @@ impl RunnerStore {
         owner: Uuid,
         request: &CreateRunner,
     ) -> Result<RunnerRegistration> {
+        self.register_in(owner, None, request).await
+    }
+
+    pub async fn register_in(
+        &self,
+        owner: Uuid,
+        org: Option<Uuid>,
+        request: &CreateRunner,
+    ) -> Result<RunnerRegistration> {
         let name = request.name.trim();
         let platform = request.platform.trim();
         if name.is_empty() || name.chars().count() > 80 {
@@ -1157,6 +1716,11 @@ impl RunnerStore {
                 "runner platform must be between 1 and 40 characters"
             ));
         }
+        let scoped_org = if platform == PLATFORM_T3CODE {
+            Some(org.ok_or_else(|| anyhow!("t3code devices require an organization"))?)
+        } else {
+            None
+        };
         let token = random_token()?;
         let hash = token_hash(&token);
         let mut tx = self.pool.begin().await?;
@@ -1164,37 +1728,357 @@ impl RunnerStore {
             .bind(owner)
             .execute(&mut *tx)
             .await?;
-        let paired: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM world_runners WHERE owner_user_id = $1 AND status <> 'revoked')")
+        let paired: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM world_runners WHERE owner_user_id = $1 AND status <> 'revoked' AND platform <> 't3code')")
             .bind(owner)
             .fetch_one(&mut *tx)
             .await?;
-        if paired {
+        if paired && platform != PLATFORM_T3CODE {
             return Err(anyhow!(OneRunner));
         }
         let runner = sqlx::query_as::<_, RunnerView>(
-            "INSERT INTO world_runners (owner_user_id, name, platform, token_hash)
-             VALUES ($1, $2, $3, $4)
-             RETURNING id, name, platform, status, last_seen_at, owner_user_id, capabilities, created_at, shared",
+            "INSERT INTO world_runners (owner_user_id, name, platform, token_hash, org_id)
+             VALUES ($1, $2, $3, $4, $5)
+             RETURNING id, name, platform, status, last_seen_at, owner_user_id, capabilities, created_at, shared,
+                       screen_access, app_control, org_id, bridge_runner_id, remote_url, remote_environment_id",
         )
         .bind(owner)
         .bind(name)
         .bind(platform)
         .bind(hash)
+        .bind(scoped_org)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
         Ok(RunnerRegistration { runner, token })
     }
 
-    pub async fn list(&self, owner: Uuid) -> Result<Vec<RunnerView>> {
-        Ok(sqlx::query_as::<_, RunnerView>(
-            "SELECT id, name, platform,
-               CASE WHEN status = 'online' AND last_seen_at < NOW() - INTERVAL '75 seconds' THEN 'offline' ELSE status END AS status,
-               last_seen_at, owner_user_id, capabilities, created_at, shared, screen_access, app_control
-             FROM world_runners WHERE owner_user_id = $1 AND status <> 'revoked'
-             ORDER BY created_at",
+    pub async fn register_t3_device(
+        &self,
+        owner: Uuid,
+        org: Uuid,
+        request: &CreateT3Device,
+    ) -> Result<RunnerRegistration> {
+        self.register_t3_device_with_id(
+            Uuid::new_v4(),
+            owner,
+            org,
+            request,
+            &serde_json::json!({ "platform": PLATFORM_T3CODE }),
+            false,
         )
+        .await
+    }
+
+    pub async fn register_t3_device_with_id(
+        &self,
+        id: Uuid,
+        owner: Uuid,
+        org: Uuid,
+        request: &CreateT3Device,
+        capabilities: &Value,
+        initial_online: bool,
+    ) -> Result<RunnerRegistration> {
+        let name = request.name.trim();
+        let remote_url = request.remote_url.trim();
+        let remote_environment_id = request
+            .remote_environment_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if name.is_empty() || name.chars().count() > 80 {
+            return Err(anyhow!("runner name must be between 1 and 80 characters"));
+        }
+        if remote_url.is_empty()
+            || remote_url.chars().count() > 500
+            || !(remote_url.starts_with("http://") || remote_url.starts_with("https://"))
+        {
+            return Err(anyhow!("remote_url must be an http or https URL up to 500 characters"));
+        }
+        if remote_environment_id.is_some_and(|value| value.chars().count() > 200) {
+            return Err(anyhow!("remote_environment_id cannot exceed 200 characters"));
+        }
+        let clean_caps = sanitize_t3_capabilities(capabilities, &[]);
+        let token = random_token()?;
+        let hash = token_hash(&token);
+        let status = if initial_online { "online" } else { "offline" };
+        let runner = sqlx::query_as::<_, RunnerView>(
+            "INSERT INTO world_runners (
+               id, owner_user_id, name, platform, status, last_seen_at, token_hash, capabilities,
+               org_id, bridge_runner_id, remote_url, remote_environment_id
+             )
+             VALUES (
+               $1, $2, $3, $4, $5, CASE WHEN $5 = 'online' THEN NOW() ELSE NULL END, $6, $7,
+               $8, $9, $10, $11
+             )
+             RETURNING id, name, platform, status, last_seen_at, owner_user_id, capabilities, created_at, shared,
+                       screen_access, app_control, org_id, bridge_runner_id, remote_url, remote_environment_id",
+        )
+        .bind(id)
         .bind(owner)
+        .bind(name)
+        .bind(PLATFORM_T3CODE)
+        .bind(status)
+        .bind(hash)
+        .bind(clean_caps)
+        .bind(org)
+        .bind(request.bridge_runner_id)
+        .bind(remote_url)
+        .bind(remote_environment_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let runner = self.get_live_in(runner.id, org).await?.unwrap_or(runner);
+        Ok(RunnerRegistration { runner, token })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn repair_t3_device(
+        &self,
+        owner: Uuid,
+        org: Uuid,
+        id: Uuid,
+        bridge_runner_id: Uuid,
+        remote_url: &str,
+        remote_environment_id: Option<&str>,
+        capabilities: &Value,
+        projects: &[Value],
+    ) -> Result<Option<RunnerView>> {
+        let remote_url = remote_url.trim();
+        let remote_environment_id = remote_environment_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if remote_url.is_empty()
+            || remote_url.chars().count() > 500
+            || !(remote_url.starts_with("http://") || remote_url.starts_with("https://"))
+        {
+            return Err(anyhow!("remote_url must be an http or https URL up to 500 characters"));
+        }
+        if remote_environment_id.is_some_and(|value| value.chars().count() > 200) {
+            return Err(anyhow!("remote_environment_id cannot exceed 200 characters"));
+        }
+        let mut clean_caps = sanitize_t3_capabilities(capabilities, projects);
+        if let Value::Object(map) = &mut clean_caps {
+            map.insert("t3_status".to_string(), Value::String("connected".to_string()));
+            map.remove("t3_error_code");
+            map.remove("t3_error");
+        }
+        let updated = sqlx::query_scalar::<_, Uuid>(
+            "UPDATE world_runners
+             SET bridge_runner_id = $4,
+                 remote_url = $5,
+                 remote_environment_id = COALESCE($6, remote_environment_id),
+                 capabilities = $7,
+                 status = CASE WHEN status = 'paused' THEN status ELSE 'online' END,
+                 last_seen_at = NOW(),
+                 updated_at = NOW()
+             WHERE id = $1 AND owner_user_id = $2 AND platform = 't3code'
+               AND status <> 'revoked' AND org_id = $3
+             RETURNING id",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(org)
+        .bind(bridge_runner_id)
+        .bind(remote_url)
+        .bind(remote_environment_id)
+        .bind(clean_caps)
+        .fetch_optional(&self.pool)
+        .await?;
+        if updated.is_none() {
+            return Ok(None);
+        }
+        self.get_live_in(id, org).await
+    }
+
+    pub async fn list_bridged_t3_devices(&self, bridge_runner_id: Uuid) -> Result<Vec<T3BridgedDevice>> {
+        Ok(sqlx::query_as::<_, T3BridgedDevice>(
+            "SELECT r.id, r.name, r.status, r.remote_url, r.remote_environment_id
+             FROM world_runners r
+             JOIN world_runners b ON b.id = $1
+             WHERE r.platform = 't3code'
+               AND r.bridge_runner_id = $1
+               AND r.owner_user_id = b.owner_user_id
+               AND r.status <> 'revoked'
+             ORDER BY r.created_at",
+        )
+        .bind(bridge_runner_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn heartbeat_t3_virtual(
+        &self,
+        bridge_runner_id: Uuid,
+        device_id: Uuid,
+        beat: &T3VirtualHeartbeat,
+    ) -> Result<Option<(RunnerView, bool)>> {
+        let existing: Option<(Uuid, String, Value, Option<Uuid>)> = sqlx::query_as(
+            "SELECT r.id, r.status, r.capabilities, r.org_id
+             FROM world_runners r
+             JOIN world_runners b ON b.id = $1 AND b.status <> 'revoked'
+             JOIN users u ON u.id = r.owner_user_id
+             WHERE r.id = $2
+               AND r.platform = 't3code'
+               AND r.bridge_runner_id = $1
+               AND r.owner_user_id = b.owner_user_id
+               AND r.status <> 'revoked'
+               AND u.world_role IN ('write', 'admin')",
+        )
+        .bind(bridge_runner_id)
+        .bind(device_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((_, current_status, current_caps, org_id)) = existing else {
+            return Ok(None);
+        };
+
+        let prev_error_code = current_caps
+            .get("t3_error_code")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        let mut merged = if beat.capabilities.as_object().is_some_and(|m| !m.is_empty()) {
+            sanitize_t3_capabilities(&beat.capabilities, &beat.projects)
+        } else {
+            sanitize_t3_capabilities(&current_caps, &beat.projects)
+        };
+        if let Value::Object(map) = &mut merged {
+            if beat.online {
+                map.insert("t3_status".to_string(), Value::String("connected".to_string()));
+                map.remove("t3_error_code");
+                map.remove("t3_error");
+            } else {
+                let code = beat
+                    .error_code
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("offline")
+                    .chars()
+                    .take(64)
+                    .collect::<String>();
+                let status_label = if matches!(code.as_str(), "auth_expired" | "auth_revoked") {
+                    "needs_repair"
+                } else {
+                    code.as_str()
+                };
+                map.insert("t3_status".to_string(), Value::String(status_label.to_string()));
+                map.insert("t3_error_code".to_string(), Value::String(code));
+                if let Some(msg) = beat
+                    .error_message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    let clean_msg: String = msg.chars().take(300).collect();
+                    map.insert("t3_error".to_string(), Value::String(clean_msg));
+                } else {
+                    map.remove("t3_error");
+                }
+            }
+        }
+
+        let next_status = if current_status == "paused" {
+            "paused"
+        } else if beat.online {
+            "online"
+        } else {
+            "offline"
+        };
+        let remote_env = beat
+            .remote_environment_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && value.chars().count() <= 200);
+
+        sqlx::query(
+            "UPDATE world_runners
+             SET status = $2,
+                 capabilities = $3,
+                 remote_environment_id = COALESCE($4, remote_environment_id),
+                 last_seen_at = CASE WHEN $5 THEN NOW() ELSE last_seen_at END,
+                 updated_at = NOW()
+             WHERE id = $1 AND status <> 'revoked'",
+        )
+        .bind(device_id)
+        .bind(next_status)
+        .bind(&merged)
+        .bind(remote_env)
+        .bind(beat.online)
+        .execute(&self.pool)
+        .await?;
+
+        let newly_needs_repair = !beat.online
+            && matches!(beat.error_code.as_deref(), Some("auth_expired" | "auth_revoked"))
+            && !matches!(prev_error_code.as_deref(), Some("auth_expired" | "auth_revoked"));
+
+        let view = match org_id {
+            Some(org) => self.get_live_in(device_id, org).await?,
+            None => self.get_live(device_id).await?,
+        };
+        Ok(view.map(|runner| (runner, newly_needs_repair)))
+    }
+
+    pub async fn resolve_lease_runner(&self, caller_runner_id: Uuid, lease_id: Uuid) -> Result<Option<Uuid>> {
+        Ok(sqlx::query_scalar::<_, Uuid>(
+            "SELECT l.runner_id
+             FROM runner_leases l
+             JOIN world_runners r ON r.id = l.runner_id
+             JOIN world_runners caller ON caller.id = $2
+             WHERE l.id = $1
+               AND r.status <> 'revoked'
+               AND caller.status <> 'revoked'
+               AND (
+                 l.runner_id = $2
+                 OR (r.platform = 't3code' AND r.bridge_runner_id = $2 AND r.owner_user_id = caller.owner_user_id)
+               )",
+        )
+        .bind(lease_id)
+        .bind(caller_runner_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub async fn bridge_runner_of(&self, runner_id: Uuid) -> Result<Option<Uuid>> {
+        Ok(sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT bridge_runner_id FROM world_runners WHERE id = $1 AND status <> 'revoked'",
+        )
+        .bind(runner_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten())
+    }
+
+    pub async fn list(&self, owner: Uuid) -> Result<Vec<RunnerView>> {
+        Ok(sqlx::query_as::<_, RunnerView>(&format!(
+            "SELECT r.id, r.name, r.platform, {status},
+               r.last_seen_at, r.owner_user_id, {caps}, r.created_at, r.shared, r.screen_access, r.app_control,
+               r.org_id, r.bridge_runner_id, r.remote_url, r.remote_environment_id
+             FROM world_runners r
+             LEFT JOIN world_runners b ON b.id = r.bridge_runner_id AND b.status <> 'revoked'
+             WHERE r.owner_user_id = $1 AND r.status <> 'revoked'
+             ORDER BY r.created_at",
+            status = effective_status_sql("r", "b"),
+            caps = effective_capabilities_sql("r", "b"),
+        ))
+        .bind(owner)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn list_in(&self, owner: Uuid, org: Uuid) -> Result<Vec<RunnerView>> {
+        Ok(sqlx::query_as::<_, RunnerView>(&format!(
+            "SELECT r.id, r.name, r.platform, {status},
+               r.last_seen_at, r.owner_user_id, {caps}, r.created_at, r.shared, r.screen_access, r.app_control,
+               r.org_id, r.bridge_runner_id, r.remote_url, r.remote_environment_id
+             FROM world_runners r
+             LEFT JOIN world_runners b ON b.id = r.bridge_runner_id AND b.status <> 'revoked'
+             WHERE r.owner_user_id = $1 AND r.status <> 'revoked' AND (r.org_id IS NULL OR r.org_id = $2)
+             ORDER BY r.created_at",
+            status = effective_status_sql("r", "b"),
+            caps = effective_capabilities_sql("r", "b"),
+        ))
+        .bind(owner)
+        .bind(org)
         .fetch_all(&self.pool)
         .await?)
     }
@@ -1208,13 +2092,34 @@ impl RunnerStore {
     }
 
     pub async fn get_live(&self, id: Uuid) -> Result<Option<RunnerView>> {
-        Ok(sqlx::query_as::<_, RunnerView>(
-            "SELECT id, name, platform,
-               CASE WHEN status = 'online' AND last_seen_at < NOW() - INTERVAL '75 seconds' THEN 'offline' ELSE status END AS status,
-               last_seen_at, owner_user_id, capabilities, created_at, shared, screen_access, app_control
-             FROM world_runners WHERE id = $1 AND status <> 'revoked'",
-        )
+        Ok(sqlx::query_as::<_, RunnerView>(&format!(
+            "SELECT r.id, r.name, r.platform, {status},
+               r.last_seen_at, r.owner_user_id, {caps}, r.created_at, r.shared, r.screen_access, r.app_control,
+               r.org_id, r.bridge_runner_id, r.remote_url, r.remote_environment_id
+             FROM world_runners r
+             LEFT JOIN world_runners b ON b.id = r.bridge_runner_id AND b.status <> 'revoked'
+             WHERE r.id = $1 AND r.status <> 'revoked'",
+            status = effective_status_sql("r", "b"),
+            caps = effective_capabilities_sql("r", "b"),
+        ))
         .bind(id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub async fn get_live_in(&self, id: Uuid, org: Uuid) -> Result<Option<RunnerView>> {
+        Ok(sqlx::query_as::<_, RunnerView>(&format!(
+            "SELECT r.id, r.name, r.platform, {status},
+               r.last_seen_at, r.owner_user_id, {caps}, r.created_at, r.shared, r.screen_access, r.app_control,
+               r.org_id, r.bridge_runner_id, r.remote_url, r.remote_environment_id
+             FROM world_runners r
+             LEFT JOIN world_runners b ON b.id = r.bridge_runner_id AND b.status <> 'revoked'
+             WHERE r.id = $1 AND r.status <> 'revoked' AND (r.org_id IS NULL OR r.org_id = $2)",
+            status = effective_status_sql("r", "b"),
+            caps = effective_capabilities_sql("r", "b"),
+        ))
+        .bind(id)
+        .bind(org)
         .fetch_optional(&self.pool)
         .await?)
     }
@@ -1222,6 +2127,16 @@ impl RunnerStore {
     pub async fn update(
         &self,
         owner: Uuid,
+        id: Uuid,
+        request: &UpdateRunner,
+    ) -> Result<(Option<RunnerView>, Vec<Uuid>)> {
+        self.update_in(owner, None, id, request).await
+    }
+
+    pub async fn update_in(
+        &self,
+        owner: Uuid,
+        org: Option<Uuid>,
         id: Uuid,
         request: &UpdateRunner,
     ) -> Result<(Option<RunnerView>, Vec<Uuid>)> {
@@ -1244,7 +2159,9 @@ impl RunnerStore {
             "UPDATE world_runners SET name = COALESCE($3, name), status = COALESCE($4, status),
                screen_access = COALESCE($5, screen_access), app_control = COALESCE($6, app_control), updated_at = NOW()
              WHERE id = $1 AND owner_user_id = $2 AND status <> 'revoked'
-             RETURNING id, name, platform, status, last_seen_at, owner_user_id, capabilities, created_at, shared, screen_access, app_control",
+               AND ($7::uuid IS NULL OR org_id IS NULL OR org_id = $7)
+             RETURNING id, name, platform, status, last_seen_at, owner_user_id, capabilities, created_at, shared,
+                       screen_access, app_control, org_id, bridge_runner_id, remote_url, remote_environment_id",
         )
         .bind(id)
         .bind(owner)
@@ -1252,6 +2169,7 @@ impl RunnerStore {
         .bind(status)
         .bind(request.screen_access)
         .bind(request.app_control)
+        .bind(org)
         .fetch_optional(&mut *tx)
         .await?;
         let mut stopped = Vec::new();
@@ -1302,13 +2220,19 @@ impl RunnerStore {
     }
 
     pub async fn revoke(&self, owner: Uuid, id: Uuid) -> Result<RevokeRunner> {
+        self.revoke_in(owner, None, id).await
+    }
+
+    pub async fn revoke_in(&self, owner: Uuid, org: Option<Uuid>, id: Uuid) -> Result<RevokeRunner> {
         let mut tx = self.pool.begin().await?;
         let exists = sqlx::query_scalar::<_, Uuid>(
             "SELECT id FROM world_runners
-             WHERE id = $1 AND owner_user_id = $2 AND status <> 'revoked' FOR UPDATE",
+             WHERE id = $1 AND owner_user_id = $2 AND status <> 'revoked'
+               AND ($3::uuid IS NULL OR org_id IS NULL OR org_id = $3) FOR UPDATE",
         )
         .bind(id)
         .bind(owner)
+        .bind(org)
         .fetch_optional(&mut *tx)
         .await?;
         if exists.is_none() {
@@ -1366,7 +2290,7 @@ impl RunnerStore {
             let exists = sqlx::query_scalar::<_, Uuid>(
                 "SELECT w.id FROM world_runners w JOIN agent_profiles a ON a.id = $3
                  WHERE w.id = $1 AND w.status <> 'revoked'
-                   AND w.owner_user_id = $2 FOR SHARE OF w",
+                   AND w.owner_user_id = $2 AND (w.org_id IS NULL OR w.org_id = a.org_id) FOR SHARE OF w",
             )
             .bind(runner_id)
             .bind(owner)
@@ -1609,10 +2533,11 @@ impl RunnerStore {
             let capabilities = sqlx::query_scalar::<_, Value>(
                 "SELECT w.capabilities FROM world_runners w
                  WHERE w.id = $1 AND w.status <> 'revoked'
-                   AND w.owner_user_id = $2 FOR SHARE",
+                   AND w.owner_user_id = $2 AND (w.org_id IS NULL OR w.org_id = (SELECT org_id FROM agent_profiles WHERE id = $3)) FOR SHARE",
             )
             .bind(runner_id)
             .bind(owner)
+            .bind(agent_id)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or(HandoffRunnerError::RunnerNotFound)?;
@@ -1786,14 +2711,16 @@ impl RunnerStore {
                  AND u.world_role IN ('write', 'admin')
                  AND (r.status NOT IN ('online', 'paused') OR r.capabilities IS DISTINCT FROM $2
                       OR r.last_seen_at IS NULL OR r.last_seen_at < NOW() - INTERVAL '20 seconds')
-               RETURNING r.id, r.name, r.platform, r.status, r.last_seen_at, r.owner_user_id, r.capabilities, r.created_at, r.shared
-             )
-             SELECT * FROM beat
-             UNION ALL
-             SELECT r.id, r.name, r.platform, r.status, r.last_seen_at, r.owner_user_id, r.capabilities, r.created_at, r.shared
-               FROM world_runners r JOIN users u ON u.id = r.owner_user_id
-              WHERE r.id = $1 AND r.status <> 'revoked' AND u.world_role IN ('write', 'admin')
-                AND NOT EXISTS (SELECT 1 FROM beat)",
+              RETURNING r.id, r.name, r.platform, r.status, r.last_seen_at, r.owner_user_id, r.capabilities, r.created_at, r.shared,
+                        r.screen_access, r.app_control, r.org_id, r.bridge_runner_id, r.remote_url, r.remote_environment_id
+            )
+            SELECT * FROM beat
+            UNION ALL
+            SELECT r.id, r.name, r.platform, r.status, r.last_seen_at, r.owner_user_id, r.capabilities, r.created_at, r.shared,
+                   r.screen_access, r.app_control, r.org_id, r.bridge_runner_id, r.remote_url, r.remote_environment_id
+              FROM world_runners r JOIN users u ON u.id = r.owner_user_id
+             WHERE r.id = $1 AND r.status <> 'revoked' AND u.world_role IN ('write', 'admin')
+               AND NOT EXISTS (SELECT 1 FROM beat)",
         )
         .bind(id)
         .bind(capabilities)
@@ -3251,10 +4178,18 @@ impl RunnerStore {
         Ok(sqlx::query_as::<_, (Uuid, String)>(
             "SELECT a.id, w.name FROM agent_profiles a
              JOIN world_runners w ON w.id = a.runner_id
+             LEFT JOIN world_runners b ON b.id = w.bridge_runner_id AND b.status <> 'revoked'
              WHERE a.paused_reason IS NULL
                AND a.status IS DISTINCT FROM 'error'
                AND w.status IN ('online', 'offline')
-               AND (w.last_seen_at IS NULL OR w.last_seen_at < NOW() - INTERVAL '5 minutes')
+               AND (
+                 w.last_seen_at IS NULL
+                 OR w.last_seen_at < NOW() - INTERVAL '5 minutes'
+                 OR (w.platform = 't3code' AND w.bridge_runner_id IS NOT NULL AND (
+                   b.id IS NULL OR b.status <> 'online' OR b.last_seen_at IS NULL
+                   OR b.last_seen_at < NOW() - INTERVAL '5 minutes'
+                 ))
+               )
                AND (EXISTS (
                       SELECT 1 FROM agent_inbox i
                       WHERE i.agent_id = a.id AND i.status = 'pending'
@@ -3440,9 +4375,10 @@ impl RunnerStore {
                JOIN agent_profiles a ON a.id = s.agent_id
                JOIN world_runners w ON w.id = s.runner_id
                JOIN users u ON u.id = w.owner_user_id
-               WHERE s.status = 'queued' AND s.runner_id = $1
-                 AND a.owner_user_id = w.owner_user_id AND s.owner_user_id = w.owner_user_id
-                 AND w.status IN ('online', 'offline') AND u.world_role IN ('write', 'admin')
+              WHERE s.status = 'queued' AND s.runner_id = $1
+                AND a.owner_user_id = w.owner_user_id AND s.owner_user_id = w.owner_user_id
+                AND (w.org_id IS NULL OR w.org_id = a.org_id)
+                AND w.status IN ('online', 'offline') AND u.world_role IN ('write', 'admin')
                UNION ALL
                SELECT 1 FROM terminal_sessions t
                JOIN world_runners w ON w.id = t.runner_id
@@ -3479,16 +4415,37 @@ impl RunnerStore {
             Some((runner, name))
         }))
     }
+    pub async fn folder_device_in(
+        &self,
+        owner: Uuid,
+        org_id: Uuid,
+        folder: Uuid,
+    ) -> Result<Option<(RunnerView, String, Option<String>, Option<String>)>> {
+        if let Some((runner, name)) = self.folder_device(owner, folder).await? {
+            return Ok(Some((runner, name, None, None)));
+        }
+        let runners = self.list_in(owner, org_id).await?;
+        Ok(runners.into_iter().filter(is_t3code).find_map(|runner| {
+            let (_, name, project_id, cwd) = t3_project_folders(runner.id, &runner.capabilities)
+                .into_iter()
+                .find(|(id, _, _, _)| *id == folder)?;
+            Some((runner, name, project_id, cwd))
+        }))
+    }
 
     pub async fn agent_runner(&self, owner: Uuid, agent_id: Uuid) -> Result<Option<RunnerView>> {
-        Ok(sqlx::query_as::<_, RunnerView>(
-            "SELECT r.id, r.name, r.platform,
-               CASE WHEN r.status = 'online' AND r.last_seen_at < NOW() - INTERVAL '75 seconds' THEN 'offline' ELSE r.status END AS status,
-               r.last_seen_at, r.owner_user_id, r.capabilities, r.created_at, r.shared
+        Ok(sqlx::query_as::<_, RunnerView>(&format!(
+            "SELECT r.id, r.name, r.platform, {status},
+               r.last_seen_at, r.owner_user_id, {caps}, r.created_at, r.shared,
+               r.screen_access, r.app_control, r.org_id, r.bridge_runner_id, r.remote_url, r.remote_environment_id
              FROM agent_profiles a
              JOIN world_runners r ON r.id = a.runner_id
-             WHERE a.id = $1 AND a.owner_user_id = $2 AND r.status <> 'revoked' AND r.owner_user_id = $2",
-        )
+             LEFT JOIN world_runners b ON b.id = r.bridge_runner_id AND b.status <> 'revoked'
+             WHERE a.id = $1 AND a.owner_user_id = $2 AND r.status <> 'revoked'
+               AND r.owner_user_id = $2 AND (r.org_id IS NULL OR r.org_id = a.org_id)",
+            status = effective_status_sql("r", "b"),
+            caps = effective_capabilities_sql("r", "b"),
+        ))
         .bind(agent_id)
         .bind(owner)
         .fetch_optional(&self.pool)
@@ -6971,6 +7928,371 @@ mod tests {
         }
         let healthy_finishing_status: String = sqlx::query_scalar("SELECT status FROM runner_leases WHERE id = $1").bind(healthy_finishing_lease).fetch_one(&pool).await?;
         assert_eq!(healthy_finishing_status, "finishing");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn t3code_device_org_isolation_and_constraints() -> Result<()> {
+        let Some(db) = crate::test_db::connect_isolated_db_with_max(4).await? else {
+            return Ok(());
+        };
+        let pool = db.pool().clone();
+        let store = RunnerStore::new(pool.clone());
+        let tag = Uuid::new_v4().simple().to_string()[..8].to_string();
+        let owner: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, name, world_role) VALUES ($1, 'Owner', 'write') RETURNING id",
+        )
+        .bind(format!("t3-owner-{tag}@example.com"))
+        .fetch_one(&pool)
+        .await?;
+        let other: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, name, world_role) VALUES ($1, 'Other', 'write') RETURNING id",
+        )
+        .bind(format!("t3-other-{tag}@example.com"))
+        .fetch_one(&pool)
+        .await?;
+        let org_a: Uuid = sqlx::query_scalar(
+            "INSERT INTO orgs (slug, name, created_by) VALUES ($1, 'Org A', $2) RETURNING id",
+        )
+        .bind(format!("t3-org-a-{tag}"))
+        .bind(owner)
+        .fetch_one(&pool)
+        .await?;
+        let org_b: Uuid = sqlx::query_scalar(
+            "INSERT INTO orgs (slug, name, created_by) VALUES ($1, 'Org B', $2) RETURNING id",
+        )
+        .bind(format!("t3-org-b-{tag}"))
+        .bind(owner)
+        .fetch_one(&pool)
+        .await?;
+        for org in [org_a, org_b] {
+            sqlx::query("INSERT INTO org_members (org_id, user_id, role) VALUES ($1, $2, 'owner') ON CONFLICT DO NOTHING")
+                .bind(org)
+                .bind(owner)
+                .execute(&pool)
+                .await?;
+        }
+
+        let mac = store
+            .register(owner, &CreateRunner { name: format!("Personal Mac {tag}"), platform: "macos".into() })
+            .await?
+            .runner;
+        assert_eq!(mac.org_id, None);
+
+        let other_mac = store
+            .register(other, &CreateRunner { name: format!("Other Mac {tag}"), platform: "macos".into() })
+            .await?
+            .runner;
+
+        assert!(
+            store
+                .register(owner, &CreateRunner { name: "No Org T3".into(), platform: PLATFORM_T3CODE.into() })
+                .await
+                .is_err()
+        );
+        let raw_no_org = sqlx::query(
+            "INSERT INTO world_runners (owner_user_id, name, platform, token_hash) VALUES ($1, 'Raw No Org', 't3code', $2)",
+        )
+        .bind(owner)
+        .bind(token_hash(&random_token()?))
+        .execute(&pool)
+        .await;
+        assert!(raw_no_org.is_err(), "t3code without org_id must fail DB check constraint");
+
+        let wrong_bridge = store
+            .register_t3_device(
+                owner,
+                org_a,
+                &CreateT3Device {
+                    name: format!("Cross Owner Bridge {tag}"),
+                    bridge_runner_id: Some(other_mac.id),
+                    remote_url: "https://box.tailnet.ts.net".into(),
+                    remote_environment_id: Some("env-a".into()),
+                },
+            )
+            .await;
+        assert!(wrong_bridge.is_err(), "bridge_runner_id from another owner must be rejected");
+
+        let t3_a = store
+            .register_t3_device(
+                owner,
+                org_a,
+                &CreateT3Device {
+                    name: format!("T3 Box A {tag}"),
+                    bridge_runner_id: Some(mac.id),
+                    remote_url: "https://box-a.tailnet.ts.net".into(),
+                    remote_environment_id: Some("env-box-a".into()),
+                },
+            )
+            .await?
+            .runner;
+        assert!(is_t3code(&t3_a));
+        assert_eq!(t3_a.org_id, Some(org_a));
+        assert_eq!(t3_a.bridge_runner_id, Some(mac.id));
+        assert_eq!(t3_a.remote_url.as_deref(), Some("https://box-a.tailnet.ts.net"));
+        assert_eq!(t3_a.remote_environment_id.as_deref(), Some("env-box-a"));
+
+        let nested_bridge = store
+            .register_t3_device(
+                owner,
+                org_a,
+                &CreateT3Device {
+                    name: format!("Nested T3 {tag}"),
+                    bridge_runner_id: Some(t3_a.id),
+                    remote_url: "https://box-b.tailnet.ts.net".into(),
+                    remote_environment_id: None,
+                },
+            )
+            .await;
+        assert!(nested_bridge.is_err(), "bridging a t3code device through another t3code device must be rejected");
+
+        let raw_share = sqlx::query("UPDATE world_runners SET shared = TRUE, shared_by = $2, shared_org_id = $3 WHERE id = $1")
+            .bind(t3_a.id)
+            .bind(owner)
+            .bind(org_a)
+            .execute(&pool)
+            .await;
+        assert!(raw_share.is_err(), "t3code shared=true must fail DB check constraint");
+
+        let caps = serde_json::json!({ "backends": { "claude": true, "codex": true } });
+        store.heartbeat(mac.id, &caps).await?;
+        store.heartbeat(t3_a.id, &caps).await?;
+
+        let in_a: Vec<Uuid> = store.list_in(owner, org_a).await?.into_iter().map(|r| r.id).collect();
+        let in_b: Vec<Uuid> = store.list_in(owner, org_b).await?.into_iter().map(|r| r.id).collect();
+        assert!(in_a.contains(&mac.id) && in_a.contains(&t3_a.id));
+        assert!(in_b.contains(&mac.id) && !in_b.contains(&t3_a.id));
+
+        assert!(store.get_live_in(t3_a.id, org_a).await?.is_some());
+        assert!(store.get_live_in(t3_a.id, org_b).await?.is_none());
+        assert!(store.get_live_in(mac.id, org_b).await?.is_some());
+
+        let (cross_updated, _) = store
+            .update_in(owner, Some(org_b), t3_a.id, &UpdateRunner { name: Some("Hijacked".into()), paused: None, screen_access: None, app_control: None })
+            .await?;
+        assert!(cross_updated.is_none());
+        assert!(matches!(store.revoke_in(owner, Some(org_b), t3_a.id).await?, RevokeRunner::NotFound));
+
+        let agent_a: Uuid = sqlx::query_scalar(
+            "INSERT INTO agent_profiles (slug, name, cli, model, owner_user_id, org_id) VALUES ($1, 'Agent A', 'claude', 'sonnet', $2, $3) RETURNING id",
+        )
+        .bind(format!("t3-agent-a-{tag}"))
+        .bind(owner)
+        .bind(org_a)
+        .fetch_one(&pool)
+        .await?;
+        let agent_b: Uuid = sqlx::query_scalar(
+            "INSERT INTO agent_profiles (slug, name, cli, model, owner_user_id, org_id) VALUES ($1, 'Agent B', 'claude', 'sonnet', $2, $3) RETURNING id",
+        )
+        .bind(format!("t3-agent-b-{tag}"))
+        .bind(owner)
+        .bind(org_b)
+        .fetch_one(&pool)
+        .await?;
+
+        assert!(matches!(store.assign_agent(owner, agent_b, Some(t3_a.id)).await, Err(AssignRunnerError::RunnerNotFound)));
+        let move_err = store
+            .move_agent(
+                owner,
+                agent_b,
+                &AgentMove {
+                    runner_id: Some(t3_a.id),
+                    cli: "claude".into(),
+                    model: "sonnet".into(),
+                    summary: "cross org attempt".into(),
+                    by: None,
+                    reasoning_effort: None,
+                },
+                false,
+            )
+            .await;
+        assert!(matches!(move_err, Err(HandoffRunnerError::RunnerNotFound)));
+
+        let raw_cross_assign = sqlx::query("UPDATE agent_profiles SET runner_id = $2 WHERE id = $1")
+            .bind(agent_b)
+            .bind(t3_a.id)
+            .execute(&pool)
+            .await;
+        assert!(raw_cross_assign.is_err(), "DB trigger must reject cross-org runner assignment");
+
+        store.assign_agent(owner, agent_a, Some(t3_a.id)).await.unwrap();
+        store.assign_agent(owner, agent_b, Some(mac.id)).await.unwrap();
+        assert_eq!(store.agent_runner(owner, agent_a).await?.map(|r| r.id), Some(t3_a.id));
+        assert_eq!(store.agent_runner(owner, agent_b).await?.map(|r| r.id), Some(mac.id));
+
+        let world = crate::world::WorldStore::new(pool.clone());
+        let hits_a = world.search(owner, crate::access::Role::Write, org_a, &format!("T3 Box A {tag}"), 10).await?;
+        let hits_b = world.search(owner, crate::access::Role::Write, org_b, &format!("T3 Box A {tag}"), 10).await?;
+        assert_eq!(hits_a.devices.len(), 1);
+        assert!(hits_b.devices.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn parse_t3_pairing_input_and_sanitize_capabilities() {
+        let (base, code) = parse_t3_pairing_input(
+            Some("Run t3 pair --tailscale -> https://devbox.tailnet.ts.net/pair?code=abc-123-xyz"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(base, "https://devbox.tailnet.ts.net");
+        assert_eq!(code, "abc-123-xyz");
+
+        let (base2, code2) = parse_t3_pairing_input(
+            Some("https://devbox.tailnet.ts.net:8443/"),
+            Some("manual-code"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(base2, "https://devbox.tailnet.ts.net:8443");
+        assert_eq!(code2, "manual-code");
+
+        let (base3, code3) = parse_t3_pairing_input(
+            None,
+            Some("repair-code"),
+            Some("https://devbox.tailnet.ts.net"),
+        )
+        .unwrap();
+        assert_eq!(base3, "https://devbox.tailnet.ts.net");
+        assert_eq!(code3, "repair-code");
+
+        assert!(parse_t3_pairing_input(Some("ftp://bad.host?code=x"), None, None).is_err());
+        assert!(parse_t3_pairing_input(Some("https://devbox.tailnet.ts.net"), None, None).is_err());
+
+        let dirty = serde_json::json!({
+            "backends": { "claude": true },
+            "access_token": "secret-tok",
+            "dpop_pkcs8_b64": "secret-key",
+            "nested": { "private_key": "nope", "safe": 42 }
+        });
+        let clean = sanitize_t3_capabilities(&dirty, &[serde_json::json!({ "id": "p1", "token": "strip-me" })]);
+        let encoded = serde_json::to_string(&clean).unwrap();
+        assert!(!encoded.contains("secret-tok"));
+        assert!(!encoded.contains("secret-key"));
+        assert!(!encoded.contains("private_key"));
+        assert!(!encoded.contains("strip-me"));
+        assert_eq!(clean["platform"], "t3code");
+        assert_eq!(clean["backends"]["claude"], true);
+        assert_eq!(clean["nested"]["safe"], 42);
+        assert_eq!(clean["projects"][0]["id"], "p1");
+    }
+
+    #[tokio::test]
+    async fn t3code_bridge_offline_cascade_and_queued_run_preservation() -> Result<()> {
+        let Some(pool) = crate::test_db::connect_with_max(4).await? else {
+            return Ok(());
+        };
+        let store = RunnerStore::new(pool.clone());
+        let world = crate::world::WorldStore::new(pool.clone());
+        let tag = Uuid::new_v4().simple().to_string();
+        let owner: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (email, name, world_role, active_org_id) VALUES ($1, 'T3Bridge', 'write', $2) RETURNING id",
+        )
+        .bind(format!("t3-bridge-{tag}@example.test"))
+        .bind(crate::orgs::DEFAULT_ORG)
+        .fetch_one(&pool)
+        .await?;
+        let org = crate::orgs::DEFAULT_ORG;
+        sqlx::query("INSERT INTO org_members (org_id, user_id, role) VALUES ($1, $2, 'owner') ON CONFLICT DO NOTHING")
+            .bind(org)
+            .bind(owner)
+            .execute(&pool)
+            .await?;
+
+        let mac_name = format!("Studio-Mac-{tag}");
+        let mac = store
+            .register(owner, &CreateRunner { name: mac_name.clone(), platform: "macos".into() })
+            .await?
+            .runner;
+        store.heartbeat(mac.id, &serde_json::json!({ "platform": "macos" })).await?;
+
+        let t3 = store
+            .register_t3_device_with_id(
+                Uuid::new_v4(),
+                owner,
+                org,
+                &CreateT3Device {
+                    name: format!("devbox-{tag}"),
+                    bridge_runner_id: Some(mac.id),
+                    remote_url: "https://devbox.tailnet.ts.net".into(),
+                    remote_environment_id: Some("env-cascade-1".into()),
+                },
+                &serde_json::json!({ "backends": { "claude": true } }),
+                true,
+            )
+            .await?
+            .runner;
+        assert_eq!(t3.status, "online");
+        assert_eq!(t3.capabilities["bridge_online"], serde_json::json!(true));
+
+        let agent_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO agent_profiles (slug, name, cli, model, owner_user_id, org_id, runner_id)
+             VALUES ($1, 'T3CascadeAgent', 'claude', 'sonnet', $2, $3, $4) RETURNING id",
+        )
+        .bind(format!("t3-cascade-{tag}"))
+        .bind(owner)
+        .bind(org)
+        .bind(t3.id)
+        .fetch_one(&pool)
+        .await?;
+        let session_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO agent_sessions (agent_id, role, status, backend, model, working_dir, runner_id)
+             VALUES ($1, 'direct', 'active', 'claude', 'sonnet', 'world', $2) RETURNING id",
+        )
+        .bind(agent_id)
+        .bind(t3.id)
+        .fetch_one(&pool)
+        .await?;
+        let run = world
+            .create_run(crate::world::NewRun {
+                session_id,
+                agent_id,
+                task_id: None,
+                kind: "direct",
+                prompt: "Wait cleanly while bridge is offline",
+                request: None,
+                fork_from: None,
+                status: "queued",
+                timeout_secs: 300,
+            })
+            .await?;
+
+        sqlx::query("UPDATE world_runners SET last_seen_at = NOW() - INTERVAL '120 seconds' WHERE id = $1")
+            .bind(mac.id)
+            .execute(&pool)
+            .await?;
+
+        let cascaded = store.get_live_in(t3.id, org).await?.unwrap();
+        assert_eq!(cascaded.status, "offline");
+        assert_eq!(cascaded.capabilities["bridge_online"], serde_json::json!(false));
+        assert_eq!(cascaded.capabilities["t3_status"], serde_json::json!("bridge_offline"));
+        assert_eq!(
+            cascaded.capabilities["t3_error"].as_str(),
+            Some(format!("Bridge Mac ({mac_name}) is offline").as_str())
+        );
+
+        let hits = world
+            .search(owner, crate::access::Role::Write, org, &format!("devbox-{tag}"), 10)
+            .await?;
+        assert_eq!(hits.devices.len(), 1);
+        assert_eq!(hits.devices[0].status, "offline");
+
+        let run_status: String = sqlx::query_scalar("SELECT status FROM session_runs WHERE id = $1")
+            .bind(run.id)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(run_status, "queued");
+
+        sqlx::query("UPDATE world_runners SET last_seen_at = NOW() WHERE id = $1")
+            .bind(mac.id)
+            .execute(&pool)
+            .await?;
+        let recovered = store.get_live_in(t3.id, org).await?.unwrap();
+        assert_eq!(recovered.status, "online");
+        assert_eq!(recovered.capabilities["bridge_online"], serde_json::json!(true));
+
         Ok(())
     }
 }

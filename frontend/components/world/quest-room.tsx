@@ -39,6 +39,7 @@ import { CollapsibleContent, CollapsibleDisclosure, MENU, ProgressBar, WSelect, 
 import { takeEscape } from "@/lib/escape";
 import { useDraft } from "./drafts";
 import { OpenWorkshop } from "./workbench/open-workshop";
+import { OpenT3DiffButton } from "./ui-patch";
 import { WatchBrowserButton } from "./browser-view";
 import { useFeature } from "./setup-hint";
 import { openInTerminal } from "./run-command";
@@ -2732,7 +2733,18 @@ export function QuestRoom({
                 <h3 className="text-w-base font-semibold text-w-strong">Changes</h3>
                 <p className="mt-1 text-w-xs text-w-muted">Pull requests and task parts from this work.</p>
               </div>
-              {workshopSession && <OpenWorkshop detail={{ sessionId: executor?.id ?? null, taskId, agentId: workshopSession.agent_id }} label="Open folder" className={BTN_SECONDARY_SM} />}
+              <div className="flex shrink-0 items-center gap-2">
+                {workshopSession && (
+                  <OpenT3DiffButton
+                    runnerId={byId.get(workshopSession.agent_id)?.runner_id}
+                    sessionId={executor?.id ?? workshopSession.id}
+                    title={`Changes · ${task.title}`}
+                    summary={task.repo ?? ""}
+                    className={BTN_SECONDARY_SM}
+                  />
+                )}
+                {workshopSession && <OpenWorkshop detail={{ sessionId: executor?.id ?? null, taskId, agentId: workshopSession.agent_id }} label="Open folder" className={BTN_SECONDARY_SM} />}
+              </div>
             </div>
             {task.pr_url || task.past_prs?.length ? (
               <section aria-label="Pull requests" className="divide-y divide-w-line rounded-lg border border-w-line bg-w-card/50">
@@ -2876,6 +2888,16 @@ export function QuestRoom({
             )}
             {workshopSession && (
               <OpenWorkshop detail={{ sessionId: executor?.id ?? null, taskId, agentId: workshopSession.agent_id }} label="Open folder" labelClassName="hidden @3xl/room:inline" className={cn(BTN_SECONDARY_SM, "shrink-0")} />
+            )}
+            {workshopSession && (
+              <OpenT3DiffButton
+                runnerId={byId.get(workshopSession.agent_id)?.runner_id}
+                sessionId={executor?.id ?? workshopSession.id}
+                title={`Changes · ${task.title}`}
+                summary={task.repo ?? ""}
+                labelClassName="hidden @3xl/room:inline"
+                className={cn(BTN_SECONDARY_SM, "shrink-0")}
+              />
             )}
             {workspaceId && (
               <button type="button" onClick={() => window.dispatchEvent(new CustomEvent(OPEN_WORKSPACE, { detail: { id: workspaceId, keepConversations: false } }))} aria-label="Open workspace" title="Open workspace" className={cn(BTN_SECONDARY_SM, "shrink-0")}>

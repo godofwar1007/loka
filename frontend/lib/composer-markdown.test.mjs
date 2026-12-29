@@ -49,7 +49,7 @@ test("codeFenceCommand and closingCodeFence detect fenced code blocks", () => {
 
 test("serializePlainText keeps mentions, channels, wiki links, refs, and angle brackets unescaped", () => {
   const chunks = [];
-  serializePlainText("Ask @alice @bob (#bugs) about todo:1234abcd and x < y and [[Doc]]", (chunk, escape = true) => {
+  serializePlainText("Ask @alice @bob (#bugs) about todo:1234abcd, device:deadbeef, setup:t3code and x < y and [[Doc]]", (chunk, escape = true) => {
     chunks.push({ chunk, escape });
   });
   assert.deepEqual(chunks, [
@@ -61,6 +61,10 @@ test("serializePlainText keeps mentions, channels, wiki links, refs, and angle b
     { chunk: "#bugs", escape: false },
     { chunk: ") about ", escape: true },
     { chunk: "todo:1234abcd", escape: false },
+    { chunk: ", ", escape: true },
+    { chunk: "device:deadbeef", escape: false },
+    { chunk: ", ", escape: true },
+    { chunk: "setup:t3code", escape: false },
     { chunk: " and x < y and ", escape: true },
     { chunk: "[[Doc]]", escape: false },
   ]);
