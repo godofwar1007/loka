@@ -14,6 +14,7 @@ pub const PRIORITIES: &[&str] = &["urgent", "high", "normal", "low"];
 pub struct Todo {
     pub id: Uuid,
     pub owner_user_id: Uuid,
+    pub org_id: Uuid,
     pub text: String,
     pub priority: i16,
     pub position: Option<f64>,
@@ -195,6 +196,7 @@ pub fn next_nudge(now: DateTime<Utc>, count: i32, due_at: Option<DateTime<Utc>>)
 #[derive(Debug, Clone, Default)]
 pub struct NewTodo {
     pub owner_user_id: Uuid,
+    pub org_id: Uuid,
     pub text: String,
     pub priority: Option<i16>,
     pub added_by_agent: Option<Uuid>,
@@ -259,10 +261,11 @@ impl WorldStore {
             (None, due) => due,
         };
         let todo = sqlx::query_as::<_, Todo>(
-            "INSERT INTO world_todos (owner_user_id, text, priority, added_by_agent, added_by_user, source, due_at, nudge_at, repeat_nudge, proposals)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *",
+            "INSERT INTO world_todos (owner_user_id, org_id, text, priority, added_by_agent, added_by_user, source, due_at, nudge_at, repeat_nudge, proposals)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *",
         )
         .bind(new.owner_user_id)
+        .bind(new.org_id)
         .bind(text)
         .bind(new.priority.unwrap_or(2).clamp(0, 3))
         .bind(new.added_by_agent)
@@ -277,11 +280,13 @@ impl WorldStore {
         Ok(todo)
     }
 
-    pub async fn set_todo_proposals(&self, id: Uuid, proposals: &[Proposal], by: TodoActor) -> Result<Option<Todo>> {
+    pub async fn set_todo_proposals(&self, id: Uuid, org: Uuid, proposals: &[Proposal], by: TodoActor) -> Result<Option<Todo>> {
         let todo = sqlx::query_as::<_, Todo>(
-            "UPDATE world_todos SET proposals = $2, decision = NULL, updated_at = NOW() WHERE id = $1 RETURNING *",
+            "UPDATE world_todos SET proposals = $3, decision = NULL, updated_at = NOW()
+             WHERE id = $1 AND org_id = $2 RETURNING *",
         )
         .bind(id)
+        .bind(org)
         .bind(json!(proposals))
         .fetch_optional(self.pool())
         .await?;
@@ -291,13 +296,14 @@ impl WorldStore {
         Ok(todo)
     }
 
-    pub async fn decide_todo(&self, id: Uuid, owner: Uuid, decision: Value) -> Result<Option<Todo>> {
+    pub async fn decide_todo(&self, id: Uuid, owner: Uuid, org: Uuid, decision: Value) -> Result<Option<Todo>> {
         let todo = sqlx::query_as::<_, Todo>(
-            "UPDATE world_todos SET decision = $3, started_at = COALESCE(started_at, NOW()), updated_at = NOW()
-             WHERE id = $1 AND owner_user_id = $2 AND decision IS NULL AND status = 'open' RETURNING *",
+            "UPDATE world_todos SET decision = $4, started_at = COALESCE(started_at, NOW()), updated_at = NOW()
+             WHERE id = $1 AND owner_user_id = $2 AND org_id = $3 AND decision IS NULL AND status = 'open' RETURNING *",
         )
         .bind(id)
         .bind(owner)
+        .bind(org)
         .bind(decision)
         .fetch_optional(self.pool())
         .await?;
@@ -307,34 +313,43 @@ impl WorldStore {
         Ok(todo)
     }
 
-    pub async fn clear_todo_decision(&self, id: Uuid) -> Result<()> {
-        sqlx::query("UPDATE world_todos SET decision = NULL WHERE id = $1").bind(id).execute(self.pool()).await?;
+    pub async fn clear_todo_decision(&self, id: Uuid, org: Uuid) -> Result<()> {
+        sqlx::query("UPDATE world_todos SET decision = NULL WHERE id = $1 AND org_id = $2")
+            .bind(id)
+            .bind(org)
+            .execute(self.pool())
+            .await?;
         Ok(())
     }
 
-    pub async fn get_todo(&self, id: Uuid) -> Result<Option<Todo>> {
-        Ok(sqlx::query_as::<_, Todo>("SELECT * FROM world_todos WHERE id = $1").bind(id).fetch_optional(self.pool()).await?)
+    pub async fn get_todo(&self, id: Uuid, org: Uuid) -> Result<Option<Todo>> {
+        Ok(sqlx::query_as::<_, Todo>("SELECT * FROM world_todos WHERE id = $1 AND org_id = $2")
+            .bind(id)
+            .bind(org)
+            .fetch_optional(self.pool())
+            .await?)
     }
 
-    pub async fn todos_for(&self, owner: Uuid, done_days: i64) -> Result<Vec<Todo>> {
+    pub async fn todos_for(&self, owner: Uuid, org: Uuid, done_days: i64) -> Result<Vec<Todo>> {
         Ok(sqlx::query_as::<_, Todo>(&format!(
             "SELECT * FROM world_todos
-             WHERE owner_user_id = $1
-               AND (status = 'open' OR (status IN ('done', 'dismissed') AND done_at > NOW() - make_interval(days => $2::int)))
+             WHERE owner_user_id = $1 AND org_id = $2
+               AND (status = 'open' OR (status IN ('done', 'dismissed') AND done_at > NOW() - make_interval(days => $3::int)))
              {ORDER} LIMIT 300"
         ))
         .bind(owner)
+        .bind(org)
         .bind(done_days as i32)
         .fetch_all(self.pool())
         .await?)
     }
 
-    pub async fn find_todo(&self, owner: Uuid, key: &str) -> Result<Option<Todo>> {
+    pub async fn find_todo(&self, owner: Uuid, org: Uuid, key: &str) -> Result<Option<Todo>> {
         let key = key.trim();
         if key.is_empty() {
             return Ok(None);
         }
-        let open = self.todos_for(owner, 0).await?;
+        let open = self.todos_for(owner, org, 0).await?;
         if let Ok(n) = key.parse::<usize>() {
             if n >= 1 && n <= open.len() && key.len() < 4 {
                 return Ok(open.into_iter().nth(n - 1));
@@ -342,9 +357,10 @@ impl WorldStore {
         }
         let k = key.to_lowercase();
         let by_id = sqlx::query_as::<_, Todo>(
-            "SELECT * FROM world_todos WHERE owner_user_id = $1 AND id::text LIKE $2 || '%' ORDER BY updated_at DESC LIMIT 1",
+            "SELECT * FROM world_todos WHERE owner_user_id = $1 AND org_id = $2 AND id::text LIKE $3 || '%' ORDER BY updated_at DESC LIMIT 1",
         )
         .bind(owner)
+        .bind(org)
         .bind(&k)
         .fetch_optional(self.pool())
         .await?;
@@ -358,23 +374,24 @@ impl WorldStore {
             .cloned())
     }
 
-    pub async fn set_todo_status(&self, id: Uuid, status: &str, by: TodoActor) -> Result<Option<Todo>> {
+    pub async fn set_todo_status(&self, id: Uuid, org: Uuid, status: &str, by: TodoActor) -> Result<Option<Todo>> {
         if !matches!(status, "open" | "done" | "dismissed") {
             bail!("unknown to-do status {status}");
         }
         let todo = sqlx::query_as::<_, Todo>(
-            "UPDATE world_todos SET status = $2,
-               done_at = CASE WHEN $2 = 'open' THEN NULL ELSE NOW() END,
-               nudge_at = CASE WHEN $2 = 'open' THEN nudge_at ELSE NULL END,
+            "UPDATE world_todos SET status = $3,
+               done_at = CASE WHEN $3 = 'open' THEN NULL ELSE NOW() END,
+               nudge_at = CASE WHEN $3 = 'open' THEN nudge_at ELSE NULL END,
                updated_at = NOW()
-             WHERE id = $1 AND status <> $2 RETURNING *",
+             WHERE id = $1 AND org_id = $2 AND status <> $3 RETURNING *",
         )
         .bind(id)
+        .bind(org)
         .bind(status)
         .fetch_optional(self.pool())
         .await?;
         let Some(t) = todo else {
-            return self.get_todo(id).await;
+            return self.get_todo(id, org).await;
         };
         let kind = match status {
             "done" => "todo.done",
@@ -391,7 +408,7 @@ impl WorldStore {
         Ok(Some(t))
     }
 
-    pub async fn update_todo(&self, id: Uuid, patch: &TodoPatch, by: TodoActor) -> Result<Option<Todo>> {
+    pub async fn update_todo(&self, id: Uuid, org: Uuid, patch: &TodoPatch, by: TodoActor) -> Result<Option<Todo>> {
         if patch.text.as_deref().is_some_and(|t| t.trim().is_empty()) {
             bail!("a to-do needs text");
         }
@@ -402,18 +419,19 @@ impl WorldStore {
         };
         let todo = sqlx::query_as::<_, Todo>(
             "UPDATE world_todos SET
-              text = COALESCE($2, text),
-              priority = COALESCE($3, priority),
-              due_at = CASE WHEN $4 THEN $5 ELSE due_at END,
-              nudge_at = CASE WHEN $6 THEN $7 ELSE nudge_at END,
-              repeat_nudge = COALESCE($8, repeat_nudge),
-              started_at = CASE WHEN $9 IS NULL THEN started_at WHEN $9 THEN COALESCE(started_at, NOW()) ELSE NULL END,
-              proposals = CASE WHEN $10 THEN $11 ELSE proposals END,
-              decision = CASE WHEN $10 THEN NULL ELSE decision END,
+              text = COALESCE($3, text),
+              priority = COALESCE($4, priority),
+              due_at = CASE WHEN $5 THEN $6 ELSE due_at END,
+              nudge_at = CASE WHEN $7 THEN $8 ELSE nudge_at END,
+              repeat_nudge = COALESCE($9, repeat_nudge),
+              started_at = CASE WHEN $10 IS NULL THEN started_at WHEN $10 THEN COALESCE(started_at, NOW()) ELSE NULL END,
+              proposals = CASE WHEN $11 THEN $12 ELSE proposals END,
+              decision = CASE WHEN $11 THEN NULL ELSE decision END,
               updated_at = NOW()
-            WHERE id = $1 RETURNING *",
+            WHERE id = $1 AND org_id = $2 RETURNING *",
         )
         .bind(id)
+        .bind(org)
         .bind(patch.text.as_deref().map(str::trim))
         .bind(patch.priority.map(|p| p.clamp(0, 3)))
         .bind(patch.due_at.is_some())
@@ -432,22 +450,23 @@ impl WorldStore {
         Ok(todo)
     }
 
-    pub async fn snooze_todo(&self, id: Uuid, until: DateTime<Utc>, by: TodoActor) -> Result<Option<Todo>> {
-        self.update_todo(id, &TodoPatch { nudge_at: Some(Some(until)), ..Default::default() }, by).await
+    pub async fn snooze_todo(&self, id: Uuid, org: Uuid, until: DateTime<Utc>, by: TodoActor) -> Result<Option<Todo>> {
+        self.update_todo(id, org, &TodoPatch { nudge_at: Some(Some(until)), ..Default::default() }, by).await
     }
 
-    pub async fn reorder_todos(&self, owner: Uuid, ids: &[Uuid]) -> Result<u64> {
+    pub async fn reorder_todos(&self, owner: Uuid, org: Uuid, ids: &[Uuid]) -> Result<u64> {
         let done = sqlx::query(
             "UPDATE world_todos t SET position = o.ord, updated_at = NOW()
-             FROM unnest($2::uuid[]) WITH ORDINALITY AS o(id, ord)
-             WHERE t.id = o.id AND t.owner_user_id = $1",
+             FROM unnest($3::uuid[]) WITH ORDINALITY AS o(id, ord)
+             WHERE t.id = o.id AND t.owner_user_id = $1 AND t.org_id = $2",
         )
         .bind(owner)
+        .bind(org)
         .bind(ids)
         .execute(self.pool())
         .await?
         .rows_affected();
-        self.emit(NewEvent::new("todo.reordered").actor(Some(owner)).payload(json!({ "owner_user_id": owner })), None).await?;
+        self.emit(NewEvent::new("todo.reordered").actor(Some(owner)).payload(json!({ "owner_user_id": owner, "org_id": org })), None).await?;
         Ok(done)
     }
 
@@ -483,6 +502,7 @@ impl WorldStore {
             let overdue = updated.due_at.is_some_and(|d| d <= now);
             let event = NewEvent::new("todo.nudge").payload(json!({
                 "todo_id": updated.id,
+                "org_id": updated.org_id,
                 "text": updated.text,
                 "owner_user_id": updated.owner_user_id,
                 "added_by_agent": updated.added_by_agent,
@@ -525,6 +545,7 @@ impl WorldStore {
         };
         let mut event = NewEvent::new(kind).actor(by.user).payload(json!({
             "todo_id": todo.id,
+            "org_id": todo.org_id,
             "text": todo.text,
             "owner_user_id": todo.owner_user_id,
             "added_by_agent": todo.added_by_agent,
@@ -633,6 +654,7 @@ mod tests {
         let todo = store
             .add_todo(NewTodo {
                 owner_user_id: user,
+                org_id: crate::orgs::DEFAULT_ORG,
                 text: "nudge test item".into(),
                 added_by_agent: Some(agent),
                 nudge_at: Some(Utc::now() - Duration::seconds(1)),
@@ -641,7 +663,7 @@ mod tests {
             })
             .await?;
         store.fire_due_nudges().await?;
-        let mine = store.get_todo(todo.id).await?.expect("todo");
+        let mine = store.get_todo(todo.id, crate::orgs::DEFAULT_ORG).await?.expect("todo");
         assert_eq!(mine.nudge_count, 1);
         assert_eq!(mine.nudge_at, todo.due_at);
         assert!(store.fire_due_nudges().await?.iter().all(|t| t.id != todo.id));
@@ -653,7 +675,7 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!(seen, 1);
-        let done = store.set_todo_status(todo.id, "done", TodoActor { agent: None, user: Some(user) }).await?.expect("done");
+        let done = store.set_todo_status(todo.id, crate::orgs::DEFAULT_ORG, "done", TodoActor { agent: None, user: Some(user) }).await?.expect("done");
         assert!(done.done_at.is_some() && done.nudge_at.is_none());
         let woken: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM agent_inbox WHERE agent_id = $1 AND kind = 'todo.done' AND payload->>'todo_id' = $2",

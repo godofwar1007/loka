@@ -129,6 +129,7 @@ const AGENT_COLUMNS: &str = "id, slug, name, avatar_emoji, cli, model, system_pr
 #[derive(Clone)]
 pub struct WorldStore {
     pool: PgPool,
+    default_backend: Option<(String, String)>,
 }
 
 const QUIET_WINDOW_MINUTES: i32 = 30;
@@ -201,7 +202,20 @@ pub async fn emit_in(
 
 impl WorldStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self { pool, default_backend: None }
+    }
+
+    pub fn with_default_backend(mut self, cli: impl Into<String>, model: impl Into<String>) -> Self {
+        let cli = cli.into();
+        let model = model.into();
+        if !cli.trim().is_empty() {
+            self.default_backend = Some((cli, model));
+        }
+        self
+    }
+
+    pub fn default_backend(&self) -> Option<(&str, &str)> {
+        self.default_backend.as_ref().map(|(cli, model)| (cli.as_str(), model.as_str()))
     }
 
     pub fn pool(&self) -> &PgPool {

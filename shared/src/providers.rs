@@ -270,44 +270,44 @@ pub fn expand(keys: BTreeMap<String, String>) -> BTreeMap<String, String> {
 }
 
 impl WorldStore {
-    pub async fn own_provider_names(&self, owner: Uuid) -> Result<Vec<String>> {
+    pub async fn own_provider_names(&self, owner: Uuid, org: Uuid) -> Result<Vec<String>> {
         let names: Vec<&str> = PROVIDERS.iter().map(|provider| provider.env).collect();
         Ok(sqlx::query_scalar(
-            "SELECT name FROM world_environment WHERE owner_user_id = $1 AND name = ANY($2) AND NOT vault ORDER BY name",
+            "SELECT name FROM world_environment WHERE owner_user_id = $1 AND org_id = $2 AND name = ANY($3) AND NOT vault ORDER BY name",
         )
         .bind(owner)
+        .bind(org)
         .bind(&names)
         .fetch_all(self.pool())
         .await?)
     }
 
-    pub async fn provider_key(&self, owner: Uuid, name: &str) -> Result<Option<String>> {
+    pub async fn provider_key(&self, owner: Uuid, org: Uuid, name: &str) -> Result<Option<String>> {
         if by_env(name).is_none() {
             return Err(anyhow!("unknown provider key {name}"));
         }
-        if let Some(own) = self.environment_value(owner, name).await? {
+        if let Some(own) = self.environment_value(owner, org, name).await? {
             return Ok(Some(own));
         }
         Ok(shared_server_value(name))
     }
 
     pub async fn provider_keys_for_agent(&self, agent_id: Uuid) -> Result<BTreeMap<String, String>> {
-        let owner: Option<Uuid> = sqlx::query_scalar(
-            "SELECT owner_user_id FROM agent_profiles WHERE id = $1 AND visibility = 'private'",
+        let row: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+            "SELECT owner_user_id, org_id FROM agent_profiles WHERE id = $1 AND visibility = 'private'",
         )
         .bind(agent_id)
         .fetch_optional(self.pool())
-        .await?
-        .flatten();
-        let Some(owner) = owner else {
+        .await?;
+        let Some((Some(owner), Some(org))) = row else {
             return Ok(BTreeMap::new());
         };
         let mut keys = BTreeMap::new();
-        for name in self.own_provider_names(owner).await? {
+        for name in self.own_provider_names(owner, org).await? {
             if PERSONAL_ONLY.contains(&name.as_str()) {
                 continue;
             }
-            if let Some(value) = self.environment_value_for_agent(owner, agent_id, &name).await? {
+            if let Some(value) = self.environment_value_for_agent(owner, org, agent_id, &name).await? {
                 keys.insert(name, value);
             }
         }

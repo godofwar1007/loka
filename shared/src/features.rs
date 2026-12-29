@@ -174,7 +174,7 @@ pub const FEATURES: &[Feature] = &[
             scopes: &[LaunchScope::Main],
             prompt: "When {owner} would benefit from seeing what a task changed, use share_link kind quest-diff with its real quest:<id> and include that link in this reply. It opens the right task directly in the Folders diff. Skip it when seeing files would not help.",
             evidence: FeatureEvidence {
-                path: "/world",
+                path: "/app",
                 query: &[FeatureQuery::Uuid("workbench"), FeatureQuery::Same("diff", "workbench")],
             },
         }),
@@ -262,7 +262,7 @@ pub const FEATURES: &[Feature] = &[
             scopes: &[LaunchScope::Main, LaunchScope::Quest],
             prompt: "When this work genuinely benefits from a visual or shared board, create or reuse one task-linked workspace and fill it with the work. Once ready, put [Open workspace](the real workspace link) in the current owner reply or the task's final report. Use the task ref while it is still being prepared. Skip ordinary short work, and never add a message, turn or wake just to showcase it.",
             evidence: FeatureEvidence {
-                path: "/world",
+                path: "/app",
                 query: &[FeatureQuery::Uuid("report"), FeatureQuery::Exact("workspace", "1"), FeatureQuery::OptionalItem("item")],
             },
         }),
@@ -606,7 +606,7 @@ async fn recent_launch_exposures_from(store: &WorldStore, owner: Uuid, org: Opti
 
 fn links_in(text: &str, app: &Url) -> Vec<Url> {
     let lower = text.to_ascii_lowercase();
-    let mut starts = ["https://", "http://", "/world"]
+    let mut starts = ["https://", "http://", "/app", "/world"]
         .into_iter()
         .flat_map(|scheme| lower.match_indices(scheme).map(|(index, _)| index))
         .filter(|start| {
@@ -652,7 +652,8 @@ fn links_in(text: &str, app: &Url) -> Vec<Url> {
 }
 
 fn matches_evidence(link: &Url, evidence: FeatureEvidence) -> bool {
-    if link.path().trim_end_matches('/') != evidence.path {
+    let path = link.path().trim_end_matches('/');
+    if path != evidence.path && !(evidence.path == "/app" && path == "/world") {
         return false;
     }
     evidence.query.iter().all(|query| match query {
@@ -806,62 +807,63 @@ mod tests {
         assert_ne!(first, second);
         let app = Url::parse("https://loka.test").unwrap();
         let exposed = |text: &str| launch_exposures_from(text, &app);
-        let workspace_url = "https://loka.test/world?report=00000000-0000-0000-0000-000000000000&workspace=1";
-        let workshop_url = "https://loka.test/world?workbench=00000000-0000-0000-0000-000000000000&diff=00000000-0000-0000-0000-000000000000";
+        let workspace_url = "https://loka.test/app?report=00000000-0000-0000-0000-000000000000&workspace=1";
+        let workshop_url = "https://loka.test/app?workbench=00000000-0000-0000-0000-000000000000&diff=00000000-0000-0000-0000-000000000000";
         assert_eq!(exposed(workspace_url), ["canvas"]);
+        assert_eq!(exposed("https://loka.test/world?report=00000000-0000-0000-0000-000000000000&workspace=1"), ["canvas"]);
         assert_eq!(exposed(workshop_url), ["workshop"]);
         assert_eq!(exposed(&format!("[Open workspace]({workspace_url})")), ["canvas"]);
-        assert_eq!(exposed("[Open workspace](/world?report=00000000-0000-0000-0000-000000000000&workspace=1&item=Focus_Note-7)"), ["canvas"]);
+        assert_eq!(exposed("[Open workspace](/app?report=00000000-0000-0000-0000-000000000000&workspace=1&item=Focus_Note-7)"), ["canvas"]);
         assert_eq!(
-            exposed("HTTPS://loka.test:443/world?report=00000000-0000-0000-0000-000000000000&workspace=1"),
+            exposed("HTTPS://loka.test:443/app?report=00000000-0000-0000-0000-000000000000&workspace=1"),
             ["canvas"]
         );
         let self_hosted = Url::parse("http://localhost:4123").unwrap();
         assert_eq!(
             launch_exposures_from(
-                "http://localhost:4123/world?report=00000000-0000-0000-0000-000000000000&workspace=1",
+                "http://localhost:4123/app?report=00000000-0000-0000-0000-000000000000&workspace=1",
                 &self_hosted,
             ),
             ["canvas"]
         );
         assert!(launch_exposures_from(
-            "/world?report=00000000-0000-0000-0000-000000000000&workspace=1",
+            "/app?report=00000000-0000-0000-0000-000000000000&workspace=1",
             &Url::parse("ftp://loka.test").unwrap(),
         )
         .is_empty());
         let ipv6 = Url::parse("http://[::1]:3000").unwrap();
         assert_eq!(
             launch_exposures_from(
-                "[Open workspace](http://[::1]:3000/world?report=00000000-0000-0000-0000-000000000000&workspace=1)",
+                "[Open workspace](http://[::1]:3000/app?report=00000000-0000-0000-0000-000000000000&workspace=1)",
                 &ipv6,
             ),
             ["canvas"]
         );
         assert!(launch_exposures_from(
-            "http://[::1]:3001/world?report=00000000-0000-0000-0000-000000000000&workspace=1",
+            "http://[::1]:3001/app?report=00000000-0000-0000-0000-000000000000&workspace=1",
             &ipv6,
         )
         .is_empty());
-        assert!(exposed("https://outside.test/world?report=00000000-0000-0000-0000-000000000000&workspace=1").is_empty());
-        assert!(exposed("https://loka.test.evil/world?report=00000000-0000-0000-0000-000000000000&workspace=1").is_empty());
-        assert!(exposed("http://loka.test/world?report=00000000-0000-0000-0000-000000000000&workspace=1").is_empty());
-        assert!(exposed("https://loka.test:444/world?report=00000000-0000-0000-0000-000000000000&workspace=1").is_empty());
-        assert!(exposed("//outside.test/world?report=00000000-0000-0000-0000-000000000000&workspace=1").is_empty());
-        assert!(exposed("https://outside.test/?next=https://loka.test/world?report=00000000-0000-0000-0000-000000000000&workspace=1").is_empty());
-        assert!(exposed("https://outside.test/?next=(https://loka.test/world?report=00000000-0000-0000-0000-000000000000&workspace=1)").is_empty());
+        assert!(exposed("https://outside.test/app?report=00000000-0000-0000-0000-000000000000&workspace=1").is_empty());
+        assert!(exposed("https://loka.test.evil/app?report=00000000-0000-0000-0000-000000000000&workspace=1").is_empty());
+        assert!(exposed("http://loka.test/app?report=00000000-0000-0000-0000-000000000000&workspace=1").is_empty());
+        assert!(exposed("https://loka.test:444/app?report=00000000-0000-0000-0000-000000000000&workspace=1").is_empty());
+        assert!(exposed("//outside.test/app?report=00000000-0000-0000-0000-000000000000&workspace=1").is_empty());
+        assert!(exposed("https://outside.test/?next=https://loka.test/app?report=00000000-0000-0000-0000-000000000000&workspace=1").is_empty());
+        assert!(exposed("https://outside.test/?next=(https://loka.test/app?report=00000000-0000-0000-0000-000000000000&workspace=1)").is_empty());
         assert!(exposed("The Workshop shows a diff").is_empty());
-        assert!(exposed("https://loka.test/world?report=not-an-id&workspace=1").is_empty());
-        assert!(exposed("https://loka.test/world?report=00000000-0000-0000-0000-000000000000&workspace=true").is_empty());
+        assert!(exposed("https://loka.test/app?report=not-an-id&workspace=1").is_empty());
+        assert!(exposed("https://loka.test/app?report=00000000-0000-0000-0000-000000000000&workspace=true").is_empty());
         assert_eq!(
-            exposed("https://loka.test/world?report=00000000-0000-0000-0000-000000000000&workspace=1&item=Focus_Note-7"),
+            exposed("https://loka.test/app?report=00000000-0000-0000-0000-000000000000&workspace=1&item=Focus_Note-7"),
             ["canvas"]
         );
-        assert!(exposed("https://loka.test/world?report=00000000000000000000000000000000&workspace=1").is_empty());
-        assert!(exposed("https://loka.test/world?report=00000000-0000-0000-0000-000000000000&workspace=1&item=").is_empty());
-        assert!(exposed("https://loka.test/world?report=00000000-0000-0000-0000-000000000000&workspace=1&item=a%20b").is_empty());
-        assert!(exposed("https://loka.test/world?report=00000000-0000-0000-0000-000000000000&workspace=1&item=abcdefghijklmnopqrstuvwxyz0123456789extra").is_empty());
-        assert!(exposed("https://loka.test/world?report=00000000-0000-0000-0000-000000000000&workspace=1&item=one&item=two").is_empty());
-        assert!(exposed("https://loka.test/world?workbench=00000000-0000-0000-0000-000000000000&diff=11111111-1111-1111-1111-111111111111").is_empty());
+        assert!(exposed("https://loka.test/app?report=00000000000000000000000000000000&workspace=1").is_empty());
+        assert!(exposed("https://loka.test/app?report=00000000-0000-0000-0000-000000000000&workspace=1&item=").is_empty());
+        assert!(exposed("https://loka.test/app?report=00000000-0000-0000-0000-000000000000&workspace=1&item=a%20b").is_empty());
+        assert!(exposed("https://loka.test/app?report=00000000-0000-0000-0000-000000000000&workspace=1&item=abcdefghijklmnopqrstuvwxyz0123456789extra").is_empty());
+        assert!(exposed("https://loka.test/app?report=00000000-0000-0000-0000-000000000000&workspace=1&item=one&item=two").is_empty());
+        assert!(exposed("https://loka.test/app?workbench=00000000-0000-0000-0000-000000000000&diff=11111111-1111-1111-1111-111111111111").is_empty());
         let after_workspace = launch_prompt(active, LaunchScope::Main, 0, &["canvas".into()]);
         assert!(after_workspace.contains("Folders") && !after_workspace.contains("Workspaces"));
         let after_both = launch_prompt(active, LaunchScope::Main, 0, &["canvas".into(), "workshop".into()]);
@@ -885,7 +887,7 @@ mod tests {
                 expires: "2027-01-27",
                 scopes: &[LaunchScope::Quest],
                 prompt,
-                evidence: FeatureEvidence { path: "/world", query: &[] },
+                evidence: FeatureEvidence { path: "/app", query: &[] },
             }),
             guide: "guide",
         };
@@ -956,7 +958,7 @@ mod tests {
         let session = Uuid::new_v4();
         let store = WorldStore::new(pool);
         let app = Url::parse("https://loka.test").unwrap();
-        let agent_workspace = format!("[Open workspace](https://loka.test/world?report={report}&workspace=1)");
+        let agent_workspace = format!("[Open workspace](https://loka.test/app?report={report}&workspace=1)");
         let delivered_agent_message = store
             .insert_message(crate::world::NewMessage {
                 agent_id: agent_a,
@@ -971,7 +973,7 @@ mod tests {
             .await?;
         sqlx::query("INSERT INTO agent_messages (agent_id, author_kind, author_agent_id, body, meta) VALUES ($1, 'agent', $1, $2, '{\"hidden\":true}'::jsonb), ($3, 'agent', $1, $2, '{}'::jsonb), ($1, 'agent', $1, $2, jsonb_build_object('thread_user_id', $4::text))")
             .bind(agent_b)
-            .bind(format!("https://loka.test/world?workbench={session}&diff={session}"))
+            .bind(format!("https://loka.test/app?workbench={session}&diff={session}"))
             .bind(agent_a)
             .bind(other_owner)
             .execute(store.pool())
@@ -983,7 +985,7 @@ mod tests {
              ($1, 'system', $1, $2, jsonb_build_object('kind', 'quest', 'status', 'done', 'task_id', $3::text, 'session_id', $3::text, 'thread_user_id', $4::text))",
         )
         .bind(agent_a)
-        .bind(format!("https://loka.test/world?workbench={session}&diff={session}"))
+        .bind(format!("https://loka.test/app?workbench={session}&diff={session}"))
         .bind(session)
         .bind(other_owner)
         .execute(store.pool())
@@ -1001,7 +1003,7 @@ mod tests {
                 author_kind: "agent",
                 author_user_id: None,
                 author_agent_id: Some(agent_a),
-                body: &format!("https://outside.test/?next=https://loka.test/world?report={report}&workspace=1"),
+                body: &format!("https://outside.test/?next=https://loka.test/app?report={report}&workspace=1"),
                 session_id: None,
                 run_id: None,
                 meta: serde_json::Value::Null,
@@ -1009,7 +1011,7 @@ mod tests {
             .await?;
         assert!(recent_launch_exposures_from(&store, owner, Some(org), &app).await?.is_empty());
 
-        let focused_workspace = format!("/world?report={report}&workspace=1&item=Focus_Note-7");
+        let focused_workspace = format!("/app?report={report}&workspace=1&item=Focus_Note-7");
         store
             .insert_message(crate::world::NewMessage {
                 agent_id: agent_a,
@@ -1033,7 +1035,7 @@ mod tests {
         let root = store
             .post_channel_reply(&channel, crate::channels::Author::User(owner), "Show me the changes", serde_json::Value::Null, None)
             .await?;
-        let workshop = format!("https://loka.test/world?workbench={session}&diff={session}");
+        let workshop = format!("https://loka.test/app?workbench={session}&diff={session}");
         store
             .post_channel_reply(
                 &channel,

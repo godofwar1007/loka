@@ -17,6 +17,7 @@ import {
   type RegionDetail,
 } from "@/lib/loka";
 import { HATS } from "@/lib/looks";
+import { orgStorageKey } from "@/lib/org-storage";
 import type { WorldEvent } from "@/lib/world";
 import { PLAYER_LOOK } from "./engine";
 import type { Accessory, LokaLook } from "./types";
@@ -139,17 +140,21 @@ export function playerLookWith(gear: string[]): LokaLook {
   return { ...PLAYER_LOOK, accessories: [...base, ...extra] };
 }
 
-export function readVisited(meId: string | null): string[] {
+export function visitedKey(meId: string | null, orgId?: string | null): string {
+  return orgStorageKey("world.visited", meId ?? "guest", orgId);
+}
+
+export function readVisited(meId: string | null, orgId?: string | null): string[] {
   try {
-    const raw = JSON.parse(window.localStorage.getItem(`world.visited.${meId ?? "guest"}`) ?? "[]") as unknown;
+    const raw = JSON.parse(window.localStorage.getItem(visitedKey(meId, orgId)) ?? "[]") as unknown;
     return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === "string") : [];
   } catch {
     return [];
   }
 }
 
-export function saveVisited(meId: string | null, ids: string[]): void {
+export function saveVisited(meId: string | null, ids: string[], orgId?: string | null): void {
   try {
-    window.localStorage.setItem(`world.visited.${meId ?? "guest"}`, JSON.stringify(ids.slice(-60)));
+    window.localStorage.setItem(visitedKey(meId, orgId), JSON.stringify(ids.slice(-60)));
   } catch {}
 }

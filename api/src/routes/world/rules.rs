@@ -69,8 +69,9 @@ pub async fn create_rule(
         Ok(domain) => domain,
         Err(error) => return Err(refuse(StatusCode::BAD_REQUEST, &error.to_string())),
     };
+    let org = viewer.org();
     let owner = if body.global.unwrap_or(false) { None } else { Some(user.0) };
-    let global_org = viewer.org.filter(|_| owner.is_none());
+    let admin = owner.is_none();
     let untargeted = clean_domain.is_none()
         && [
             body.agent_ids.as_ref().map(Vec::len),
@@ -81,39 +82,39 @@ pub async fn create_rule(
         .iter()
         .all(|n| n.unwrap_or(0) == 0);
     if scope == "care" && untargeted && owner.is_some() {
-        if let Some(existing) = state.world.untargeted_care_rule(user.0, viewer.org).await.map_err(failed)? {
-            let updated = state.world.update_rule(existing.id, user.0, None, None, Some(&text), Some(true)).await.map_err(failed)?.unwrap_or(existing);
+        if let Some(existing) = state.world.untargeted_care_rule(user.0, Some(org)).await.map_err(failed)? {
+            let updated = state.world.update_rule(existing.id, user.0, org, false, None, Some(&text), Some(true)).await.map_err(failed)?.unwrap_or(existing);
             return Ok((StatusCode::OK, Json(updated)));
         }
     }
-    let mut rule = state.world.create_rule(owner, viewer.org, scope, &text).await.map_err(failed)?;
+    let mut rule = state.world.create_rule(owner, Some(org), scope, &text).await.map_err(failed)?;
     if body.agent_ids.is_some() || body.team_ids.is_some() {
         match state
             .world
-            .set_rule_targets(rule.id, user.0, global_org, body.agent_ids.as_deref(), body.team_ids.as_deref())
+            .set_rule_targets(rule.id, user.0, org, admin, body.agent_ids.as_deref(), body.team_ids.as_deref())
             .await
             .map_err(failed)?
         {
             RuleTargets::Saved(saved) => rule = *saved,
             RuleTargets::Missing => return Err(refuse(StatusCode::NOT_FOUND, "That rule is gone.")),
             RuleTargets::Refused(why) => {
-                state.world.delete_rule(rule.id, user.0, global_org).await.map_err(failed)?;
+                state.world.delete_rule(rule.id, user.0, org, admin).await.map_err(failed)?;
                 return Err(refuse(StatusCode::BAD_REQUEST, &why));
             }
         }
     }
     if let Some(repos) = body.github_repos.as_deref() {
-        if let Some(saved) = state.world.set_rule_repos(rule.id, user.0, global_org, repos).await.map_err(failed)? {
+        if let Some(saved) = state.world.set_rule_repos(rule.id, user.0, org, admin, repos).await.map_err(failed)? {
             rule = saved;
         }
     }
     if let Some(kinds) = body.task_kinds.as_deref() {
-        if let Some(saved) = state.world.set_rule_task_kinds(rule.id, user.0, global_org, kinds).await.map_err(failed)? {
+        if let Some(saved) = state.world.set_rule_task_kinds(rule.id, user.0, org, admin, kinds).await.map_err(failed)? {
             rule = saved;
         }
     }
     if let Some(domain) = clean_domain.as_deref() {
-        if let Some(saved) = state.world.set_rule_domain(rule.id, user.0, global_org, Some(domain)).await.map_err(failed)? {
+        if let Some(saved) = state.world.set_rule_domain(rule.id, user.0, org, admin, Some(domain)).await.map_err(failed)? {
             rule = saved;
         }
     }
@@ -182,17 +183,18 @@ pub async fn update_rule(
         Ok(pin) => pin,
         Err(error) => return Err(refuse(StatusCode::BAD_REQUEST, &error)),
     };
-    let global_org = viewer.org.filter(|_| role == Role::Admin);
+    let org = viewer.org();
+    let admin = role == Role::Admin;
     let rule = state
         .world
-        .update_rule(id, user.0, global_org, body.scope.as_deref(), text.as_deref(), body.enabled)
+        .update_rule(id, user.0, org, admin, body.scope.as_deref(), text.as_deref(), body.enabled)
         .await
         .map_err(failed)?
         .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "That rule is gone."))?;
     let rule = match pin {
         Some(pin) => state
             .world
-            .set_rule_model(rule.id, user.0, global_org, pin.as_ref())
+            .set_rule_model(rule.id, user.0, org, admin, pin.as_ref())
             .await
             .map_err(failed)?
             .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "Approved actions cannot pin a model."))?,
@@ -201,7 +203,7 @@ pub async fn update_rule(
     let rule = if body.agent_ids.is_some() || body.team_ids.is_some() {
         match state
             .world
-            .set_rule_targets(rule.id, user.0, global_org, body.agent_ids.as_deref(), body.team_ids.as_deref())
+            .set_rule_targets(rule.id, user.0, org, admin, body.agent_ids.as_deref(), body.team_ids.as_deref())
             .await
             .map_err(failed)?
         {
@@ -215,7 +217,7 @@ pub async fn update_rule(
     let rule = match body.github_repos.as_deref() {
         Some(repos) => state
             .world
-            .set_rule_repos(rule.id, user.0, global_org, repos)
+            .set_rule_repos(rule.id, user.0, org, admin, repos)
             .await
             .map_err(failed)?
             .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "That rule is gone."))?,
@@ -224,7 +226,7 @@ pub async fn update_rule(
     let rule = match body.task_kinds.as_deref() {
         Some(kinds) => state
             .world
-            .set_rule_task_kinds(rule.id, user.0, global_org, kinds)
+            .set_rule_task_kinds(rule.id, user.0, org, admin, kinds)
             .await
             .map_err(failed)?
             .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "That rule is gone."))?,
@@ -233,7 +235,7 @@ pub async fn update_rule(
     let rule = match clean_domain {
         Some(domain) => state
             .world
-            .set_rule_domain(rule.id, user.0, global_org, domain.as_deref())
+            .set_rule_domain(rule.id, user.0, org, admin, domain.as_deref())
             .await
             .map_err(failed)?
             .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "That rule is gone."))?,
@@ -249,7 +251,7 @@ pub async fn delete_rule(
     Extension(viewer): Extension<Viewer>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, StatusCode> {
-    match state.world.delete_rule(id, user.0, viewer.org.filter(|_| role == Role::Admin)).await.map_err(internal)? {
+    match state.world.delete_rule(id, user.0, viewer.org(), role == Role::Admin).await.map_err(internal)? {
         0 => Err(StatusCode::NOT_FOUND),
         _ => Ok(StatusCode::NO_CONTENT),
     }

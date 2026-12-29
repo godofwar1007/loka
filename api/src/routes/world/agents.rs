@@ -538,12 +538,13 @@ pub async fn ensure_assistant(
         slug = format!("{base}-{n}");
         n += 1;
     }
-    let cli = body.cli.as_deref().unwrap_or(state.config.default_cli());
+    let (default_cli, default_model) = state.config.default_backend();
+    let cli = body.cli.as_deref().unwrap_or(default_cli);
     let model = body
         .model
         .as_deref()
         .or_else(|| state.config.backends.get(cli).and_then(|backend| backend.default_model.as_deref()))
-        .unwrap_or(if cli == "codex" { "gpt-5.4" } else { "sonnet" });
+        .unwrap_or_else(|| if cli == default_cli { default_model } else { loka_shared::starter_team::default_model_for(cli) });
     let persona = body.persona.as_deref().unwrap_or(
         "A sharp, warm peacock who runs Loka from the town hall. Organised, quick to spot what matters, never fussy. Knows everyone and keeps the big picture.",
     );

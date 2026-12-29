@@ -27,6 +27,7 @@ import {
   unifiedChatUnread,
 } from "@/lib/notifications-sync";
 import { reachableSideChannels } from "@/lib/side-target";
+import { REPORTS_STALE } from "@/lib/reports";
 import { TEAMS_CHANGED, TeamRequestError, useTeams, type Team } from "@/lib/teams";
 import { pollWhileVisible } from "@/lib/visible-poll";
 import { worldApi, tradeFor, type ChannelSummary, type Notifications, type RunnerView, type WorldAgent, type WorldEvent, type WorldItem } from "@/lib/world";
@@ -108,16 +109,7 @@ export function useWorldData({
   }
   useEffect(() => {
     setWorldViewer(me ? { id: me.id, role: me.role } : null);
-    if (mountedScopeRef.current === null) {
-      mountedScopeRef.current = currentScopeTag;
-      initWorldScope(accessScope, scopeIdentity.generation);
-      return;
-    }
-    if (mountedScopeRef.current !== currentScopeTag) {
-      mountedScopeRef.current = currentScopeTag;
-      flushWorldScopeCaches(queryClient, accessScope, scopeIdentity.generation);
-    }
-  }, [queryClient, currentScopeTag, accessScope, scopeIdentity.generation, me]);
+  }, [me]);
 
   useEffect(() => {
     if (!loaded && allAgents.length === 0) return;
@@ -541,7 +533,7 @@ export function useWorldData({
   const [workspaceStore, setWorkspaceStore] = useState<WorkspaceStore>(EMPTY_STORE);
   const workspaceStoreRef = useRef(workspaceStore);
   workspaceStoreRef.current = workspaceStore;
-  const workspaceKey = workspaceLayoutKey(me?.id ?? null);
+  const workspaceKey = workspaceLayoutKey(me?.id ?? null, me?.org?.id ?? null);
   useEffect(() => {
     try {
       setWorkspaceStore(readStore(window.localStorage.getItem(workspaceKey)));
@@ -578,7 +570,7 @@ export function useWorldData({
     void lokaApi.regions().then(setRegions).catch(() => {});
   }, []);
   useEffect(() => loadRegions(), [loadRegions]);
-  useEffect(() => setVisited(readVisited(me?.id ?? null)), [me?.id]);
+  useEffect(() => setVisited(readVisited(me?.id ?? null, me?.org?.id ?? null)), [me?.id, me?.org?.id]);
   const loadRegion = useCallback((id: string) => {
     if (id === HEARTH) return;
     const intent = regionDetailLoader.begin(() => regionRef.current === id);
@@ -654,6 +646,39 @@ export function useWorldData({
   const teamAccess = useRef(0);
   const teamListTrusted = useRef(true);
   const rejectedTeam = useRef<{ id: string; denied: boolean } | null>(null);
+
+  useEffect(() => {
+    if (mountedScopeRef.current === null) {
+      mountedScopeRef.current = currentScopeTag;
+      initWorldScope(accessScope, scopeIdentity.generation);
+      return;
+    }
+    if (mountedScopeRef.current === currentScopeTag) return;
+    mountedScopeRef.current = currentScopeTag;
+    flushWorldScopeCaches(queryClient, accessScope, scopeIdentity.generation);
+    notesSeen.current = null;
+    notesAsked.current += 1;
+    invalidateAgentReads();
+    setNotes({ events: [], unread: 0 });
+    setAgents([]);
+    setLoaded(false);
+    setChannelList([]);
+    setItems([]);
+    setMapKey("");
+    setFeed([]);
+    setAsides(new Set());
+    setToasts([]);
+    setFocusedTeam(null);
+    setRegionId(HEARTH);
+    setRegionDetail(null);
+    void load();
+    void loadChatUnread();
+    loadNotes();
+    loadRegions();
+    refreshProgress();
+    window.dispatchEvent(new Event("world:todos-stale"));
+    window.dispatchEvent(new CustomEvent(REPORTS_STALE, { detail: {} }));
+  }, [queryClient, currentScopeTag, accessScope, scopeIdentity.generation, invalidateAgentReads, load, loadChatUnread, loadNotes, loadRegions, refreshProgress]);
 
   const syncTeamReauthorization = useCallback(
     (worldLinkRef: React.RefObject<{ kind: string; id: string } | null>, updateWorldLink: (kind: "team" | "list" | "place" | "region", id: string | null) => void) => {

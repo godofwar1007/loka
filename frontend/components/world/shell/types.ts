@@ -95,7 +95,6 @@ export const QUOTE_KEEP_MS = 10 * 60_000;
 export const NOOP = () => {};
 export const NO_TERMINAL_SUMMARIES: TerminalSummary[] = [];
 export const noTerminalSummaries = () => NO_TERMINAL_SUMMARIES;
-export const SIDE_KEY = "world.sidechat";
 export const useForegroundState = useState;
 export const useForegroundAction = useCallback;
 

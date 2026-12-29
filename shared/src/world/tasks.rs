@@ -418,23 +418,23 @@ impl WorldStore {
     }
 
     pub async fn accessible_repos(&self, owner: Uuid, org: Option<Uuid>) -> Result<Vec<String>> {
+        let Some(org) = org else {
+            return Ok(Vec::new());
+        };
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT repo FROM (
-               SELECT repo FROM repo_profiles WHERE user_id = $1
+               SELECT repo FROM repo_profiles WHERE user_id = $1 AND org_id = $2
                UNION ALL
                SELECT repo FROM agent_tasks
                WHERE repo IS NOT NULL
-                 AND ((user_id = $1 AND (org_id IS NULL OR org_id IS NOT DISTINCT FROM $2))
-                   OR ($2::uuid IS NOT NULL AND org_id = $2))
+                 AND org_id = $2
                UNION ALL
                SELECT unnest(github_repos) AS repo FROM world_rules
                WHERE enabled AND cardinality(github_repos) > 0
-                 AND ((user_id IS NULL AND org_id = $2)
-                   OR (user_id = $1 AND (org_id IS NULL OR org_id IS NOT DISTINCT FROM $2)))
+                 AND org_id = $2 AND (user_id IS NULL OR user_id = $1)
                UNION ALL
                SELECT unnest(github_repos) AS repo FROM world_host_grants
-               WHERE owner_user_id = $1 AND cardinality(github_repos) > 0
-                 AND (org_id IS NULL OR org_id IS NOT DISTINCT FROM $2)
+               WHERE owner_user_id = $1 AND org_id = $2 AND cardinality(github_repos) > 0
              ) repos",
         )
         .bind(owner)
@@ -475,12 +475,12 @@ impl WorldStore {
         .bind(task_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((existing_repo, status, task_user, task_org)) = row else {
+        let Some((existing_repo, status, _task_user, task_org)) = row else {
             anyhow::bail!("quest not found");
         };
-        let allowed = task_user == Some(owner) || (org.is_some() && task_org == org);
+        let allowed = org.is_some() && task_org == org;
         if !allowed {
-            anyhow::bail!("quest is not accessible for this owner");
+            anyhow::bail!("quest is not accessible for this workspace");
         }
         if matches!(status.as_str(), "done" | "cancelled") {
             anyhow::bail!("cannot attach a repository to a closed quest");

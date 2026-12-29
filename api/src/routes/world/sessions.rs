@@ -41,15 +41,17 @@ pub struct LedgerQuery {
 pub async fn usage_ledgers(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Query(q): Query<LedgerQuery>,
 ) -> Result<Json<loka_shared::ledgers::LedgerSummary>, StatusCode> {
     let days = q.days.unwrap_or(14).clamp(1, 90);
-    Ok(Json(state.world.ledger_summary(user.0, q.agent, days).await.map_err(internal)?))
+    Ok(Json(state.world.ledger_summary(user.0, viewer.org(), q.agent, days).await.map_err(internal)?))
 }
 
 pub async fn usage_ledgers_ab(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Query(q): Query<LedgerQuery>,
 ) -> Result<Json<loka_shared::ledgers::ScaffoldComparison>, StatusCode> {
     let days = q.days.unwrap_or(14).clamp(1, 90);
@@ -57,7 +59,7 @@ pub async fn usage_ledgers_ab(
     Ok(Json(
         state
             .world
-            .scaffold_comparison(user.0, q.agent, days, frontier_only)
+            .scaffold_comparison(user.0, viewer.org(), q.agent, days, frontier_only)
             .await
             .map_err(internal)?,
     ))

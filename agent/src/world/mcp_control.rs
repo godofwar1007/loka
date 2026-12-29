@@ -640,7 +640,8 @@ impl Server {
             "set_academy" => {
                 self.require_owner_asked().await?;
                 let on = args.get("on").and_then(Value::as_bool).ok_or_else(|| anyhow!("on is required"))?;
-                self.store.set_academy_on(self.owner()?, on).await?;
+                let org = self.caller.org_id.ok_or_else(|| anyhow!("agent has no organization"))?;
+                self.store.set_academy_on(self.owner()?, org, on).await?;
                 Ok(if on { "Academy offers are on.".into() } else { "Academy offers are off; open offers were withdrawn.".into() })
             }
             "owner_prefs" => {
@@ -648,6 +649,7 @@ impl Server {
                     bail!("only the main agent can read or change owner preferences");
                 }
                 let owner = self.owner()?;
+                let org = self.caller.org_id.ok_or_else(|| anyhow!("agent has no organization"))?;
                 let wakes = args.get("mention_wakes_main").and_then(Value::as_bool);
                 let clear = flag("clear_status");
                 let (emoji, text, source) = (arg("status_emoji"), arg("status_text"), arg("slack_source"));
@@ -669,7 +671,7 @@ impl Server {
                         if !loka_shared::slack::SOURCES.contains(&source) {
                             bail!("slack_source must be {}", loka_shared::slack::SOURCES.join(", "));
                         }
-                        self.store.set_slack_source(owner, source).await?;
+                        self.store.set_slack_source(owner, org, source).await?;
                     }
                     if let Some(on) = wakes {
                         self.store.set_mention_wakes_main(owner, on).await?;
@@ -693,7 +695,7 @@ impl Server {
                     if changing { "Saved. " } else { "" },
                     self.store.before_big_work(owner).await?,
                     self.store.mention_wakes_main(owner).await?,
-                    self.store.slack_source(owner).await?
+                    self.store.slack_source(owner, org).await?
                 ))
             }
             "rename_device" => {
@@ -841,7 +843,8 @@ impl Server {
                             loka_shared::providers::PROVIDERS.iter().map(|p| p.id).collect::<Vec<_>>().join(", ")
                         )
                     })?;
-                let Some(value) = self.store.environment_value(owner, provider.env).await? else {
+                let org = self.caller.org_id.ok_or_else(|| anyhow!("agent has no organization"))?;
+                let Some(value) = self.store.environment_value(owner, org, provider.env).await? else {
                     return Ok(format!("{} ({}) is not saved for your person. They add it in Settings > Keys.", provider.label, provider.env));
                 };
                 let format = match loka_shared::providers::format_problem(provider, &value) {
@@ -867,7 +870,8 @@ impl Server {
                 if !loka_shared::environment::valid_name(key) {
                     bail!("{key} is not a key name");
                 }
-                if !self.store.dismiss_wanted_key(self.owner()?, agent.id, key).await? {
+                let org = self.caller.org_id.ok_or_else(|| anyhow!("agent has no organization"))?;
+                if !self.store.dismiss_wanted_key(self.owner()?, org, agent.id, key).await? {
                     bail!("{} does not want {key}", agent.name);
                 }
                 Ok(format!("Dropped {key} from what {} wants.", agent.name))

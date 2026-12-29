@@ -143,7 +143,7 @@ export function KitCatalogSection({
     setFeedback(null);
     try {
       if (isServerOauth(item) && item.connector_provider) {
-        const returnTo = typeof window !== "undefined" ? `${window.location.pathname}${window.location.search}` : "/world";
+        const returnTo = typeof window !== "undefined" ? `${window.location.pathname}${window.location.search}` : "/app";
         const res = await worldApi.startConnection(item.connector_provider, { return_to: returnTo });
         if (res.mode === "oauth" && res.auth_url) {
           window.location.assign(res.auth_url);
@@ -487,7 +487,7 @@ export function CatalogCard({ slug }: { slug: string }) {
     setError(null);
     try {
       if (serverOauth && item.connector_provider) {
-        const returnTo = typeof window !== "undefined" ? `${window.location.pathname}${window.location.search}` : "/world";
+        const returnTo = typeof window !== "undefined" ? `${window.location.pathname}${window.location.search}` : "/app";
         const res = await worldApi.startConnection(item.connector_provider, { return_to: returnTo });
         if (res.mode === "oauth" && res.auth_url) {
           window.location.assign(res.auth_url);

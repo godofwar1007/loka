@@ -55,6 +55,7 @@ pub async fn notifications_seen(
                 .world
                 .mark_conversation_read(
                     user.0,
+                    viewer.org,
                     loka_shared::world::ConversationScope::Agent,
                     id,
                     up_to_seq,
@@ -68,6 +69,7 @@ pub async fn notifications_seen(
                 .world
                 .mark_conversation_read(
                     user.0,
+                    viewer.org,
                     loka_shared::world::ConversationScope::Channel,
                     id,
                     up_to_seq,
@@ -89,6 +91,7 @@ pub async fn notifications_seen(
                     .world
                     .mark_conversation_read(
                         user.0,
+                        viewer.org,
                         loka_shared::world::ConversationScope::Agent,
                         id,
                         up_to_seq,

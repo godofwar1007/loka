@@ -379,10 +379,13 @@ impl WorldStore {
         let before = self.get_region(id).await?;
         let reopening = status == Some("active") && before.as_ref().is_some_and(|r| r.status == "archived");
         if let (true, Some(r)) = (reopening, &before) {
-            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM world_regions WHERE owner_user_id = $1 AND status = 'active'")
-                .bind(r.owner_user_id)
-                .fetch_one(self.pool())
-                .await?;
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM world_regions WHERE owner_user_id = $1 AND org_id = $2 AND status = 'active'",
+            )
+            .bind(r.owner_user_id)
+            .bind(r.org_id)
+            .fetch_one(self.pool())
+            .await?;
             if count >= MAX_REGIONS_PER_OWNER {
                 bail!("your Loka already has {MAX_REGIONS_PER_OWNER} regions; archive one first");
             }
@@ -537,8 +540,11 @@ impl WorldStore {
         self.get_agent(id).await?.ok_or_else(|| anyhow!("that agent is gone"))
     }
 
-    pub async fn npc_history(&self, user: Uuid, npc: Uuid) -> Result<Vec<NpcLine>> {
-        if let Some(agent) = self.get_item(npc).await?.as_ref().and_then(staffed_by) {
+    pub async fn npc_history(&self, user: Uuid, org: Uuid, npc: Uuid) -> Result<Vec<NpcLine>> {
+        let Some(item) = self.get_item(npc).await?.filter(|i| i.kind == "npc" && i.owner_user_id == Some(user) && i.org_id == Some(org)) else {
+            return Ok(Vec::new());
+        };
+        if let Some(agent) = staffed_by(&item) {
             return self.staffed_history(user, npc, agent).await;
         }
         let mut lines = sqlx::query_as::<_, NpcLine>(
@@ -557,19 +563,20 @@ impl WorldStore {
         Ok(lines)
     }
 
-    pub async fn talk_to_npc(&self, user: Uuid, npc_id: Uuid, text: &str) -> std::result::Result<NpcTalk, TalkError> {
+    pub async fn talk_to_npc(&self, user: Uuid, org: Uuid, npc_id: Uuid, text: &str) -> std::result::Result<NpcTalk, TalkError> {
         let text = text.trim();
         if text.is_empty() || text.chars().count() > 2000 {
             return Err(TalkError::Invalid("say something of at most 2000 characters".into()));
         }
-        let npc = self.get_item(npc_id).await?.filter(|i| i.kind == "npc" && i.status == "active").ok_or(TalkError::NotFound)?;
-        if npc.owner_user_id != Some(user) {
-            return Err(TalkError::NotFound);
-        }
+        let npc = self
+            .get_item(npc_id)
+            .await?
+            .filter(|i| i.kind == "npc" && i.status == "active" && i.owner_user_id == Some(user) && i.org_id == Some(org))
+            .ok_or(TalkError::NotFound)?;
         if let Some(agent) = staffed_by(&npc) {
-            return self.talk_to_staffed(user, &npc, agent, text).await;
+            return self.talk_to_staffed(user, org, &npc, agent, text).await;
         }
-        let main = self.main_agent_for(user).await?.ok_or_else(|| TalkError::Blocked("you have no main agent yet".into()))?;
+        let main = self.main_agent_for_in_org(user, org).await?.ok_or_else(|| TalkError::Blocked("you have no main agent yet".into()))?;
         if let Some(reason) = self.spend_blocker(main.id).await? {
             return Err(TalkError::Blocked(reason));
         }
@@ -597,7 +604,7 @@ impl WorldStore {
             Some(r) => self.get_region(r).await?,
             None => None,
         };
-        let history = self.npc_history(user, npc.id).await?;
+        let history = self.npc_history(user, org, npc.id).await?;
         let prompt = npc_prompt(&npc, &owner, region.as_ref(), &main, &history, text);
         let asked_by = json!({
             "kind": "npc",
@@ -616,6 +623,7 @@ impl WorldStore {
                 "said": text,
                 "region_id": npc.region_id,
                 "owner_user_id": user,
+                "org_id": org,
             })),
             None,
         )
@@ -623,8 +631,8 @@ impl WorldStore {
         Ok(NpcTalk { npc_id: npc.id, session_id: run.session_id, run_id: Some(run.id), agent_id: None, status: "queued" })
     }
 
-    async fn talk_to_staffed(&self, user: Uuid, npc: &WorldItem, agent_id: Uuid, text: &str) -> std::result::Result<NpcTalk, TalkError> {
-        let agent = self.get_agent(agent_id).await?.filter(|a| a.owner_user_id == Some(user));
+    async fn talk_to_staffed(&self, user: Uuid, org: Uuid, npc: &WorldItem, agent_id: Uuid, text: &str) -> std::result::Result<NpcTalk, TalkError> {
+        let agent = self.get_agent(agent_id).await?.filter(|a| a.owner_user_id == Some(user) && a.org_id == Some(org));
         let agent = agent.ok_or_else(|| TalkError::Blocked(format!("{} is no longer staffed by one of your agents", npc.name)))?;
         if let Some(reason) = self.spend_blocker(agent.id).await? {
             return Err(TalkError::Blocked(reason.replace("your main agent", &agent.name)));
@@ -678,6 +686,7 @@ impl WorldStore {
                 "said": text,
                 "region_id": npc.region_id,
                 "owner_user_id": user,
+                "org_id": org,
             })),
             None,
         )
@@ -977,14 +986,15 @@ mod tests {
                 region_id: Some(docks.id),
             })
             .await?;
-        assert!(matches!(store.talk_to_npc(me, npc.id, "hello").await, Err(TalkError::Blocked(_))), "no main session yet");
+        let org = crate::orgs::DEFAULT_ORG;
+        assert!(matches!(store.talk_to_npc(me, org, npc.id, "hello").await, Err(TalkError::Blocked(_))), "no main session yet");
         sqlx::query("INSERT INTO agent_sessions (agent_id, role, backend, model, working_dir, status) VALUES ($1, 'main', 'codex', 'gpt-5.5', '/tmp/mira', 'active')")
             .bind(main)
             .execute(&pool)
             .await?;
-        assert!(matches!(store.talk_to_npc(stranger, npc.id, "hello").await, Err(TalkError::NotFound)));
-        let talk = store.talk_to_npc(me, npc.id, "Any ships today?").await.map_err(|e| anyhow!("{e:?}"))?;
-        assert!(matches!(store.talk_to_npc(me, npc.id, "again").await, Err(TalkError::Busy)));
+        assert!(matches!(store.talk_to_npc(stranger, org, npc.id, "hello").await, Err(TalkError::NotFound)));
+        let talk = store.talk_to_npc(me, org, npc.id, "Any ships today?").await.map_err(|e| anyhow!("{e:?}"))?;
+        assert!(matches!(store.talk_to_npc(me, org, npc.id, "again").await, Err(TalkError::Busy)));
         let session = store.get_session(talk.session_id).await?.expect("aside session");
         assert_eq!((session.role.as_str(), session.backend.as_str(), session.model.as_str()), ("aside", "claude", "sonnet"));
         assert!(crate::world::toolless_aside(session.asked_by.as_ref()));
@@ -1003,13 +1013,13 @@ mod tests {
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0]["reply"], "Three trawlers, lad.");
         assert_eq!(replies[0]["owner_user_id"], json!(me));
-        let history = store.npc_history(me, npc.id).await?;
+        let history = store.npc_history(me, org, npc.id).await?;
         assert_eq!(history.last().and_then(|l| l.reply.as_deref()), Some("Three trawlers, lad."));
 
         let (challenge, _) = store
             .create_challenge(me, crate::orgs::DEFAULT_ORG, Some(main), &json!({ "title": "Mooring knots", "type": "puzzle", "prompt": "Which knot?", "skill": "logic", "rubric": "bowline" }), Some(docks.id))
             .await?;
-        let attempt = store.submit_attempt(me, challenge.id, "A bowline").await.map_err(|e| anyhow!("{e:?}"))?;
+        let attempt = store.submit_attempt(me, org, challenge.id, "A bowline").await.map_err(|e| anyhow!("{e:?}"))?;
         assert_eq!(attempt.status, "pending");
         let grading = store.get_session(attempt.session_id.expect("grading session")).await?.unwrap();
         let grade_prompt: String = sqlx::query_scalar("SELECT prompt FROM session_runs WHERE session_id = $1").bind(grading.id).fetch_one(&pool).await?;
@@ -1019,7 +1029,7 @@ mod tests {
         assert_eq!((done.status.as_str(), done.score, done.xp_awarded), ("passed", Some(95), 40));
 
         sqlx::query("UPDATE agent_profiles SET paused_reason = 'Daily budget of $1.00 reached' WHERE id = $1").bind(main).execute(&pool).await?;
-        assert!(matches!(store.talk_to_npc(me, npc.id, "hi").await, Err(TalkError::Blocked(_))));
+        assert!(matches!(store.talk_to_npc(me, org, npc.id, "hi").await, Err(TalkError::Blocked(_))));
         Ok(())
     }
 
@@ -1057,8 +1067,9 @@ mod tests {
             })
             .await?;
         assert_eq!(staffed_by(&npc), Some(smith));
-        assert!(matches!(store.talk_to_npc(other, npc.id, "hi").await, Err(TalkError::NotFound)));
-        let talk = store.talk_to_npc(me, npc.id, "Fix the login bug").await.map_err(|e| anyhow!("{e:?}"))?;
+        let org = crate::orgs::DEFAULT_ORG;
+        assert!(matches!(store.talk_to_npc(other, org, npc.id, "hi").await, Err(TalkError::NotFound)));
+        let talk = store.talk_to_npc(me, org, npc.id, "Fix the login bug").await.map_err(|e| anyhow!("{e:?}"))?;
         assert_eq!((talk.agent_id, talk.run_id), (Some(smith), None));
 
         let (author, meta): (Option<Uuid>, Value) = sqlx::query_as("SELECT author_user_id, meta FROM agent_messages WHERE id = $1").bind(talk.session_id).fetch_one(&pool).await?;
@@ -1070,24 +1081,24 @@ mod tests {
         let asides: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_sessions WHERE agent_id = $1").bind(smith).fetch_one(&pool).await?;
         assert_eq!(asides, 0, "a staffed character never runs a lean aside");
 
-        let waiting = store.npc_history(me, npc.id).await?;
+        let waiting = store.npc_history(me, org, npc.id).await?;
         assert_eq!((waiting.len(), waiting[0].status.as_str(), waiting[0].reply.as_deref()), (1, "active", None));
         sqlx::query("INSERT INTO agent_messages (agent_id, author_kind, author_agent_id, body, created_at) VALUES ($1, 'agent', $1, 'On it, starting a quest.', NOW() + interval '1 second')")
             .bind(smith)
             .execute(&pool)
             .await?;
-        let answered = store.npc_history(me, npc.id).await?;
+        let answered = store.npc_history(me, org, npc.id).await?;
         assert_eq!((answered[0].status.as_str(), answered[0].reply.as_deref()), ("completed", Some("On it, starting a quest.")));
-        assert!(store.npc_history(other, npc.id).await?.is_empty());
+        assert!(store.npc_history(other, org, npc.id).await?.is_empty());
 
         sqlx::query("UPDATE agent_profiles SET paused_reason = 'Model key rejected: X' WHERE id = $1").bind(smith).execute(&pool).await?;
-        match store.talk_to_npc(me, npc.id, "hello?").await {
+        match store.talk_to_npc(me, org, npc.id, "hello?").await {
             Err(TalkError::Blocked(m)) => assert!(m.contains("Smith")),
             other => panic!("expected blocked, got {other:?}"),
         }
         crate::orgs::join_default_for_tests(&pool, other, None).await?;
         sqlx::query("UPDATE agent_profiles SET paused_reason = NULL, owner_user_id = $2 WHERE id = $1").bind(smith).bind(other).execute(&pool).await?;
-        assert!(matches!(store.talk_to_npc(me, npc.id, "hello?").await, Err(TalkError::Blocked(_))), "a transferred agent no longer staffs my character");
+        assert!(matches!(store.talk_to_npc(me, org, npc.id, "hello?").await, Err(TalkError::Blocked(_))), "a transferred agent no longer staffs my character");
         Ok(())
     }
 

@@ -1,3 +1,4 @@
+import { orgStorageKey } from "./org-storage.ts";
 export const COMPANION_KINDS = ["main", "view", "report", "quest", "browser", "terminal", "patch", "agent", "channel", "thread", "agentbrowser", "web", "session", "room"] as const;
 
 export const VIEW_IDS = ["home", "chat", "lists", "pages", "workspaces", "quests", "agents", "people", "admin", "settings", "quick", "workshop", "academy", "schedules", "usage", "feeds", "history", "changelog", "marketplace"] as const;
@@ -5,6 +6,17 @@ export const VIEW_IDS = ["home", "chat", "lists", "pages", "workspaces", "quests
 export type ViewId = (typeof VIEW_IDS)[number];
 
 export type CompanionKind = (typeof COMPANION_KINDS)[number];
+export const ORG_SCOPED_TAB_KINDS: Partial<Record<CompanionKind, true>> = {
+  agent: true,
+  channel: true,
+  report: true,
+  quest: true,
+  thread: true,
+  session: true,
+  room: true,
+  patch: true,
+  agentbrowser: true,
+};
 
 export interface CompanionTab {
   key: string;
@@ -103,8 +115,14 @@ function pane(region: DockRegion, tabs: CompanionTab[] = [], active: string = CH
 
 export const EMPTY_COMPANION: Companion = { panes: [pane("right"), pane("center", [MAIN], MAIN_TAB)], focus: 1, open: false };
 
-export function companionKey(userId: string | null): string {
-  return `world.companion.${userId ?? "anon"}`;
+export function companionKey(userId: string | null, orgId?: string | null): string {
+  return orgStorageKey("world.companion", userId, orgId);
+}
+
+export function closeOrgScopedTabs(state: Companion): Companion {
+  return allTabs(state)
+    .filter((tab) => Boolean(ORG_SCOPED_TAB_KINDS[tab.kind]))
+    .reduce((next, tab) => closeTab(next, tab.key), state);
 }
 
 export function tabKey(kind: CompanionKind, id: string | null, target?: string | null): string {
@@ -728,8 +746,8 @@ export interface SavedSplit {
 
 export const MAX_SAVED_SPLITS = 6;
 
-export function splitsKey(userId: string | null): string {
-  return `world.splits.${userId ?? "anon"}`;
+export function splitsKey(userId: string | null, orgId?: string | null): string {
+  return orgStorageKey("world.splits", userId, orgId);
 }
 
 export function snapshotSplit(state: Companion, id: string): SavedSplit | null {

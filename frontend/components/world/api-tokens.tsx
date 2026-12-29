@@ -156,7 +156,7 @@ export function ApiTokensSection({ canWrite }: { canWrite: boolean }) {
           </SettingsCard>
         )}
       </SettingsGroup>
-      <SettingsGroup title="Connect" description={`Any MCP client works over streamable HTTP at ${url} with the same header.`}>
+      <SettingsGroup title="Connect" description={`Connect any MCP client via streamable HTTP`}>
         <div className="flex items-start gap-2 rounded-xl border-2 border-w-line bg-w-card/70 p-2">
           <code className="min-w-0 flex-1 whitespace-pre-wrap break-all px-2 py-1.5 font-mono text-w-xs leading-relaxed text-w-text">{snippet}</code>
           <CopyButton text={snippet} label="Copy connect command" />

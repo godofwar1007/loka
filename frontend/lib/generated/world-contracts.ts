@@ -381,6 +381,7 @@ export interface TodoProposal {
 export interface Todo {
   id: string;
   owner_user_id: string;
+  org_id: string;
   text: string;
   priority: number;
   position: number | null;

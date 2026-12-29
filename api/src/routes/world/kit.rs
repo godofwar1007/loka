@@ -15,6 +15,13 @@ pub struct InstallMcp {
     agent_id: Option<Uuid>,
 }
 
+async fn verify_manageable_agent(state: &AppState, viewer: &Viewer, agent_id: Uuid) -> Result<(), StatusCode> {
+    let agent = state.world.get_agent(agent_id).await.map_err(internal)?.ok_or(StatusCode::NOT_FOUND)?;
+    if !loka_shared::access::can_manage(viewer, &agent) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
+}
 pub async fn install_mcp_server(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
@@ -25,6 +32,9 @@ pub async fn install_mcp_server(
     if name.is_empty() || name == "world" || loka_shared::environment::validate_mcp_transport(&body.definition).is_err() {
         return Err(StatusCode::BAD_REQUEST);
     }
+    if let Some(agent_id) = body.agent_id {
+        verify_manageable_agent(&state, &viewer, agent_id).await?;
+    }
     let secret_names = secret_reference_names(&body.definition).map_err(|_| StatusCode::BAD_REQUEST)?;
     if !secret_names.is_empty() {
         if body.global.unwrap_or(false) {
@@ -32,7 +42,7 @@ pub async fn install_mcp_server(
         }
         let agent_id = body.agent_id.ok_or(StatusCode::BAD_REQUEST)?;
         let agent = load(&state, agent_id).await?;
-        if agent.owner_user_id != Some(user.0) {
+        if agent.owner_user_id != Some(user.0) || agent.org_id != viewer.org {
             return Err(StatusCode::BAD_REQUEST);
         }
         let granted = state
@@ -100,6 +110,9 @@ pub async fn install_skill(
     let name = name.trim();
     if name.is_empty() || text.trim().is_empty() {
         return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some(agent_id) = body.agent_id {
+        verify_manageable_agent(&state, &viewer, agent_id).await?;
     }
     let description = body.description.or(front_desc).unwrap_or_default();
     let scope = if body.global.unwrap_or(false) { "global" } else { "agent" };
@@ -233,6 +246,9 @@ pub async fn install_kit_catalog_item(
         return Err(StatusCode::NOT_FOUND);
     }
     let body = body.map(|Json(b)| b).unwrap_or_default();
+    if let Some(agent_id) = body.agent_id {
+        verify_manageable_agent(&state, &viewer, agent_id).await?;
+    }
     let res = state
         .world
         .install_catalog_item(user.0, viewer.org, role == Role::Admin, &slug, body.agent_id, body.global.unwrap_or(false), true)

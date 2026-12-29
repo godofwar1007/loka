@@ -226,9 +226,12 @@ test("proxy.ts skips API and webhook routes", () => {
   for (const skipped of ["/api/world/me", "/api/auth/session", "/webhooks/github"]) {
     assert.ok(!re.test(skipped), `proxy.ts matcher must exclude ${skipped}`);
   }
-  for (const matched of ["/world", "/login", "/docs"]) {
+  for (const matched of ["/app", "/world", "/login", "/docs"]) {
     assert.ok(re.test(matched), `proxy.ts matcher should include ${matched}`);
   }
+  const nextConfig = readRepoText(join(repo, "frontend/next.config.mjs"));
+  assert.match(nextConfig, /source:\s*['"]\/world['"]\s*,\s*destination:\s*['"]\/app['"]\s*,\s*permanent:\s*true/);
+  assert.match(nextConfig, /source:\s*['"]\/world\/:path\+['"]\s*,\s*destination:\s*['"]\/app\/:path\+['"]\s*,\s*permanent:\s*true/);
 });
 
 test("CLAUDE.md references resolve to real files", () => {

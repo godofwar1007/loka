@@ -1296,6 +1296,7 @@ impl WorldStore {
         let (effective_seq, org_id, mut cleared_ids) = mark_conversation_read_in(
             &mut tx,
             req.viewer,
+            None,
             ConversationScope::Agent,
             req.agent_id,
             req.up_to_seq,

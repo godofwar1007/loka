@@ -524,8 +524,8 @@ async fn boot(app: &AppHandle) {
         Ok(()) => {
             stack.ready();
             let next = match pending_kit().lock().ok().and_then(|mut kit| kit.take()) {
-                Some(kit) => format!("/world?kit={}", url::form_urlencoded::byte_serialize(kit.as_bytes()).collect::<String>()),
-                None => "/world".to_string(),
+                Some(kit) => format!("/app?kit={}", url::form_urlencoded::byte_serialize(kit.as_bytes()).collect::<String>()),
+                None => "/app".to_string(),
             };
             let next = url::form_urlencoded::byte_serialize(next.as_bytes()).collect::<String>();
             if let (Some(window), Ok(target)) = (app.get_webview_window("main"), Url::parse(&stack.login_url(&next))) {
@@ -1859,7 +1859,7 @@ fn open_kit_link(app: &AppHandle, url: &Url) -> Result<(), String> {
         .get_webview_window("main")
         .ok_or_else(|| "Loka window is unavailable.".to_string())?;
     let current = window.url().map_err(display_error)?;
-    if trusted_world_url(&current) && current.path().starts_with("/world") {
+    if trusted_world_url(&current) && (matches!(current.path(), "/app" | "/world") || current.path().starts_with("/app/") || current.path().starts_with("/world/")) {
         let encoded = serde_json::to_string(&kit).map_err(display_error)?;
         window
             .eval(format!(

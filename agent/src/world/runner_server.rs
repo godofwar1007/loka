@@ -5422,8 +5422,8 @@ mod tests {
         .execute(pool)
         .await?;
         harness.store.record_published_head(task, "https://github.com/Acme/Shop/pull/7", head).await?;
-        let rule = harness.store.create_rule(Some(owner), None, "allow", "Merge reviewed PRs in Acme/Shop").await?;
-        harness.store.set_rule_repos(rule.id, owner, None, &["Acme/Shop".to_string()]).await?.expect("allow rule");
+        let rule = harness.store.create_rule(Some(owner), Some(loka_shared::orgs::DEFAULT_ORG), "allow", "Merge reviewed PRs in Acme/Shop").await?;
+        harness.store.set_rule_repos(rule.id, owner, loka_shared::orgs::DEFAULT_ORG, false, &["Acme/Shop".to_string()]).await?.expect("allow rule");
         let spec = ActionSpec { kind: ActionKind::Merge, repo: "Acme/Shop".into(), number: 7, sha: head.into(), check: None, quiet_on_success: false };
         let action = harness
             .store
@@ -5541,8 +5541,8 @@ mod tests {
             .await?;
         }
         harness.store.record_published_head(task, "https://github.com/Acme/Shop/pull/7", head).await?;
-        let rule = harness.store.create_rule(Some(owner), None, "allow", "Merge reviewed PRs in Acme/Shop").await?;
-        harness.store.set_rule_repos(rule.id, owner, None, &["Acme/Shop".to_string()]).await?.expect("allow rule");
+        let rule = harness.store.create_rule(Some(owner), Some(loka_shared::orgs::DEFAULT_ORG), "allow", "Merge reviewed PRs in Acme/Shop").await?;
+        harness.store.set_rule_repos(rule.id, owner, loka_shared::orgs::DEFAULT_ORG, false, &["Acme/Shop".to_string()]).await?.expect("allow rule");
 
         let spec = ActionSpec { kind: ActionKind::Merge, repo: "Acme/Shop".into(), number: 7, sha: head.into(), check: None, quiet_on_success: false };
         let action = harness
@@ -8174,8 +8174,8 @@ mod tests {
         .bind(owner)
         .fetch_one(pool)
         .await?;
-        let rule = store.create_rule(Some(owner), None, "talk", &format!("Sign every reply {tag}.")).await?;
-        store.set_rule_targets(rule.id, owner, None, Some(&[agent_id]), None).await?;
+        let rule = store.create_rule(Some(owner), Some(loka_shared::orgs::DEFAULT_ORG), "talk", &format!("Sign every reply {tag}.")).await?;
+        store.set_rule_targets(rule.id, owner, loka_shared::orgs::DEFAULT_ORG, false, Some(&[agent_id]), None).await?;
         let runner: Uuid = sqlx::query_scalar(
             "INSERT INTO world_runners (owner_user_id, name, platform, token_hash) VALUES ($1, $2, 'macos', sha256(convert_to($2, 'UTF8'))) RETURNING id",
         )
@@ -8296,7 +8296,7 @@ mod tests {
         assert!(resumed.fresh_instructions.as_deref().is_some_and(|text| text.contains(&rule_text)), "kept for a runner that must start fresh");
         assert_eq!(resumed.context_sent.hash(SKILLS_BLOCK), stored.hash(SKILLS_BLOCK), "the runner learns which catalog it already sent");
 
-        store.update_rule(rule.id, owner, None, None, Some(&format!("Sign every reply {tag} with a wave.")), None).await?;
+        store.update_rule(rule.id, owner, loka_shared::orgs::DEFAULT_ORG, false, None, Some(&format!("Sign every reply {tag} with a wave.")), None).await?;
         let changed = turn(first_main.id).await?;
         assert!(changed.prompt.contains("[instructions updated]") && changed.prompt.contains("with a wave"), "{}", changed.prompt);
 
@@ -8602,13 +8602,13 @@ mod tests {
             std::env::set_var("WORLD_SECRETS_KEY", base64::Engine::encode(&super::STANDARD, [7u8; 32]));
             loka_shared::environment::initialize();
         }
-        harness.store.save_environment(owner, "SHARED_WAIT_KEY", "shared-ok").await?;
-        harness.store.set_environment_agents(owner, "SHARED_WAIT_KEY", &[parent_id, child_id]).await?;
-        harness.store.save_environment(owner, "RESTRICTED_WAIT_KEY", "top-secret-value").await?;
-        harness.store.set_environment_agents(owner, "RESTRICTED_WAIT_KEY", &[child_id]).await?;
+        harness.store.save_environment(owner, loka_shared::orgs::DEFAULT_ORG, "SHARED_WAIT_KEY", "shared-ok").await?;
+        harness.store.set_environment_agents(owner, loka_shared::orgs::DEFAULT_ORG, "SHARED_WAIT_KEY", &[parent_id, child_id]).await?;
+        harness.store.save_environment(owner, loka_shared::orgs::DEFAULT_ORG, "RESTRICTED_WAIT_KEY", "top-secret-value").await?;
+        harness.store.set_environment_agents(owner, loka_shared::orgs::DEFAULT_ORG, "RESTRICTED_WAIT_KEY", &[child_id]).await?;
         harness
             .store
-            .add_command_rule(owner, Some(child_id), "deny", "rm", "owner")
+            .add_command_rule(owner, loka_shared::orgs::DEFAULT_ORG, Some(child_id), "deny", "rm", "owner")
             .await?
             .expect("add deny rule");
         let parent_task_id: Uuid = sqlx::query_scalar(

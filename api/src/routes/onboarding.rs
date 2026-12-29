@@ -143,7 +143,7 @@ pub async fn answer(state: &AppState, user: &UserId, agent_id: Uuid, text: &str)
             let clis = available_clis(state, user.0, &agent).await?;
             match ob::pick_cli(text, &clis) {
                 Some(cli) => {
-                    let (default, models) = models_for(state, user.0, &cli).await?;
+                    let (default, models) = models_for(state, user.0, agent.org_id.unwrap_or(loka_shared::orgs::DEFAULT_ORG), &cli).await?;
                     progress.cli = Some(cli.clone());
                     progress.step = Step::Model;
                     state.world.set_onboarding(user.0, &progress).await.map_err(internal)?;
@@ -162,7 +162,7 @@ pub async fn answer(state: &AppState, user: &UserId, agent_id: Uuid, text: &str)
         }
         Step::Model => {
             let cli = progress.cli.clone().unwrap_or_else(|| agent.cli.clone());
-            let (default, models) = models_for(state, user.0, &cli).await?;
+            let (default, models) = models_for(state, user.0, agent.org_id.unwrap_or(loka_shared::orgs::DEFAULT_ORG), &cli).await?;
             let Some(model) = ob::pick_model(text, &default, &models) else {
                 let body = "Which model? Pick one, or type its exact name.";
                 say(state, &agent, body, choices(ob::model_choices(&default, &models)), Step::Model).await?;
@@ -312,7 +312,7 @@ async fn settle_default_cli(state: &AppState, user: &UserId, agent: &WorldAgent)
     let Some(cli) = clis.first().filter(|_| !clis.contains(&agent.cli)) else {
         return Ok(());
     };
-    let (default, _) = models_for(state, user.0, cli).await?;
+    let (default, _) = models_for(state, user.0, agent.org_id.unwrap_or(loka_shared::orgs::DEFAULT_ORG), cli).await?;
     if default.is_empty() {
         return Ok(());
     }
@@ -566,8 +566,8 @@ fn or_list(items: &[String]) -> String {
     }
 }
 
-async fn backends(state: &AppState, user: Uuid) -> Result<serde_json::Map<String, Value>, StatusCode> {
-    Ok(crate::routes::config::resolved(state, user)
+async fn backends(state: &AppState, user: Uuid, org: Uuid) -> Result<serde_json::Map<String, Value>, StatusCode> {
+    Ok(crate::routes::config::resolved(state, user, org)
         .await?
         .get("backends")
         .and_then(Value::as_object)
@@ -584,7 +584,7 @@ async fn mac_tools(state: &AppState, user: Uuid, agent: &WorldAgent) -> Result<O
 }
 
 async fn available_clis(state: &AppState, user: Uuid, agent: &WorldAgent) -> Result<Vec<String>, StatusCode> {
-    let known = backends(state, user).await?;
+    let known = backends(state, user, agent.org_id.unwrap_or(loka_shared::orgs::DEFAULT_ORG)).await?;
     let runner = state.runners.agent_runner(user, agent.id).await.map_err(internal)?;
     let missing = |cli: &str| {
         runner
@@ -610,8 +610,8 @@ async fn available_clis(state: &AppState, user: Uuid, agent: &WorldAgent) -> Res
     Ok(clis)
 }
 
-async fn models_for(state: &AppState, user: Uuid, cli: &str) -> Result<(String, Vec<String>), StatusCode> {
-    let known = backends(state, user).await?;
+async fn models_for(state: &AppState, user: Uuid, org: Uuid, cli: &str) -> Result<(String, Vec<String>), StatusCode> {
+    let known = backends(state, user, org).await?;
     let entry = known.get(cli);
     let models: Vec<String> = entry
         .and_then(|e| e.get("models"))

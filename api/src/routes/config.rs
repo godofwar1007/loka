@@ -3,15 +3,17 @@ use serde_json::{json, Value};
 
 use crate::auth::UserId;
 use crate::AppState;
+use loka_shared::access::Viewer;
 
 pub async fn get(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
 ) -> Result<Json<Value>, StatusCode> {
-    resolved(&state, user.0).await.map(Json)
+    resolved(&state, user.0, viewer.org()).await.map(Json)
 }
 
-pub async fn resolved(state: &AppState, user: uuid::Uuid) -> Result<Value, StatusCode> {
+pub async fn resolved(state: &AppState, user: uuid::Uuid, org: uuid::Uuid) -> Result<Value, StatusCode> {
     let db = state.db.clone();
     let config = state.config.clone();
     let shared_workspace = state.db.is_shared_workspace();
@@ -24,13 +26,13 @@ pub async fn resolved(state: &AppState, user: uuid::Uuid) -> Result<Value, Statu
                 .filter(|s| !s.trim().is_empty())
         })
         .is_some();
-    let result = build_config_response(&db, &config, shared_workspace, webhook_url_configured)
+    let result = build_config_response(&db, org, &config, shared_workspace, webhook_url_configured)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let mut result = result;
     if let Some(fields) = result.as_object_mut() {
-        fields.insert("voiceRealtime".into(), Value::Bool(crate::routes::voice::fal_key_for(state, user).await.is_some()));
+        fields.insert("voiceRealtime".into(), Value::Bool(crate::routes::voice::fal_key_for(state, user, org).await.is_some()));
     }
     let runners = state.runners.list(user).await.unwrap_or_default();
     let discovered = runners.iter().map(|r| &r.capabilities).collect::<Vec<_>>();
@@ -46,7 +48,7 @@ pub async fn resolved(state: &AppState, user: uuid::Uuid) -> Result<Value, Statu
             backends.remove(loka_shared::backends::OPENCODE);
         }
     }
-    let providers = crate::routes::environment::provider_statuses(state, user)
+    let providers = crate::routes::environment::provider_statuses(state, user, org)
         .await
         .map(|list| {
             list.iter()
@@ -129,6 +131,7 @@ fn merge_discovered_models(backends: &mut serde_json::Map<String, Value>, capabi
 
 async fn build_config_response(
     db: &loka_shared::db::Database,
+    org: uuid::Uuid,
     config: &crate::ApiConfig,
     shared_workspace: bool,
     webhook_url_configured: bool,
@@ -147,7 +150,7 @@ async fn build_config_response(
         })
         .collect();
 
-    if let Ok(db_profiles) = db.get_all_repo_profiles().await {
+    if let Ok(db_profiles) = db.get_repo_profiles_in_org(org).await {
         for p in db_profiles {
             if seen.insert(p.repo.clone()) {
                 repos.push(json!({

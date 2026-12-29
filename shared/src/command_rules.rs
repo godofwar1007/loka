@@ -825,12 +825,13 @@ pub fn normalized(words: &[String]) -> String {
 }
 
 impl WorldStore {
-    pub async fn list_command_rules(&self, owner: Uuid) -> Result<Vec<CommandRule>> {
+    pub async fn list_command_rules(&self, owner: Uuid, org: Uuid) -> Result<Vec<CommandRule>> {
         Ok(sqlx::query_as::<_, CommandRule>(
             "SELECT id, agent_id, kind, rule, created_by, created_at FROM world_command_rules
-             WHERE owner_user_id = $1 ORDER BY agent_id NULLS FIRST, kind, rule",
+             WHERE owner_user_id = $1 AND org_id = $2 ORDER BY agent_id NULLS FIRST, kind, rule",
         )
         .bind(owner)
+        .bind(org)
         .fetch_all(self.pool())
         .await?)
     }
@@ -838,6 +839,7 @@ impl WorldStore {
     pub async fn add_command_rule(
         &self,
         owner: Uuid,
+        org: Uuid,
         agent_id: Option<Uuid>,
         kind: &str,
         rule: &str,
@@ -852,32 +854,39 @@ impl WorldStore {
         };
         let rule = normalized(&words);
         let mut tx = self.pool().begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('command_rules:' || $1::text))").bind(owner).execute(&mut *tx).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('command_rules:' || $1::text || ':' || $2::text))")
+            .bind(owner)
+            .bind(org)
+            .execute(&mut *tx)
+            .await?;
         if let Some(agent) = agent_id {
-            let mine: Option<i32> = sqlx::query_scalar("SELECT 1 FROM agent_profiles WHERE id = $1 AND owner_user_id = $2")
+            let mine: Option<i32> = sqlx::query_scalar("SELECT 1 FROM agent_profiles WHERE id = $1 AND owner_user_id = $2 AND org_id = $3")
                 .bind(agent)
                 .bind(owner)
+                .bind(org)
                 .fetch_optional(&mut *tx)
                 .await?;
             if mine.is_none() {
                 return Ok(Err(RuleError::NotYourAgent));
             }
         }
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM world_command_rules WHERE owner_user_id = $1")
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM world_command_rules WHERE owner_user_id = $1 AND org_id = $2")
             .bind(owner)
+            .bind(org)
             .fetch_one(&mut *tx)
             .await?;
         if count >= MAX_RULES_PER_OWNER {
             return Ok(Err(RuleError::TooMany));
         }
         let saved = sqlx::query_as::<_, CommandRule>(
-            "INSERT INTO world_command_rules (owner_user_id, agent_id, kind, rule, created_by)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (owner_user_id, COALESCE(agent_id, '00000000-0000-0000-0000-000000000000'::uuid), kind, rule)
+            "INSERT INTO world_command_rules (owner_user_id, org_id, agent_id, kind, rule, created_by)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (owner_user_id, org_id, COALESCE(agent_id, '00000000-0000-0000-0000-000000000000'::uuid), kind, rule)
              DO UPDATE SET created_by = world_command_rules.created_by
              RETURNING id, agent_id, kind, rule, created_by, created_at",
         )
         .bind(owner)
+        .bind(org)
         .bind(agent_id)
         .bind(kind)
         .bind(&rule)
@@ -885,20 +894,21 @@ impl WorldStore {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
-        self.notify_owner_runners(Some(owner), None).await;
+        self.notify_owner_runners(Some(owner), Some(org)).await;
         Ok(Ok(saved))
     }
 
-    pub async fn remove_command_rule(&self, owner: Uuid, id: Uuid) -> Result<bool> {
-        let deleted = sqlx::query("DELETE FROM world_command_rules WHERE owner_user_id = $1 AND id = $2")
+    pub async fn remove_command_rule(&self, owner: Uuid, org: Uuid, id: Uuid) -> Result<bool> {
+        let deleted = sqlx::query("DELETE FROM world_command_rules WHERE owner_user_id = $1 AND org_id = $2 AND id = $3")
             .bind(owner)
+            .bind(org)
             .bind(id)
             .execute(self.pool())
             .await?
             .rows_affected()
             > 0;
         if deleted {
-            self.notify_owner_runners(Some(owner), None).await;
+            self.notify_owner_runners(Some(owner), Some(org)).await;
         }
         Ok(deleted)
     }
@@ -906,7 +916,7 @@ impl WorldStore {
     pub async fn command_policy_for_agent(&self, agent_id: Uuid) -> Result<Policy> {
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT r.kind, r.rule FROM world_command_rules r
-             JOIN agent_profiles a ON a.id = $1 AND a.owner_user_id = r.owner_user_id
+             JOIN agent_profiles a ON a.id = $1 AND a.owner_user_id = r.owner_user_id AND a.org_id = r.org_id
              WHERE r.agent_id IS NULL OR r.agent_id = $1
              ORDER BY r.kind, r.rule",
         )
@@ -966,21 +976,23 @@ mod tests {
             agents.push(id);
         }
         let (mine, theirs) = (agents[0], agents[1]);
+        let org = crate::orgs::DEFAULT_ORG;
         assert!(store.command_policy_for_agent(mine).await?.is_empty());
-        assert_eq!(store.add_command_rule(owner, Some(theirs), "deny", "rm", "person").await?.unwrap_err(), RuleError::NotYourAgent);
-        assert!(matches!(store.add_command_rule(owner, None, "deny", "rm; ls", "person").await?, Err(RuleError::Invalid(_))));
-        assert!(matches!(store.add_command_rule(owner, None, "maybe", "rm", "person").await?, Err(RuleError::Invalid(_))));
-        let everyone = store.add_command_rule(owner, None, "deny", "git push", "person").await?.unwrap();
-        store.add_command_rule(owner, Some(mine), "allow", "npm test", "agent:main").await?.unwrap();
-        store.add_command_rule(owner, Some(mine), "allow", "npm   test *", "person").await?.unwrap();
+        assert_eq!(store.add_command_rule(owner, org, Some(theirs), "deny", "rm", "person").await?.unwrap_err(), RuleError::NotYourAgent);
+        assert!(matches!(store.add_command_rule(owner, org, None, "deny", "rm; ls", "person").await?, Err(RuleError::Invalid(_))));
+        assert!(matches!(store.add_command_rule(owner, org, None, "maybe", "rm", "person").await?, Err(RuleError::Invalid(_))));
+        let everyone = store.add_command_rule(owner, org, None, "deny", "git push", "person").await?.unwrap();
+        store.add_command_rule(owner, org, Some(mine), "allow", "npm test", "agent:main").await?.unwrap();
+        store.add_command_rule(owner, org, Some(mine), "allow", "npm   test *", "person").await?.unwrap();
         let policy = store.command_policy_for_agent(mine).await?;
         assert_eq!(policy.deny, vec![vec!["git".to_string(), "push".to_string()]]);
         assert_eq!(policy.allow, vec![vec!["npm".to_string(), "test".to_string()]]);
         assert!(store.command_policy_for_agent(theirs).await?.is_empty());
-        assert!(!store.remove_command_rule(other, everyone.id).await?);
-        assert!(store.remove_command_rule(owner, everyone.id).await?);
-        let forged = sqlx::query("INSERT INTO world_command_rules (owner_user_id, agent_id, kind, rule) VALUES ($1, $2, 'allow', 'ls')")
+        assert!(!store.remove_command_rule(other, org, everyone.id).await?);
+        assert!(store.remove_command_rule(owner, org, everyone.id).await?);
+        let forged = sqlx::query("INSERT INTO world_command_rules (owner_user_id, org_id, agent_id, kind, rule) VALUES ($1, $2, $3, 'allow', 'ls')")
             .bind(owner)
+            .bind(org)
             .bind(theirs)
             .execute(&pool)
             .await;

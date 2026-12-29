@@ -820,8 +820,9 @@ fn spec_matches_installed_mcp(spec: &CatalogSpec, server_name: &str, definition:
 impl WorldStore {
     async fn configured_key_names(&self, user_id: Option<Uuid>, org_id: Option<Uuid>) -> Result<BTreeSet<String>> {
         let mut names = BTreeSet::new();
+        let org = org_id.unwrap_or(crate::orgs::DEFAULT_ORG);
         if let Some(uid) = user_id {
-            for entry in self.list_environment(uid).await? {
+            for entry in self.list_environment(uid, org).await? {
                 names.insert(entry.name);
             }
         }
@@ -1112,13 +1113,14 @@ impl WorldStore {
                         .cloned()
                         .collect();
                     if !ungranted.is_empty() && auto_grant_own_keys {
-                        let own_entries = self.list_environment(user_id).await?;
+                        let agent_org = agent.org_id.unwrap_or(crate::orgs::DEFAULT_ORG);
+                        let own_entries = self.list_environment(user_id, agent_org).await?;
                         for key_name in &ungranted {
                             if let Some(entry) = own_entries.iter().find(|e| e.name == *key_name) {
                                 let mut ids = entry.agent_ids.clone();
                                 if !ids.contains(&aid) {
                                     ids.push(aid);
-                                    self.set_environment_agents(user_id, key_name, &ids).await?;
+                                    self.set_environment_agents(user_id, agent_org, key_name, &ids).await?;
                                 }
                                 granted.insert(key_name.clone());
                             }

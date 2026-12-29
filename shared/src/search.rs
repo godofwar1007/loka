@@ -507,15 +507,15 @@ impl WorldStore {
 
         let todos = sqlx::query_as::<_, TodoHit>(
             "SELECT id, text, status, priority, added_at FROM world_todos
-             WHERE owner_user_id = $1 AND text ILIKE $2
+             WHERE owner_user_id = $1 AND org_id = $4 AND text ILIKE $2
              ORDER BY (status = 'open') DESC, added_at DESC
              LIMIT $3",
         )
         .bind(user)
         .bind(&pattern)
         .bind(limit)
+        .bind(org)
         .fetch_all(pool);
-
         let lists = sqlx::query_as::<_, ListHit>(
             "SELECT i.id, i.kind, i.name, i.status, i.updated_at FROM world_items i
              LEFT JOIN world_regions r ON r.id = i.region_id
@@ -648,7 +648,7 @@ impl WorldStore {
                 sqlx::query_as::<_, RuleHit>(
                     "SELECT id, scope, left(body, 2000) AS body, enabled, user_id IS NULL AS global
                      FROM world_rules
-                    WHERE ((user_id IS NULL AND org_id = $4) OR (user_id = $1 AND (org_id IS NULL OR org_id = $4)))
+                   WHERE org_id = $4 AND (user_id IS NULL OR user_id = $1)
                       AND (body ILIKE $2 OR domain ILIKE $2)
                     ORDER BY position, created_at
                     LIMIT $3",

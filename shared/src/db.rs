@@ -246,6 +246,36 @@ impl Database {
         Ok(tasks)
     }
 
+    pub async fn list_tasks_for_user_in_org(&self, user_id: Uuid, org_id: Uuid) -> Result<Vec<AgentTask>> {
+        if self.shared_workspace {
+            let tasks = sqlx::query_as::<_, AgentTask>(
+                r#"SELECT * FROM agent_tasks
+                   WHERE org_id = $1
+                   AND source IS DISTINCT FROM 'chat'
+                   ORDER BY
+                     CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 END,
+                     created_at ASC"#,
+            )
+            .bind(org_id)
+            .fetch_all(&self.pool)
+            .await?;
+            return Ok(tasks);
+        }
+        let tasks = sqlx::query_as::<_, AgentTask>(
+            r#"SELECT * FROM agent_tasks
+               WHERE user_id = $1 AND org_id = $2
+               AND source IS DISTINCT FROM 'chat'
+               ORDER BY
+                 CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 END,
+                 created_at ASC"#,
+        )
+        .bind(user_id)
+        .bind(org_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(tasks)
+    }
+
     pub async fn list_chats_for_user(&self, user_id: Uuid) -> Result<Vec<AgentTask>> {
         if self.shared_workspace {
             let tasks = sqlx::query_as::<_, AgentTask>(
@@ -1507,6 +1537,31 @@ impl Database {
         Ok(profiles)
     }
 
+    pub async fn get_repo_profiles_in_org(&self, org_id: Uuid) -> Result<Vec<RepoProfile>> {
+        let profiles = sqlx::query_as::<_, RepoProfile>(
+            "SELECT * FROM repo_profiles WHERE org_id = $1 ORDER BY repo ASC",
+        )
+        .bind(org_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(profiles)
+    }
+
+    pub async fn get_repo_profile_in_org(
+        &self,
+        id: Uuid,
+        org_id: Uuid,
+    ) -> Result<Option<RepoProfile>> {
+        let profile = sqlx::query_as::<_, RepoProfile>(
+            "SELECT * FROM repo_profiles WHERE id = $1 AND org_id = $2",
+        )
+        .bind(id)
+        .bind(org_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(profile)
+    }
+
     pub async fn get_ready_repo_profiles(&self) -> Result<Vec<RepoProfile>> {
         let profiles = sqlx::query_as::<_, RepoProfile>(
             "SELECT * FROM repo_profiles WHERE status = 'ready' ORDER BY repo ASC",
@@ -1519,13 +1574,14 @@ impl Database {
     pub async fn upsert_repo_profile(
         &self,
         user_id: Uuid,
+        org_id: Uuid,
         repo: &str,
         branch: &str,
     ) -> Result<RepoProfile> {
         let profile = sqlx::query_as::<_, RepoProfile>(
-            r#"INSERT INTO repo_profiles (user_id, repo, branch, status)
-               VALUES ($1, $2, $3, 'pending')
-               ON CONFLICT (repo) DO UPDATE SET
+            r#"INSERT INTO repo_profiles (user_id, org_id, repo, branch, status)
+               VALUES ($1, $2, $3, $4, 'pending')
+               ON CONFLICT (user_id, org_id, repo) DO UPDATE SET
                  branch = EXCLUDED.branch,
                  status = CASE
                    WHEN repo_profiles.status IN ('ready', 'stale', 'failed') THEN 'pending'
@@ -1534,6 +1590,7 @@ impl Database {
                RETURNING *"#,
         )
         .bind(user_id)
+        .bind(org_id)
         .bind(repo)
         .bind(branch)
         .fetch_one(&self.pool)
@@ -1974,6 +2031,16 @@ impl Database {
         let rows = sqlx::query_as::<_, AgentProfile>(
             "SELECT * FROM agent_profiles ORDER BY is_default DESC, name ASC",
         )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn list_agent_profiles_in_org(&self, org_id: Uuid) -> Result<Vec<AgentProfile>> {
+        let rows = sqlx::query_as::<_, AgentProfile>(
+            "SELECT * FROM agent_profiles WHERE org_id = $1 ORDER BY is_default DESC, name ASC",
+        )
+        .bind(org_id)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)

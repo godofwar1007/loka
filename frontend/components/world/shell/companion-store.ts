@@ -13,6 +13,7 @@ import {
   centerTabsCount,
   closeTab,
   companionForStorage,
+  closeOrgScopedTabs,
   companionKey,
   cycleTab,
   EMPTY_COMPANION,
@@ -125,8 +126,9 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
     onClearViewFlag: deps.onClearViewFlag,
   };
 
-  const companionStore = companionKey(me?.id ?? null);
-  const viewStore = viewTabsKey(me?.id ?? null);
+  const companionStore = companionKey(me?.id ?? null, me?.org?.id ?? null);
+  const viewStore = viewTabsKey(me?.id ?? null, me?.org?.id ?? null);
+  const anonStore = !me?.id;
   const [renamingGroup, setRenamingGroup] = useState<number | null>(null);
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const [centerHosted, setCenterHosted] = useState(false);
@@ -192,7 +194,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
   }, []);
 
   const [savedSplits, setSavedSplits] = useState<SavedSplit[]>([]);
-  const splitsStore = splitsKey(initialMe?.id ?? null);
+  const splitsStore = splitsKey(me?.id ?? initialMe?.id ?? null, me?.org?.id ?? initialMe?.org?.id ?? null);
   useEffect(() => {
     try {
       setSavedSplits(readSavedSplits(window.localStorage.getItem(splitsStore)));
@@ -338,8 +340,17 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
     };
   }, [tabScrollSig, restoreSettled]);
   const hydratedStoreRef = useRef<string | null>(null);
+  const hydratedScopeRef = useRef<string | null>(null);
   const lastPersistedRef = useRef<Companion | null>(null);
   useEffect(() => {
+    const switchingStore = hydratedStoreRef.current !== null && hydratedStoreRef.current !== companionStore;
+    if (switchingStore) {
+      resumed.current = false;
+      closedTabs.current = [];
+      setLiveTitles({});
+      setWebStarts({});
+      setPatchPresentations({});
+    }
     try {
       let loaded = readCompanion(window.localStorage.getItem(companionStore));
       const legacy = readViewTabs(window.localStorage.getItem(viewStore));
@@ -360,28 +371,30 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
           if (tab && paneOf(loaded, tab.key) < 0) loaded = openTab(loaded, tab, target);
         }
         loaded = rehomeHiddenMain(loaded);
-        if (!companionStore.endsWith(".anon")) {
+        if (!anonStore) {
           window.localStorage.setItem(companionStore, JSON.stringify(companionForStorage(loaded)));
           window.localStorage.removeItem(viewStore);
         }
       }
       hydratedStoreRef.current = companionStore;
+      hydratedScopeRef.current = activeScope;
       lastPersistedRef.current = loaded;
       setCompanionState(loaded);
-      if (!resumed.current && !companionStore.endsWith(".anon")) {
+      if (!resumed.current && !anonStore) {
         resumed.current = true;
         if (window.matchMedia("(min-width: 768px)").matches && centerTabsCount(loaded) > 0) setCenterHosted(true);
         else resumeMain.current = true;
       }
     } catch {
       hydratedStoreRef.current = companionStore;
+      hydratedScopeRef.current = activeScope;
       lastPersistedRef.current = EMPTY_COMPANION;
       setCompanionState(EMPTY_COMPANION);
     }
-  }, [companionStore, viewStore]);
+  }, [companionStore, viewStore, anonStore, activeScope]);
 
   useEffect(() => {
-    if (hydratedStoreRef.current !== companionStore || companionStore.endsWith(".anon")) return;
+    if (hydratedStoreRef.current !== companionStore || anonStore) return;
     if (lastPersistedRef.current === companion) return;
     const persist = () => {
       if (lastPersistedRef.current === companion) return;
@@ -399,7 +412,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
       window.removeEventListener("blur", persist);
       persist();
     };
-  }, [companion, companionStore]);
+  }, [companion, companionStore, anonStore]);
 
   const changeCompanion = useCallback(
     (change: (current: Companion) => Companion) => setCompanionState(change),
@@ -438,8 +451,21 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
       return entries.length === Object.keys(current).length ? current : Object.fromEntries(entries);
     });
   }, [activeScope, companion]);
+  const prevScopeRef = useRef<string | null>(activeScope);
   useEffect(() => {
+    const prev = prevScopeRef.current;
+    prevScopeRef.current = activeScope;
     setPatchPresentations({});
+    if (prev !== null && prev !== activeScope) {
+      closedTabs.current = [];
+      setLiveTitles({});
+      setWebStarts({});
+      callbacksRef.current.onCloseAllWindows();
+      if (hydratedScopeRef.current !== activeScope) {
+        changeCompanion(closeOrgScopedTabs);
+      }
+      return;
+    }
     changeCompanion((current) => current.panes.flatMap((pane) => pane.tabs).filter((tab) => tab.kind === "patch").reduce((next, tab) => closeTab(next, tab.key), current));
   }, [activeScope, changeCompanion]);
 

@@ -39,6 +39,7 @@ export interface Me {
   onboarding?: boolean;
   avatar?: string | null;
   progress?: UserProgress;
+  org?: { id: string; name: string; slug: string; icon?: string | null; role: "owner" | "admin" | "member" | "guest"; plan?: "free" | "pro" } | null;
 }
 
 export type BeforeBigWork = "ask_when_unclear" | "just_build" | "always_show_plan";

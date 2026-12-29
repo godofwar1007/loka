@@ -1334,8 +1334,8 @@ impl WorldStore {
 
     pub async fn park_question(&self, question_id: Uuid, user: Uuid, by: &str) -> Result<Option<(Uuid, Settled)>> {
         let mut tx = self.pool().begin().await?;
-        let Some(row) = sqlx::query_as::<_, (String, Option<String>, Option<String>, Option<Uuid>)>(
-            "SELECT q.body, q.decision_status, t.title, (q.meta->>'task_id')::uuid FROM agent_messages q
+        let Some(row) = sqlx::query_as::<_, (String, Option<String>, Option<String>, Option<Uuid>, Option<Uuid>)>(
+            "SELECT q.body, q.decision_status, t.title, (q.meta->>'task_id')::uuid, a.org_id FROM agent_messages q
              JOIN agent_profiles a ON a.id = q.agent_id AND a.owner_user_id = $2
              LEFT JOIN agent_tasks t ON t.id = world_uuid(q.meta->>'task_id')
              WHERE q.id = $1 AND q.kind = 'question' FOR UPDATE OF q",
@@ -1353,6 +1353,7 @@ impl WorldStore {
         let title = row.2.unwrap_or_else(|| "a quest".into());
         let new = crate::todos::NewTodo {
             owner_user_id: user,
+            org_id: row.4.unwrap_or(crate::orgs::DEFAULT_ORG),
             text: clip(&format!("Answer for \"{title}\": {}", row.0), 480),
             priority: None,
             added_by_agent: None,
@@ -2025,7 +2026,7 @@ mod db_tests {
         assert_eq!(f.store.settled_question(question).await.unwrap().unwrap().answer, "canvas_marks", "a repeated completion settles once");
         let note = f.store.quest_decisions_note(f.task).await.unwrap().unwrap();
         assert!(note.contains("canvas_marks"), "the report back lists what was decided");
-        let usage = f.store.usage_report(f.owner, Some(f.agent.id), 1).await.unwrap();
+        let usage = f.store.usage_report(f.owner, f.agent.org_id.unwrap_or(crate::orgs::DEFAULT_ORG), Some(f.agent.id), 1).await.unwrap();
         assert!(usage.rows.iter().any(|r| r.kind == "answer"), "world_usage counts answer turns on their own line");
     }
 
@@ -2403,7 +2404,7 @@ mod db_tests {
         let theirs = agent(&f.pool, &f.store, stranger, "off").await;
         assert_eq!(f.store.add_room_member(f.task, "agent", theirs.id, None, ("person", Some(f.owner))).await.unwrap_err().to_string(), crate::rooms::NOT_YOURS);
         assert_eq!(f.store.add_room_member(f.task, "person", stranger, None, ("person", Some(f.owner))).await.unwrap_err().to_string(), crate::rooms::NOT_TRUSTED);
-        sqlx::query("INSERT INTO world_trusted (owner_user_id, user_id) VALUES ($1, $2)").bind(f.owner).bind(stranger).execute(&f.pool).await.unwrap();
+        sqlx::query("INSERT INTO world_trusted (owner_user_id, org_id, user_id) VALUES ($1, $2, $3)").bind(f.owner).bind(crate::orgs::DEFAULT_ORG).bind(stranger).execute(&f.pool).await.unwrap();
         f.store.add_room_member(f.task, "person", stranger, None, ("person", Some(f.owner))).await.unwrap();
         assert!(f.store.is_room_person(f.task, stranger).await.unwrap());
         assert!(f.store.remove_room_member(f.task, "agent", f.agent.id).await.is_err(), "default members stay");
@@ -2439,7 +2440,7 @@ mod db_tests {
         use crate::access::Role;
         use crate::event_scope::private_from;
         let guest = user(&f.pool, "Tia").await;
-        sqlx::query("INSERT INTO world_trusted (owner_user_id, user_id) VALUES ($1, $2)").bind(f.owner).bind(guest).execute(&f.pool).await.unwrap();
+        sqlx::query("INSERT INTO world_trusted (owner_user_id, org_id, user_id) VALUES ($1, $2, $3)").bind(f.owner).bind(crate::orgs::DEFAULT_ORG).bind(guest).execute(&f.pool).await.unwrap();
         f.store.add_room_member(f.task, "person", guest, None, ("person", Some(f.owner))).await.unwrap();
         let room = f.room().await;
         let guest_viewer = f.viewer(guest, Role::Read);
@@ -2564,7 +2565,7 @@ mod db_tests {
         let creator = user(&f.pool, "Cora").await;
         sqlx::query("UPDATE agent_tasks SET user_id = $2 WHERE id = $1").bind(f.task).bind(creator).execute(&f.pool).await.unwrap();
         let invited = user(&f.pool, "Ivy").await;
-        sqlx::query("INSERT INTO world_trusted (owner_user_id, user_id) VALUES ($1, $2)").bind(f.owner).bind(invited).execute(&f.pool).await.unwrap();
+        sqlx::query("INSERT INTO world_trusted (owner_user_id, org_id, user_id) VALUES ($1, $2, $3)").bind(f.owner).bind(crate::orgs::DEFAULT_ORG).bind(invited).execute(&f.pool).await.unwrap();
         f.store.add_room_member(f.task, "person", invited, None, ("person", Some(f.owner))).await.unwrap();
         let room = f.room().await;
         let ask = |viewer: Viewer, text: &'static str| {
@@ -2709,7 +2710,7 @@ mod db_tests {
         let part_room = f.store.room_asking(parts[0]).await.unwrap().unwrap();
         assert_eq!((part_room.room, part_room.mode()), (f.task, Asking::Crew), "parts share the parent's room");
         let guest = user(&f.pool, "Tia").await;
-        sqlx::query("INSERT INTO world_trusted (owner_user_id, user_id) VALUES ($1, $2)").bind(f.owner).bind(guest).execute(&f.pool).await.unwrap();
+        sqlx::query("INSERT INTO world_trusted (owner_user_id, org_id, user_id) VALUES ($1, $2, $3)").bind(f.owner).bind(crate::orgs::DEFAULT_ORG).bind(guest).execute(&f.pool).await.unwrap();
         f.store.add_room_member(parts[1], "person", guest, None, ("person", Some(f.owner))).await.unwrap();
         assert!(f.store.is_room_person(f.task, guest).await.unwrap() && f.store.is_room_person(parts[0], guest).await.unwrap(), "a member of the crew room opens every part");
         let members = f.store.room_members(parts[0]).await.unwrap();

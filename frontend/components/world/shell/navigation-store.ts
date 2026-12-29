@@ -233,7 +233,7 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
   const [terminalPresence, moveTerminal] = useReducer(nextPresence, "closed");
   const terminalOpen = terminalPresence === "open";
   const terminalWindowed = terminalOpen;
-  const terminalHost = useTerminalHost(initialMe?.id ?? null);
+  const terminalHost = useTerminalHost(me?.id ?? initialMe?.id ?? null, me?.org?.id ?? initialMe?.org?.id ?? null);
   const {
     terminalCommand, setTerminalCommand, terminalRequest, setTerminalRequest,
     terminalTalk, setTerminalTalk, terminalQuote, terminalCloser,
@@ -250,7 +250,7 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
   const [browserUrl, setBrowserUrl] = useState<string | null>(null);
   const [browserShow, setBrowserShow] = useState<BrowserShow | null>(null);
   const showAgentBrowsersRef = useRef<(show: BrowserShow) => void>(() => {});
-  const { sideId, rememberSide, sideRef, chatLast, rememberChat, recentAgents } = useChatMemory(me?.id ?? null);
+  const { sideId, rememberSide, sideRef, chatLast, rememberChat, recentAgents, rememberRecentAgent } = useChatMemory(me?.id ?? null, me?.org?.id ?? null);
   const chatLastRef = useRef(chatLast);
   chatLastRef.current = chatLast;
   const terminalSplitRef = useRef<(side: Beside, then?: () => void) => boolean>(() => false);
@@ -308,11 +308,8 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
   data.talkingToRef.current = talkingTo;
   useEffect(() => {
     if (!talkingTo) return;
-    recentAgents.current = [talkingTo, ...recentAgents.current.filter((id) => id !== talkingTo)].slice(0, 6);
-    try {
-      localStorage.setItem("world.recentAgents", JSON.stringify(recentAgents.current));
-    } catch {}
-  }, [talkingTo]);
+    rememberRecentAgent(talkingTo);
+  }, [talkingTo, rememberRecentAgent]);
 
   const [windowSyncNonce, setWindowSyncNonce] = useState(0);
   const [pagesReport, setPagesReport] = useState<ReportTarget>({ id: null, loaded: true, collection: "reports" });
@@ -347,7 +344,7 @@ export function useWorldNavigation(deps: WorldNavigationDeps) {
   const [workspaceDetail, setWorkspaceDetail] = useState<ReportDetail | null>(null);
   const railDetail = workspaceDetail && workspaceDetail.report.id === boardId ? workspaceDetail : null;
   const inWorkspace = Boolean(boardId) && !railDetail?.report.practice;
-  const recent = useRecentAgentTabs(me?.id, agents, Boolean(me && rosterIdentity === scopeIdentity));
+  const recent = useRecentAgentTabs(me?.id, me?.org?.id ?? null, agents, Boolean(me && rosterIdentity === scopeIdentity));
 
   const focusedTeamRecord = worldLink?.kind === "team" && focusedTeam?.access === teamAccess.current && focusedTeam.team.id === worldLink.id ? focusedTeam.team : null;
   useEffect(() => {

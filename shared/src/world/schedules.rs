@@ -316,7 +316,7 @@ impl WorldStore {
         Ok(done.rows_affected() > 0)
     }
 
-    pub async fn owner_schedules(&self, owner: Uuid) -> Result<Vec<OwnedSchedule>> {
+    pub async fn owner_schedules(&self, owner: Uuid, org: Uuid) -> Result<Vec<OwnedSchedule>> {
         Ok(sqlx::query_as::<_, OwnedSchedule>(
             "SELECT a.name AS agent, a.slug AS agent_slug, s.id, s.agent_id, s.name, s.prompt, s.cron_expression, s.run_at,
                     s.next_run_at, s.enabled, s.kind, s.task_id, s.expires_at, s.action, s.on_event, s.fired, s.outcome, s.run_id,
@@ -325,10 +325,11 @@ impl WorldStore {
                     s.last_checked_at, s.last_signal_state, s.last_signal_at, s.last_signal_summary, s.checks_run, s.wakes_triggered,
                     s.target_session_id, s.wait_reason, s.wait_interval_secs, s.one_shot, s.wait_state, s.created_at
              FROM schedules s JOIN agent_profiles a ON a.id = s.agent_id
-             WHERE a.owner_user_id = $1 AND (s.expires_at IS NULL OR s.expires_at > NOW())
+             WHERE a.owner_user_id = $1 AND a.org_id = $2 AND (s.expires_at IS NULL OR s.expires_at > NOW())
              ORDER BY a.name, s.created_at",
         )
         .bind(owner)
+        .bind(org)
         .fetch_all(&self.pool)
         .await?)
     }

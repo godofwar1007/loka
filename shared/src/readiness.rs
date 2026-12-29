@@ -79,6 +79,10 @@ pub struct Signals {
 }
 
 pub async fn gather(pool: &PgPool, owner: Uuid) -> Result<Signals> {
+    gather_in(pool, owner, None).await
+}
+
+pub async fn gather_in(pool: &PgPool, owner: Uuid, org: Option<Uuid>) -> Result<Signals> {
     let runners = RunnerStore::new(pool.clone());
     let own = runners.list(owner).await?;
     let cloud_online = runners.cloud_online().await.unwrap_or(false);
@@ -89,13 +93,19 @@ pub async fn gather(pool: &PgPool, owner: Uuid) -> Result<Signals> {
     .fetch_one(pool)
     .await
     .unwrap_or(false);
-    let github_feed = sqlx::query_scalar::<_, bool>("SELECT github_feed FROM users WHERE id = $1")
+    let github_feed = match org {
+        Some(org) => sqlx::query_scalar::<_, bool>(
+            "SELECT github_feed FROM user_org_integrations WHERE user_id = $1 AND org_id = $2",
+        )
         .bind(owner)
+        .bind(org)
         .fetch_optional(pool)
         .await
         .ok()
         .flatten()
-        .unwrap_or(false);
+        .unwrap_or(false),
+        None => false,
+    };
     let opencode = crate::backends::opencode_enabled() || own.iter().any(|r| crate::backends::runner_offers_opencode(&r.capabilities));
     Ok(Signals {
         own,

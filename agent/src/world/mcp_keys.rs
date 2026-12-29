@@ -51,9 +51,10 @@ impl Server {
         ]
     }
 
-    async fn agent_names(&self, owner: Uuid) -> Result<BTreeMap<Uuid, String>> {
-        let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, name FROM agent_profiles WHERE owner_user_id = $1")
+    async fn agent_names(&self, owner: Uuid, org: Uuid) -> Result<BTreeMap<Uuid, String>> {
+        let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, name FROM agent_profiles WHERE owner_user_id = $1 AND org_id = $2")
             .bind(owner)
+            .bind(org)
             .fetch_all(self.store.pool())
             .await?;
         Ok(rows.into_iter().collect())
@@ -62,10 +63,11 @@ impl Server {
     pub(super) async fn key_call(&self, name: &str, args: &Value) -> Result<String> {
         self.require(powers::GOVERN)?;
         let owner = self.caller.owner_user_id.ok_or_else(|| anyhow!("you do not work for anyone"))?;
+        let org = self.caller.org_id.ok_or_else(|| anyhow!("agent has no organization"))?;
         let arg = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty());
         match name {
             "key_environments" => {
-                let variants = self.store.list_environment_variants(owner).await?;
+                let variants = self.store.list_environment_variants(owner, org).await?;
                 if variants.is_empty() {
                     return Ok("Your person has no key with more than one value. They can add one under Settings > Keys: open a key and add a value for another environment.".into());
                 }
@@ -77,8 +79,8 @@ impl Server {
                 for (key, environments) in &by_key {
                     out.push_str(&format!("- {key}: default, {}\n", environments.join(", ")));
                 }
-                let names = self.agent_names(owner).await?;
-                let choices = self.store.list_environment_choices(owner).await?;
+                let names = self.agent_names(owner, org).await?;
+                let choices = self.store.list_environment_choices(owner, org).await?;
                 if choices.is_empty() {
                     out.push_str("Every agent uses the default values.");
                 } else {
@@ -103,7 +105,7 @@ impl Server {
                 let hours = args.get("hours").and_then(Value::as_i64);
                 self.require_owner_asked().await?;
                 let by = format!("agent:{}", self.caller.name);
-                match self.store.choose_environment(owner, agent.id, arg("key"), environment, hours, &by).await? {
+                match self.store.choose_environment(owner, org, agent.id, arg("key"), environment, hours, &by).await? {
                     Ok(names) if names.is_empty() => Ok(format!("{} already uses the default values.", agent.name)),
                     Ok(names) => {
                         let target = loka_shared::key_environments::normalize_environment(environment);
@@ -131,11 +133,11 @@ impl Server {
                 }
             }
             "command_rules" => {
-                let rules = self.store.list_command_rules(owner).await?;
+                let rules = self.store.list_command_rules(owner, org).await?;
                 if rules.is_empty() {
                     return Ok(format!("No command rules: agents run commands as their CLI allows. {RULE_CLIS}."));
                 }
-                let names = self.agent_names(owner).await?;
+                let names = self.agent_names(owner, org).await?;
                 let lines: Vec<String> = rules
                     .iter()
                     .map(|r| {
@@ -165,7 +167,7 @@ impl Server {
                 self.require_owner_asked().await?;
                 let scope = agent.as_ref().map(|a| a.name.clone()).unwrap_or_else(|| "all agents".into());
                 match action {
-                    "add" => match self.store.add_command_rule(owner, agent.as_ref().map(|a| a.id), kind, rule, &format!("agent:{}", self.caller.name)).await? {
+                    "add" => match self.store.add_command_rule(owner, org, agent.as_ref().map(|a| a.id), kind, rule, &format!("agent:{}", self.caller.name)).await? {
                         Ok(saved) => Ok(format!("Added {} rule `{}` for {scope}. It applies from the next run. {RULE_CLIS}.", saved.kind, saved.rule)),
                         Err(RuleError::Invalid(reason)) => bail!("{reason}"),
                         Err(error) => bail!("{error}"),
@@ -175,12 +177,12 @@ impl Server {
                         let normalized = loka_shared::command_rules::normalized(&words);
                         let found = self
                             .store
-                            .list_command_rules(owner)
+                            .list_command_rules(owner, org)
                             .await?
                             .into_iter()
                             .find(|r| r.kind == kind && r.rule == normalized && r.agent_id == agent.as_ref().map(|a| a.id));
                         match found {
-                            Some(found) if self.store.remove_command_rule(owner, found.id).await? => {
+                            Some(found) if self.store.remove_command_rule(owner, org, found.id).await? => {
                                 Ok(format!("Removed {kind} rule `{normalized}` for {scope}. It applies from the next run."))
                             }
                             _ => bail!("there is no {kind} rule `{normalized}` for {scope}; command_rules lists them"),
@@ -221,7 +223,7 @@ impl Server {
                             .into_iter()
                             .find(|g| g.id.to_string().starts_with(prefix))
                             .ok_or_else(|| anyhow!("no permission with id {prefix}; host_permissions lists them"))?;
-                        self.store.remove_host_grant(owner, grant.id).await?;
+                        self.store.remove_host_grant(owner, org, grant.id).await?;
                         Ok(format!("Removed: {}.", grant.shown()))
                     }
                     Some("add") => {

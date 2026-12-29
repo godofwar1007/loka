@@ -284,6 +284,16 @@ impl WorldStore {
         Ok(sqlx::query_as::<_, WorldAgent>(&sql).bind(owner).fetch_optional(&self.pool).await?)
     }
 
+    pub async fn main_agent_for_in_org(&self, owner: Uuid, org: Uuid) -> Result<Option<WorldAgent>> {
+        let sql = format!(
+            "SELECT {AGENT_COLUMNS} FROM agent_profiles
+             WHERE org_id = $2 AND id = COALESCE(
+               (SELECT m.main_agent_id FROM org_members m WHERE m.user_id = $1 AND m.org_id = $2),
+               (SELECT u.main_agent_id FROM users u WHERE u.id = $1))"
+        );
+        Ok(sqlx::query_as::<_, WorldAgent>(&sql).bind(owner).bind(org).fetch_optional(&self.pool).await?)
+    }
+
     pub async fn set_main_agent(&self, owner: Uuid, agent_id: Uuid) -> Result<()> {
         sqlx::query("UPDATE users SET main_agent_id = $2 WHERE id = $1")
             .bind(owner)

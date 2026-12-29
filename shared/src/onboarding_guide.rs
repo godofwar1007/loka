@@ -590,17 +590,18 @@ impl WorldStore {
                     Some(raw) => crate::world::clean_rule_domain(Some(raw))?,
                     None => offer.domain.clone(),
                 };
+                let org_id = org.unwrap_or(crate::orgs::DEFAULT_ORG);
                 let org_wide = final_target == "org" && admin && org.is_some();
                 let rule_owner = if org_wide { None } else { Some(owner) };
-                let mut rule = self.create_rule(rule_owner, org, final_scope, &final_body).await?;
+                let mut rule = self.create_rule(rule_owner, Some(org_id), final_scope, &final_body).await?;
                 if let Some(slug) = final_domain.as_deref() {
-                    if let Some(saved) = self.set_rule_domain(rule.id, owner, org.filter(|_| org_wide), Some(slug)).await? {
+                    if let Some(saved) = self.set_rule_domain(rule.id, owner, org_id, org_wide, Some(slug)).await? {
                         rule = saved;
                     }
                 }
                 if final_target == "agent" {
                     let ids = [agent.id];
-                    match self.set_rule_targets(rule.id, owner, None, Some(&ids), None).await? {
+                    match self.set_rule_targets(rule.id, owner, org_id, org_wide, Some(&ids), None).await? {
                         RuleTargets::Saved(saved) => rule = *saved,
                         RuleTargets::Missing | RuleTargets::Refused(_) => {}
                     }
@@ -625,7 +626,7 @@ impl WorldStore {
                 .fetch_optional(self.pool())
                 .await?;
                 let Some(message) = updated else {
-                    self.delete_rule(rule.id, owner, org.filter(|_| org_wide)).await?;
+                    self.delete_rule(rule.id, owner, org_id, org_wide).await?;
                     return Ok(None);
                 };
                 let _ = self.record_tried_feature(owner, "rules").await;

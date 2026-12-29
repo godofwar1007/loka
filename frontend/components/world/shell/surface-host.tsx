@@ -578,9 +578,10 @@ export const SurfaceHost = memo(function SurfaceHost() {
         nav.terminalNode &&
         createPortal(
           <TerminalPanel
+            key={me?.org?.id ?? "default"}
             meId={me?.id ?? null}
+            orgId={me?.org?.id ?? null}
             front={nav.terminalFront || terminalInPane}
-            inPane={terminalInPane}
             command={nav.terminalCommand}
             readerRef={nav.terminalReader}
             closerRef={nav.terminalCloser}

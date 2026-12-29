@@ -204,17 +204,18 @@ pub fn rules_reaching(rules: Vec<WorldRule>, place: &RulePlace) -> Vec<WorldRule
     rules.into_iter().filter(|rule| rule.reaches(place)).collect()
 }
 
-pub async fn materialize_default_with<'e, E: sqlx::PgExecutor<'e>>(executor: E, id: Uuid, user_id: Uuid) -> Result<()> {
-    let Some(rule) = crate::default_rules::for_id(user_id, id) else {
+pub async fn materialize_default_with<'e, E: sqlx::PgExecutor<'e>>(executor: E, id: Uuid, user_id: Uuid, org: Uuid) -> Result<()> {
+    let Some(rule) = crate::default_rules::for_id(user_id, org, id) else {
         return Ok(());
     };
     let index = crate::default_rules::DEFAULTS.iter().position(|d| d.key == rule.key).unwrap_or(0) as i32;
     sqlx::query(
-        "INSERT INTO world_rules (id, user_id, scope, body, position, default_key, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, '2026-12-09T00:00:00Z') ON CONFLICT DO NOTHING",
+        "INSERT INTO world_rules (id, user_id, org_id, scope, body, position, default_key, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, '2026-12-09T00:00:00Z') ON CONFLICT DO NOTHING",
     )
     .bind(id)
     .bind(user_id)
+    .bind(org)
     .bind(rule.scope)
     .bind(rule.body)
     .bind(-1000 + index)
@@ -250,16 +251,17 @@ pub const MAX_RULE_TARGETS: usize = 50;
 
 impl WorldStore {
     pub async fn rules_for(&self, owner: Option<Uuid>, org: Option<Uuid>) -> Result<Vec<WorldRule>> {
+        let org = org.unwrap_or(crate::orgs::DEFAULT_ORG);
         let rules = sqlx::query_as::<_, WorldRule>(
             "SELECT * FROM world_rules
-             WHERE (user_id IS NULL AND org_id = $2) OR (user_id = $1 AND (org_id IS NULL OR org_id = $2))
+             WHERE org_id = $2 AND (user_id IS NULL OR user_id = $1)
              ORDER BY position, created_at",
         )
         .bind(owner)
         .bind(org)
         .fetch_all(&self.pool)
         .await?;
-        Ok(crate::default_rules::with_defaults(rules, owner).into_iter().filter(|rule| rule.enabled).collect())
+        Ok(crate::default_rules::with_defaults(rules, owner, Some(org)).into_iter().filter(|rule| rule.enabled).collect())
     }
 
     pub async fn care_for(&self, agent: &WorldAgent, repo: Option<&str>) -> crate::care::Care {
@@ -278,13 +280,14 @@ impl WorldStore {
         self.care_for(agent, repo.as_deref()).await
     }
 
-    pub async fn materialize_default(&self, id: Uuid, user_id: Uuid) -> Result<()> {
-        materialize_default_with(&self.pool, id, user_id).await
+    pub async fn materialize_default(&self, id: Uuid, user_id: Uuid, org: Uuid) -> Result<()> {
+        materialize_default_with(&self.pool, id, user_id, org).await
     }
 
     pub async fn untargeted_care_rule(&self, user_id: Uuid, org: Option<Uuid>) -> Result<Option<WorldRule>> {
+        let org = org.unwrap_or(crate::orgs::DEFAULT_ORG);
         Ok(sqlx::query_as::<_, WorldRule>(
-            "SELECT * FROM world_rules WHERE user_id = $1 AND (org_id IS NULL OR org_id IS NOT DISTINCT FROM $2) AND scope = 'care'
+            "SELECT * FROM world_rules WHERE user_id = $1 AND org_id = $2 AND scope = 'care'
                AND cardinality(agent_ids) = 0 AND cardinality(team_ids) = 0 AND cardinality(github_repos) = 0 AND cardinality(task_kinds) = 0
                AND domain IS NULL
              ORDER BY updated_at DESC LIMIT 1",
@@ -296,20 +299,22 @@ impl WorldStore {
     }
 
     pub async fn list_rules(&self, user_id: Uuid, org: Option<Uuid>) -> Result<Vec<WorldRule>> {
+        let org = org.unwrap_or(crate::orgs::DEFAULT_ORG);
         let rules = sqlx::query_as::<_, WorldRule>(
-            "SELECT * FROM world_rules WHERE (user_id IS NULL AND org_id = $2) OR (user_id = $1 AND (org_id IS NULL OR org_id = $2)) ORDER BY position, created_at",
+            "SELECT * FROM world_rules WHERE org_id = $2 AND (user_id IS NULL OR user_id = $1) ORDER BY position, created_at",
         )
         .bind(user_id)
         .bind(org)
         .fetch_all(&self.pool)
         .await?;
-        Ok(crate::default_rules::with_defaults(rules, Some(user_id)))
+        Ok(crate::default_rules::with_defaults(rules, Some(user_id), Some(org)))
     }
 
     pub async fn create_rule(&self, user_id: Option<Uuid>, org: Option<Uuid>, scope: &str, body: &str) -> Result<WorldRule> {
+        let org = org.unwrap_or(crate::orgs::DEFAULT_ORG);
         let rule = sqlx::query_as::<_, WorldRule>(
             "INSERT INTO world_rules (user_id, scope, body, position, org_id)
-             VALUES ($1, $2, $3, COALESCE((SELECT MAX(position) FROM world_rules), 0) + 10, CASE WHEN $1::uuid IS NULL THEN $4::uuid END)
+             VALUES ($1, $2, $3, COALESCE((SELECT MAX(position) FROM world_rules WHERE org_id = $4), 0) + 10, $4)
              RETURNING *",
         )
         .bind(user_id)
@@ -318,37 +323,40 @@ impl WorldStore {
         .bind(org)
         .fetch_one(&self.pool)
         .await?;
-        self.notify_owner_runners(user_id, org).await;
+        self.notify_owner_runners(user_id, Some(org)).await;
         Ok(rule)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_rule(
         &self,
         id: Uuid,
         user_id: Uuid,
-        global_org: Option<Uuid>,
+        org: Uuid,
+        admin: bool,
         scope: Option<&str>,
         body: Option<&str>,
         enabled: Option<bool>,
     ) -> Result<Option<WorldRule>> {
-        self.materialize_default(id, user_id).await?;
+        self.materialize_default(id, user_id, org).await?;
         let updated = sqlx::query_as::<_, WorldRule>(
             "UPDATE world_rules
-             SET scope = COALESCE($3, scope), body = COALESCE($4, body),
-                 enabled = COALESCE($5, enabled), updated_at = NOW()
-             WHERE id = $1 AND (user_id = $2 OR (user_id IS NULL AND org_id = $6))
+             SET scope = COALESCE($5, scope), body = COALESCE($6, body),
+                 enabled = COALESCE($7, enabled), updated_at = NOW()
+             WHERE id = $1 AND org_id = $3 AND (user_id = $2 OR ($4 AND user_id IS NULL))
              RETURNING *",
         )
         .bind(id)
         .bind(user_id)
+        .bind(org)
+        .bind(admin)
         .bind(scope)
         .bind(body)
         .bind(enabled)
-        .bind(global_org)
         .fetch_optional(&self.pool)
         .await?;
         if let Some(rule) = &updated {
-            self.notify_owner_runners(rule.user_id, global_org).await;
+            self.notify_owner_runners(rule.user_id, Some(org)).await;
         }
         Ok(updated)
     }
@@ -357,24 +365,26 @@ impl WorldStore {
         &self,
         id: Uuid,
         user_id: Uuid,
-        global_org: Option<Uuid>,
+        org: Uuid,
+        admin: bool,
         kinds: &[String],
     ) -> Result<Option<WorldRule>> {
         let kinds = clean_task_kinds(kinds)?;
-        self.materialize_default(id, user_id).await?;
+        self.materialize_default(id, user_id, org).await?;
         let updated = sqlx::query_as::<_, WorldRule>(
-            "UPDATE world_rules SET task_kinds = $4, updated_at = NOW()
-             WHERE id = $1 AND (user_id = $2 OR (user_id IS NULL AND org_id = $3))
+            "UPDATE world_rules SET task_kinds = $5, updated_at = NOW()
+             WHERE id = $1 AND org_id = $3 AND (user_id = $2 OR ($4 AND user_id IS NULL))
              RETURNING *",
         )
         .bind(id)
         .bind(user_id)
-        .bind(global_org)
+        .bind(org)
+        .bind(admin)
         .bind(kinds)
         .fetch_optional(&self.pool)
         .await?;
         if let Some(rule) = &updated {
-            self.notify_owner_runners(rule.user_id, global_org).await;
+            self.notify_owner_runners(rule.user_id, Some(org)).await;
         }
         Ok(updated)
     }
@@ -383,24 +393,26 @@ impl WorldStore {
         &self,
         id: Uuid,
         user_id: Uuid,
-        global_org: Option<Uuid>,
+        org: Uuid,
+        admin: bool,
         domain: Option<&str>,
     ) -> Result<Option<WorldRule>> {
         let domain = clean_rule_domain(domain)?;
-        self.materialize_default(id, user_id).await?;
+        self.materialize_default(id, user_id, org).await?;
         let updated = sqlx::query_as::<_, WorldRule>(
-            "UPDATE world_rules SET domain = $4, updated_at = NOW()
-             WHERE id = $1 AND (user_id = $2 OR (user_id IS NULL AND org_id = $3))
+            "UPDATE world_rules SET domain = $5, updated_at = NOW()
+             WHERE id = $1 AND org_id = $3 AND (user_id = $2 OR ($4 AND user_id IS NULL))
              RETURNING *",
         )
         .bind(id)
         .bind(user_id)
-        .bind(global_org)
+        .bind(org)
+        .bind(admin)
         .bind(domain)
         .fetch_optional(&self.pool)
         .await?;
         if let Some(rule) = &updated {
-            self.notify_owner_runners(rule.user_id, global_org).await;
+            self.notify_owner_runners(rule.user_id, Some(org)).await;
         }
         Ok(updated)
     }
@@ -409,7 +421,8 @@ impl WorldStore {
         &self,
         id: Uuid,
         user_id: Uuid,
-        global_org: Option<Uuid>,
+        org: Uuid,
+        admin: bool,
         agents: Option<&[Uuid]>,
         teams: Option<&[Uuid]>,
     ) -> Result<RuleTargets> {
@@ -428,30 +441,29 @@ impl WorldStore {
             return Ok(RuleTargets::Refused(format!("A rule can name at most {MAX_RULE_TARGETS} agents and {MAX_RULE_TARGETS} teams.")));
         }
         let mut tx = self.pool.begin().await?;
-        materialize_default_with(&mut *tx, id, user_id).await?;
+        materialize_default_with(&mut *tx, id, user_id, org).await?;
         let rule = sqlx::query_as::<_, WorldRule>(
-            "SELECT * FROM world_rules WHERE id = $1 AND (user_id = $2 OR (user_id IS NULL AND org_id = $3)) FOR UPDATE",
+            "SELECT * FROM world_rules WHERE id = $1 AND org_id = $3 AND (user_id = $2 OR ($4 AND user_id IS NULL)) FOR UPDATE",
         )
         .bind(id)
         .bind(user_id)
-        .bind(global_org)
+        .bind(org)
+        .bind(admin)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(rule) = rule else {
             return Ok(RuleTargets::Missing);
         };
-        let rule_org = match rule.user_id {
-            Some(_) => None,
-            None => global_org,
-        };
+        let global = rule.user_id.is_none();
         if let Some(agents) = agents.as_deref().filter(|ids| !ids.is_empty()) {
             let known: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM agent_profiles
-                 WHERE id = ANY($1) AND (($3::uuid IS NULL AND owner_user_id = $2) OR ($3::uuid IS NOT NULL AND org_id = $3))",
+                 WHERE id = ANY($1) AND org_id = $3 AND ($4 OR owner_user_id = $2)",
             )
             .bind(agents)
             .bind(user_id)
-            .bind(rule_org)
+            .bind(org)
+            .bind(global)
             .fetch_one(&mut *tx)
             .await?;
             if known != agents.len() as i64 {
@@ -461,11 +473,13 @@ impl WorldStore {
         if let Some(teams) = teams.as_deref().filter(|ids| !ids.is_empty()) {
             let known: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM agent_teams t LEFT JOIN channels c ON c.id = t.channel_id
-                 WHERE t.id = ANY($1) AND (($3::uuid IS NULL AND t.owner_user_id = $2) OR ($3::uuid IS NOT NULL AND c.org_id = $3))",
+                 WHERE t.id = ANY($1) AND ($4 OR t.owner_user_id = $2)
+                   AND (c.org_id = $3 OR (t.channel_id IS NULL AND NOT $4))",
             )
             .bind(teams)
             .bind(user_id)
-            .bind(rule_org)
+            .bind(org)
+            .bind(global)
             .fetch_one(&mut *tx)
             .await?;
             if known != teams.len() as i64 {
@@ -482,24 +496,24 @@ impl WorldStore {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
-        self.notify_owner_runners(updated.user_id, global_org).await;
+        self.notify_owner_runners(updated.user_id, Some(org)).await;
         Ok(RuleTargets::Saved(Box::new(updated)))
     }
 
-    pub async fn delete_rule(&self, id: Uuid, user_id: Uuid, global_org: Option<Uuid>) -> Result<u64> {
-        let deleted = sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>)>(
-            "DELETE FROM world_rules WHERE id = $1 AND (user_id = $2 OR (user_id IS NULL AND org_id = $3)) RETURNING user_id, org_id",
+    pub async fn delete_rule(&self, id: Uuid, user_id: Uuid, org: Uuid, admin: bool) -> Result<u64> {
+        let deleted = sqlx::query_as::<_, (Option<Uuid>, Uuid)>(
+            "DELETE FROM world_rules WHERE id = $1 AND org_id = $3 AND (user_id = $2 OR ($4 AND user_id IS NULL)) RETURNING user_id, org_id",
         )
         .bind(id)
         .bind(user_id)
-        .bind(global_org)
+        .bind(org)
+        .bind(admin)
         .fetch_optional(&self.pool)
         .await?;
         if let Some((owner, org)) = deleted {
-            self.notify_owner_runners(owner, org.or(global_org)).await;
+            self.notify_owner_runners(owner, Some(org)).await;
             return Ok(1);
         }
         Ok(0)
     }
-
 }

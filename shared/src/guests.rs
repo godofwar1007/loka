@@ -300,7 +300,7 @@ impl WorldStore {
             }
         }
         let mut added = Vec::new();
-        if let Some(owner) = agent.owner_user_id {
+        if let (Some(owner), Some(org)) = (agent.owner_user_id, agent.org_id) {
             for item in &board {
                 let text = if item.text.to_lowercase().contains(&name.to_lowercase()) {
                     item.text.clone()
@@ -310,6 +310,7 @@ impl WorldStore {
                 let todo = self
                     .add_todo(NewTodo {
                         owner_user_id: owner,
+                        org_id: org,
                         text: clip(&text, 480),
                         priority: item.priority,
                         added_by_agent: Some(agent.id),
@@ -357,29 +358,32 @@ impl WorldStore {
         })
     }
 
-    pub async fn trusted_people(&self, owner: Uuid) -> Result<Vec<TrustedPerson>> {
+    pub async fn trusted_people(&self, owner: Uuid, org: Uuid) -> Result<Vec<TrustedPerson>> {
         Ok(sqlx::query_as::<_, TrustedPerson>(
             "SELECT t.user_id, u.name, u.email, t.created_at FROM world_trusted t
-             JOIN users u ON u.id = t.user_id WHERE t.owner_user_id = $1 ORDER BY t.created_at",
+             JOIN users u ON u.id = t.user_id WHERE t.owner_user_id = $1 AND t.org_id = $2 ORDER BY t.created_at",
         )
         .bind(owner)
+        .bind(org)
         .fetch_all(self.pool())
         .await?)
     }
 
-    pub async fn set_trusted(&self, owner: Uuid, user: Uuid, trusted: bool) -> Result<()> {
+    pub async fn set_trusted(&self, owner: Uuid, org: Uuid, user: Uuid, trusted: bool) -> Result<()> {
         if owner == user {
             anyhow::bail!("you always have full access to your own agents");
         }
         if trusted {
-            sqlx::query("INSERT INTO world_trusted (owner_user_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+            sqlx::query("INSERT INTO world_trusted (owner_user_id, org_id, user_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
                 .bind(owner)
+                .bind(org)
                 .bind(user)
                 .execute(self.pool())
                 .await?;
         } else {
-            sqlx::query("DELETE FROM world_trusted WHERE owner_user_id = $1 AND user_id = $2")
+            sqlx::query("DELETE FROM world_trusted WHERE owner_user_id = $1 AND org_id = $2 AND user_id = $3")
                 .bind(owner)
+                .bind(org)
                 .bind(user)
                 .execute(self.pool())
                 .await?;
@@ -556,7 +560,7 @@ mod tests {
             .await?;
         assert_eq!(inbox(priya).await?.iter().filter(|i| i.0 == "channel.mention").count(), 1, "no_wake posts wake nobody");
 
-        store.set_trusted(owner, carol, true).await?;
+        store.set_trusted(owner, crate::orgs::DEFAULT_ORG, carol, true).await?;
         store.post_channel_message(&channel, Author::User(carol), &format!("@owner{tag} can you review my PR"), Value::Null).await?;
         let last = inbox(priya).await?.pop().expect("carol's mention");
         assert!(!last.1, "trusted people are not guests");

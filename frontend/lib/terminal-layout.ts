@@ -1,3 +1,4 @@
+import { orgStorageKey } from "./org-storage.ts";
 export type SplitDir = "row" | "column";
 export type Zone = "left" | "right" | "top" | "bottom" | "center";
 export type Direction = "left" | "right" | "up" | "down";
@@ -515,8 +516,8 @@ export function parseLayout(raw: unknown): TermLayout | null {
   return { v: 1, tabs, active, panes };
 }
 
-export function layoutKey(userId: string | null): string {
-  return `world.terminals.${userId ?? "anon"}`;
+export function layoutKey(userId: string | null, orgId?: string | null): string {
+  return orgStorageKey("world.terminals", userId, orgId);
 }
 
 export function workshopLayoutKey(sessionKey: string): string {

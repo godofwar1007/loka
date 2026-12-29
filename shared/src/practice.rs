@@ -592,7 +592,8 @@ impl WorldStore {
                 .fetch_one(self.pool())
                 .await?;
             if let Some(c) = next.coach_agent_id.filter(|_| coach.is_some()) {
-                self.save_coach_pref(owner, &next.subject, c).await?;
+                let org = report.org_id.unwrap_or(crate::orgs::DEFAULT_ORG);
+                self.save_coach_pref(owner, org, &next.subject, c).await?;
             }
             self.announce_practice(&report, ReportActor::User(owner)).await?;
         }
@@ -663,7 +664,7 @@ impl WorldStore {
     pub async fn coach_pref(&self, owner: Uuid, org: Uuid, subject: &str) -> Result<Option<Uuid>> {
         Ok(sqlx::query_scalar(
             "SELECT p.agent_id FROM world_practice_coach_prefs p JOIN agent_profiles a ON a.id = p.agent_id
-             WHERE p.user_id = $1 AND p.subject = $2 AND a.owner_user_id = $1 AND a.org_id = $3 AND a.archived_at IS NULL",
+             WHERE p.user_id = $1 AND p.org_id = $3 AND p.subject = $2 AND a.owner_user_id = $1 AND a.org_id = $3 AND a.archived_at IS NULL",
         )
         .bind(owner)
         .bind(subject)
@@ -688,12 +689,13 @@ impl WorldStore {
         .await?)
     }
 
-    pub async fn save_coach_pref(&self, owner: Uuid, subject: &str, agent: Uuid) -> Result<()> {
+    pub async fn save_coach_pref(&self, owner: Uuid, org: Uuid, subject: &str, agent: Uuid) -> Result<()> {
         sqlx::query(
-            "INSERT INTO world_practice_coach_prefs (user_id, subject, agent_id) VALUES ($1, $2, $3)
-             ON CONFLICT (user_id, subject) DO UPDATE SET agent_id = EXCLUDED.agent_id, updated_at = NOW()",
+            "INSERT INTO world_practice_coach_prefs (user_id, org_id, subject, agent_id) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (user_id, org_id, subject) DO UPDATE SET agent_id = EXCLUDED.agent_id, updated_at = NOW()",
         )
         .bind(owner)
+        .bind(org)
         .bind(subject)
         .bind(agent)
         .execute(self.pool())
@@ -764,7 +766,7 @@ impl WorldStore {
             }
         };
         if let Some(c) = coach {
-            self.save_coach_pref(owner, &subject, c).await?;
+            self.save_coach_pref(owner, org, &subject, c).await?;
         }
         let mut event = NewEvent::new("challenge.created").actor(by.user()).payload(json!({
             "challenge_id": lesson.id,
@@ -815,7 +817,8 @@ impl WorldStore {
                 .await?;
         }
         if let Some(c) = next.coach_agent_id.filter(|_| coach.is_some() || next.subject != current.subject) {
-            self.save_coach_pref(report.owner_user_id, &subject, c).await?;
+            let org = report.org_id.unwrap_or(crate::orgs::DEFAULT_ORG);
+            self.save_coach_pref(report.owner_user_id, org, &subject, c).await?;
         }
         if next != current || title.is_some() {
             self.sync_lesson(&report, &next, &current).await?;
@@ -993,7 +996,8 @@ impl WorldStore {
         let attempt = self.emit_ready(&mut tx, report, id, coach, &strokes).await?;
         sqlx::query("UPDATE world_reports SET updated_at = NOW() WHERE id = $1").bind(report.id).execute(&mut *tx).await?;
         tx.commit().await?;
-        self.save_coach_pref(user, &practice.subject, coach).await?;
+        let org = report.org_id.unwrap_or(crate::orgs::DEFAULT_ORG);
+        self.save_coach_pref(user, org, &practice.subject, coach).await?;
         Ok(attempt)
     }
 
@@ -1620,8 +1624,9 @@ mod tests {
         let b1 = seed_attempt(&pool, kanji.id, owner, hana, 1, Some(json!({ "right": "r", "fix": "f", "next": "n" }))).await?;
         let c1 = seed_attempt(&pool, gesture.id, owner, hana, 1, Some(check(Some(59.0)))).await?;
 
-        sqlx::raw_sql(include_str!("../../migrations/143_academy_courses.sql")).execute(&pool).await?;
-        sqlx::raw_sql(include_str!("../../migrations/143_academy_courses.sql")).execute(&pool).await?;
+        let sql_143 = include_str!("../../migrations/143_academy_courses.sql").replace("ON CONFLICT (user_id)", "ON CONFLICT (user_id, org_id)");
+        sqlx::raw_sql(&sql_143).execute(&pool).await?;
+        sqlx::raw_sql(&sql_143).execute(&pool).await?;
 
         let courses = store.adventures_for(owner, Some(org)).await?;
         assert_eq!(courses.len(), 2, "one course per subject");
@@ -1644,7 +1649,7 @@ mod tests {
         assert_eq!(ledger(b1).await?, ("passed".into(), None, 40));
         assert_eq!(ledger(c1).await?, ("failed".into(), Some(59), 0));
 
-        let progress = store.progress(owner).await?;
+        let progress = store.progress(owner, org).await?;
         assert_eq!((progress.xp, progress.level, progress.streak, progress.best_streak), (90, academy::level_for(90), 3, 4));
         assert_eq!((progress.skills["japanese"].as_i64(), progress.skills["logic"].as_i64()), (Some(80), Some(10)));
         let unlocks: Vec<String> = progress.unlocks.as_array().map(|a| a.iter().filter_map(|u| u["id"].as_str().map(String::from)).collect()).unwrap_or_default();
@@ -1715,7 +1720,7 @@ mod tests {
         assert_eq!((graded.grade_status.as_deref(), graded.grade_score, graded.xp_awarded), (Some("passed"), Some(75), Some(40)));
         let body: String = sqlx::query_scalar("SELECT body FROM agent_messages WHERE id = $1").bind(graded.coach_message_id).fetch_one(&pool).await?;
         assert!(body.contains("**Passed**, +40 xp"), "{body}");
-        let progress = store.progress(owner).await?;
+        let progress = store.progress(owner, org).await?;
         assert_eq!((progress.xp, progress.skills["kanji"].as_i64(), progress.streak), (40, Some(40), 1));
         let next: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_inbox WHERE agent_id = $1 AND kind = 'course.next'").bind(hana).fetch_one(&pool).await?;
         assert_eq!(next, 0, "the course still has an open lesson");

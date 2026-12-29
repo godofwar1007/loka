@@ -45,7 +45,7 @@ export function WorldError({ error, reset }: { error: Error & { digest?: string 
           </p>
           <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
             {kind === "unknown" && (
-              <button type="button" onClick={() => window.location.assign("/world")} className={BTN_SECONDARY}>
+              <button type="button" onClick={() => window.location.assign("/app")} className={BTN_SECONDARY}>
                 <House size={15} weight="bold" aria-hidden />
                 Back to Loka
               </button>

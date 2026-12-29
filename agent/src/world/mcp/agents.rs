@@ -538,7 +538,8 @@ impl Server {
                     None => None,
                 };
                 let days = args.get("days").and_then(Value::as_i64).unwrap_or(7).clamp(1, 90) as i32;
-                let report = self.store.usage_report(owner, agent, days).await?;
+                let org = self.caller.org_id.ok_or_else(|| anyhow!("agent has no organization"))?;
+                let report = self.store.usage_report(owner, org, agent, days).await?;
                 let mine: Vec<WorldAgent> = self
                     .store
                     .list_agents_in(self.caller.org_id)
@@ -565,9 +566,10 @@ impl Server {
             }
             "setup_status" => {
                 let owner = self.owner()?;
-                let mut signals = loka_shared::readiness::gather(self.store.pool(), owner).await?;
+                let org = self.caller.org_id.unwrap_or(loka_shared::orgs::DEFAULT_ORG);
+                let mut signals = loka_shared::readiness::gather_in(self.store.pool(), owner, Some(org)).await?;
                 signals.fal_key = std::env::var("FAL_KEY").is_ok_and(|k| !k.trim().is_empty())
-                    || self.store.list_environment(owner).await.unwrap_or_default().iter().any(|e| e.name == "FAL_KEY");
+                    || self.store.list_environment(owner, org).await.unwrap_or_default().iter().any(|e| e.name == "FAL_KEY");
                 Ok(loka_shared::readiness::summary(&loka_shared::readiness::evaluate(&signals)))
             }
             "devices" => {

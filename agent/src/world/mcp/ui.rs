@@ -108,8 +108,9 @@ impl Server {
             }
             "todo" | "to-do" => {
                 let owner = owner.ok_or_else(|| anyhow!("you have no person whose list you can link"))?;
+                let org = self.caller.org_id.ok_or_else(|| anyhow!("you have no organization whose list you can link"))?;
                 let key = strip("todo:");
-                let todo = self.store.find_todo(owner, &key).await?.ok_or_else(|| anyhow!("no to-do matches {key}; see list_todos"))?;
+                let todo = self.store.find_todo(owner, org, &key).await?.ok_or_else(|| anyhow!("no to-do matches {key}; see list_todos"))?;
                 app_links::todo_url(todo.id)
             }
             "list" => {

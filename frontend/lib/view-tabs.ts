@@ -1,3 +1,4 @@
+import { orgStorageKey } from "./org-storage.ts";
 export type ViewTab = string;
 
 export const MAX_VIEW_TABS = 12;
@@ -8,8 +9,8 @@ export function isViewTab(value: unknown): value is ViewTab {
   return typeof value === "string" && VIEW.test(value);
 }
 
-export function viewTabsKey(userId: string | null): string {
-  return `world.viewtabs.${userId ?? "anon"}`;
+export function viewTabsKey(userId: string | null, orgId?: string | null): string {
+  return orgStorageKey("world.viewtabs", userId, orgId);
 }
 
 export function readViewTabs(raw: string | null): ViewTab[] {

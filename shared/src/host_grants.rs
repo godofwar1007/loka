@@ -199,9 +199,10 @@ fn one_line(text: &str, max: usize) -> String {
 
 impl WorldStore {
     pub async fn host_grants(&self, owner: Uuid, org: Option<Uuid>) -> Result<Vec<HostGrant>> {
+        let org = org.unwrap_or(crate::orgs::DEFAULT_ORG);
         Ok(sqlx::query_as::<_, HostGrant>(
             "SELECT * FROM world_host_grants
-             WHERE owner_user_id = $1 AND (org_id IS NULL OR org_id IS NOT DISTINCT FROM $2)
+             WHERE owner_user_id = $1 AND org_id = $2
                AND (expires_at IS NULL OR expires_at > NOW()) AND (uses_left IS NULL OR uses_left > 0)
              ORDER BY created_at",
         )
@@ -255,6 +256,7 @@ impl WorldStore {
     }
 
     pub async fn add_host_grant(&self, new: NewHostGrant<'_>) -> Result<HostGrant> {
+        let org = new.org.unwrap_or(crate::orgs::DEFAULT_ORG);
         let (words, path) = match new.kind {
             "command" => (clean_words(&new.words)?, None),
             "path" => (Vec::new(), Some(clean_path(new.path.as_deref().unwrap_or_default())?)),
@@ -262,33 +264,64 @@ impl WorldStore {
         };
         let repos = crate::pr_actions::clean_rule_repos(&new.repos)?;
         let mut tx = self.pool().begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('world_host_grants'), hashtext($1::text))").bind(new.owner).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM world_host_grants WHERE owner_user_id = $1 AND (uses_left = 0 OR expires_at < NOW()) AND COALESCE(last_used_at, created_at) < NOW() - INTERVAL '30 days'")
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('world_host_grants'), hashtext($1::text || ':' || $2::text))")
             .bind(new.owner)
+            .bind(org)
             .execute(&mut *tx)
             .await?;
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM world_host_grants WHERE owner_user_id = $1 AND (uses_left IS NULL OR uses_left > 0)").bind(new.owner).fetch_one(&mut *tx).await?;
+        sqlx::query("DELETE FROM world_host_grants WHERE owner_user_id = $1 AND org_id = $2 AND (uses_left = 0 OR expires_at < NOW()) AND COALESCE(last_used_at, created_at) < NOW() - INTERVAL '30 days'")
+            .bind(new.owner)
+            .bind(org)
+            .execute(&mut *tx)
+            .await?;
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM world_host_grants WHERE owner_user_id = $1 AND org_id = $2 AND (uses_left IS NULL OR uses_left > 0)")
+            .bind(new.owner)
+            .bind(org)
+            .fetch_one(&mut *tx)
+            .await?;
         if count >= MAX_GRANTS_PER_OWNER {
             bail!("you already have {MAX_GRANTS_PER_OWNER} permissions; remove some in Settings > Rules first");
         }
         if !new.agents.is_empty() {
-            let known: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_profiles WHERE id = ANY($1) AND owner_user_id = $2")
+            let unique: std::collections::HashSet<Uuid> = new.agents.iter().copied().collect();
+            let known: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_profiles WHERE id = ANY($1) AND owner_user_id = $2 AND org_id = $3")
                 .bind(&new.agents)
                 .bind(new.owner)
+                .bind(org)
                 .fetch_one(&mut *tx)
                 .await?;
-            if known != new.agents.len() as i64 {
+            if known != unique.len() as i64 {
                 bail!("a permission can only name your own agents");
             }
         }
         if !new.teams.is_empty() {
-            let known: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_teams WHERE id = ANY($1) AND owner_user_id = $2")
-                .bind(&new.teams)
-                .bind(new.owner)
+            let unique: std::collections::HashSet<Uuid> = new.teams.iter().copied().collect();
+            let known: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM agent_teams t
+                 LEFT JOIN channels c ON c.id = t.channel_id
+                 LEFT JOIN agent_profiles la ON la.id = t.lead_agent_id
+                 LEFT JOIN agent_profiles ca ON ca.id = t.created_by_agent_id
+                 WHERE t.id = ANY($1)
+                   AND t.owner_user_id = $2
+                   AND COALESCE(c.org_id, la.org_id, ca.org_id) = $3",
+            )
+            .bind(&new.teams)
+            .bind(new.owner)
+            .bind(org)
+            .fetch_one(&mut *tx)
+            .await?;
+            if known != unique.len() as i64 {
+                bail!("a permission can only name your own teams");
+            }
+        }
+        if let Some(task_id) = new.task {
+            let task_ok: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE id = $1 AND org_id = $2)")
+                .bind(task_id)
+                .bind(org)
                 .fetch_one(&mut *tx)
                 .await?;
-            if known != new.teams.len() as i64 {
-                bail!("a permission can only name your own teams");
+            if !task_ok {
+                bail!("a permission can only name a quest in this workspace");
             }
         }
         let grant = sqlx::query_as::<_, HostGrant>(
@@ -296,7 +329,7 @@ impl WorldStore {
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *",
         )
         .bind(new.owner)
-        .bind(new.org)
+        .bind(org)
         .bind(new.kind)
         .bind(&words)
         .bind(path)
@@ -311,20 +344,21 @@ impl WorldStore {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
-        self.notify_owner_runners(Some(new.owner), new.org).await;
+        self.notify_owner_runners(Some(new.owner), Some(org)).await;
         Ok(grant)
     }
 
-    pub async fn remove_host_grant(&self, owner: Uuid, id: Uuid) -> Result<bool> {
-        let deleted = sqlx::query("DELETE FROM world_host_grants WHERE id = $1 AND owner_user_id = $2")
+    pub async fn remove_host_grant(&self, owner: Uuid, org: Uuid, id: Uuid) -> Result<bool> {
+        let deleted = sqlx::query("DELETE FROM world_host_grants WHERE id = $1 AND owner_user_id = $2 AND org_id = $3")
             .bind(id)
             .bind(owner)
+            .bind(org)
             .execute(self.pool())
             .await?
             .rows_affected()
             > 0;
         if deleted {
-            self.notify_owner_runners(Some(owner), None).await;
+            self.notify_owner_runners(Some(owner), Some(org)).await;
         }
         Ok(deleted)
     }
@@ -334,7 +368,7 @@ impl WorldStore {
             "UPDATE world_host_grants g SET last_used_at = NOW(),
                     uses_left = CASE WHEN g.uses_left IS NULL THEN NULL ELSE g.uses_left - 1 END
              FROM session_runs r JOIN agent_profiles a ON a.id = r.agent_id
-             WHERE r.id = $1 AND g.id = $2 AND g.owner_user_id = a.owner_user_id
+             WHERE r.id = $1 AND g.id = $2 AND g.owner_user_id = a.owner_user_id AND g.org_id = a.org_id
                AND (g.uses_left IS NULL OR g.uses_left > 0)
                AND (g.expires_at IS NULL OR g.expires_at > NOW())
                AND (g.task_id IS NULL OR g.task_id = r.task_id)

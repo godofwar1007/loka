@@ -284,6 +284,7 @@ function useWorldShellValue({
   clearInjectedBridge.current = () => voice.setInjected(null);
 
   useWorldEvents({
+    activeScope: data.activeScope,
     setControlPlane: data.setControlPlane,
     setAgents: data.setAgents,
     setAsides: data.setAsides,

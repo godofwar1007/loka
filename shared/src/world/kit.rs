@@ -701,11 +701,11 @@ impl WorldStore {
         org: Option<Uuid>,
     ) -> Result<McpServerEntry> {
         crate::environment::validate_mcp_transport(definition)?;
+        let org = org.unwrap_or(crate::orgs::DEFAULT_ORG);
         sqlx::query_as::<_, McpServerEntry>(
             "INSERT INTO world_mcp_servers (name, definition, scope, created_by, org_id) VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (name) DO UPDATE SET definition = EXCLUDED.definition, scope = EXCLUDED.scope, enabled = TRUE
+             ON CONFLICT (org_id, name) DO UPDATE SET definition = EXCLUDED.definition, scope = EXCLUDED.scope, enabled = TRUE
              WHERE world_mcp_servers.created_by IS NOT DISTINCT FROM EXCLUDED.created_by
-               AND world_mcp_servers.org_id = EXCLUDED.org_id
              RETURNING id, name, definition, scope, enabled, created_at",
         )
         .bind(name)
@@ -809,14 +809,6 @@ impl WorldStore {
         .fetch_optional(&self.pool)
         .await?
         .ok_or_else(|| anyhow::anyhow!("skill name belongs to another owner"))
-    }
-
-    pub async fn list_skills(&self) -> Result<Vec<SkillEntry>> {
-        Ok(sqlx::query_as::<_, SkillEntry>(
-            "SELECT id, name, description, body, source_url, scope, enabled, created_at FROM world_skills ORDER BY name",
-        )
-        .fetch_all(&self.pool)
-        .await?)
     }
 
     pub async fn visible_skills(&self, user: Option<Uuid>, admin: bool, org: Option<Uuid>) -> Result<Vec<SkillEntry>> {

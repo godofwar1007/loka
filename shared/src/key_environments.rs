@@ -69,7 +69,7 @@ impl std::error::Error for ChoiceError {}
 pub const ACTIVE_CHOICE: &str = "(c.expires_at IS NULL OR c.expires_at > NOW())";
 
 impl WorldStore {
-    pub async fn save_environment_variant(&self, owner: Uuid, name: &str, environment: &str, value: &str) -> Result<bool> {
+    pub async fn save_environment_variant(&self, owner: Uuid, org: Uuid, name: &str, environment: &str, value: &str) -> Result<bool> {
         if !valid_name(name) || !valid_environment(environment) || !valid_value(value) {
             return Err(anyhow!("invalid environment entry"));
         }
@@ -78,8 +78,9 @@ impl WorldStore {
         let value = if vault { value.trim() } else { value };
         let (ciphertext, nonce) = encrypt(key, owner, &variant_aad_name(name, environment), value.as_bytes())?;
         let mut tx = self.pool().begin().await?;
-        let base: Option<i32> = sqlx::query_scalar("SELECT 1 FROM world_environment WHERE owner_user_id = $1 AND name = $2 FOR UPDATE")
+        let base: Option<i32> = sqlx::query_scalar("SELECT 1 FROM world_environment WHERE owner_user_id = $1 AND org_id = $2 AND name = $3 FOR UPDATE")
             .bind(owner)
+            .bind(org)
             .bind(name)
             .fetch_optional(&mut *tx)
             .await?;
@@ -87,9 +88,10 @@ impl WorldStore {
             return Ok(false);
         }
         let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM world_environment_variants WHERE owner_user_id = $1 AND name = $2 AND environment <> $3",
+            "SELECT COUNT(*) FROM world_environment_variants WHERE owner_user_id = $1 AND org_id = $2 AND name = $3 AND environment <> $4",
         )
         .bind(owner)
+        .bind(org)
         .bind(name)
         .bind(environment)
         .fetch_one(&mut *tx)
@@ -98,12 +100,13 @@ impl WorldStore {
             return Err(anyhow!("a key can have at most {MAX_ENVIRONMENTS_PER_KEY} environments"));
         }
         sqlx::query(
-            "INSERT INTO world_environment_variants (owner_user_id, name, environment, ciphertext, nonce, vault)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (owner_user_id, name, environment) DO UPDATE
+            "INSERT INTO world_environment_variants (owner_user_id, org_id, name, environment, ciphertext, nonce, vault)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (owner_user_id, org_id, name, environment) DO UPDATE
              SET ciphertext = EXCLUDED.ciphertext, nonce = EXCLUDED.nonce, vault = EXCLUDED.vault, updated_at = NOW()",
         )
         .bind(owner)
+        .bind(org)
         .bind(name)
         .bind(environment)
         .bind(ciphertext)
@@ -115,12 +118,13 @@ impl WorldStore {
         Ok(true)
     }
 
-    pub async fn delete_environment_variant(&self, owner: Uuid, name: &str, environment: &str) -> Result<bool> {
+    pub async fn delete_environment_variant(&self, owner: Uuid, org: Uuid, name: &str, environment: &str) -> Result<bool> {
         if !valid_name(name) || !valid_environment(environment) {
             return Err(anyhow!("invalid environment entry"));
         }
-        Ok(sqlx::query("DELETE FROM world_environment_variants WHERE owner_user_id = $1 AND name = $2 AND environment = $3")
+        Ok(sqlx::query("DELETE FROM world_environment_variants WHERE owner_user_id = $1 AND org_id = $2 AND name = $3 AND environment = $4")
             .bind(owner)
+            .bind(org)
             .bind(name)
             .bind(environment)
             .execute(self.pool())
@@ -129,31 +133,35 @@ impl WorldStore {
             > 0)
     }
 
-    pub async fn list_environment_variants(&self, owner: Uuid) -> Result<Vec<Variant>> {
+    pub async fn list_environment_variants(&self, owner: Uuid, org: Uuid) -> Result<Vec<Variant>> {
         Ok(sqlx::query_as::<_, Variant>(
-            "SELECT name, environment, updated_at, vault FROM world_environment_variants WHERE owner_user_id = $1 ORDER BY name, environment",
+            "SELECT name, environment, updated_at, vault FROM world_environment_variants WHERE owner_user_id = $1 AND org_id = $2 ORDER BY name, environment",
         )
         .bind(owner)
+        .bind(org)
         .fetch_all(self.pool())
         .await?)
     }
 
-    pub async fn list_environment_choices(&self, owner: Uuid) -> Result<Vec<Choice>> {
+    pub async fn list_environment_choices(&self, owner: Uuid, org: Uuid) -> Result<Vec<Choice>> {
         Ok(sqlx::query_as::<_, Choice>(&format!(
             "SELECT c.agent_id, c.name, c.environment, c.expires_at, c.chosen_by, c.chosen_at
              FROM world_environment_choices c
-             JOIN agent_profiles a ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
-             WHERE c.owner_user_id = $1 AND {ACTIVE_CHOICE}
+             JOIN agent_profiles a ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id AND a.org_id = c.org_id
+             WHERE c.owner_user_id = $1 AND c.org_id = $2 AND {ACTIVE_CHOICE}
              ORDER BY c.agent_id, c.name"
         ))
         .bind(owner)
+        .bind(org)
         .fetch_all(self.pool())
         .await?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn choose_environment(
         &self,
         owner: Uuid,
+        org: Uuid,
         agent_id: Uuid,
         name: Option<&str>,
         environment: &str,
@@ -170,9 +178,10 @@ impl WorldStore {
             return Ok(Err(ChoiceError::BadRequest));
         }
         let mut tx = self.pool().begin().await?;
-        let mine: Option<i32> = sqlx::query_scalar("SELECT 1 FROM agent_profiles WHERE id = $1 AND owner_user_id = $2 FOR UPDATE")
+        let mine: Option<i32> = sqlx::query_scalar("SELECT 1 FROM agent_profiles WHERE id = $1 AND owner_user_id = $2 AND org_id = $3 FOR UPDATE")
             .bind(agent_id)
             .bind(owner)
+            .bind(org)
             .fetch_optional(&mut *tx)
             .await?;
         if mine.is_none() {
@@ -180,10 +189,11 @@ impl WorldStore {
         }
         if environment == DEFAULT {
             let names: Vec<String> = sqlx::query_scalar(
-                "DELETE FROM world_environment_choices WHERE agent_id = $1 AND owner_user_id = $2 AND ($3::text IS NULL OR name = $3) RETURNING name",
+                "DELETE FROM world_environment_choices WHERE agent_id = $1 AND owner_user_id = $2 AND org_id = $3 AND ($4::text IS NULL OR name = $4) RETURNING name",
             )
             .bind(agent_id)
             .bind(owner)
+            .bind(org)
             .bind(name)
             .fetch_all(&mut *tx)
             .await?;
@@ -192,10 +202,11 @@ impl WorldStore {
         }
         let names: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM world_environment_variants
-             WHERE owner_user_id = $1 AND environment = $2 AND ($3::text IS NULL OR name = $3)
+             WHERE owner_user_id = $1 AND org_id = $2 AND environment = $3 AND ($4::text IS NULL OR name = $4)
              ORDER BY name FOR SHARE",
         )
         .bind(owner)
+        .bind(org)
         .bind(&environment)
         .bind(name)
         .fetch_all(&mut *tx)
@@ -204,15 +215,16 @@ impl WorldStore {
             return Ok(Err(ChoiceError::NoSuchEnvironment));
         }
         sqlx::query(
-            "INSERT INTO world_environment_choices (agent_id, owner_user_id, name, environment, expires_at, chosen_by)
-             SELECT $1, $2, name, $3, CASE WHEN $4::bigint IS NULL THEN NULL ELSE NOW() + make_interval(hours => $4::int) END, $5
-             FROM UNNEST($6::text[]) AS name
-             ON CONFLICT (agent_id, name) DO UPDATE
+            "INSERT INTO world_environment_choices (agent_id, owner_user_id, org_id, name, environment, expires_at, chosen_by)
+             SELECT $1, $2, $3, name, $4, CASE WHEN $5::bigint IS NULL THEN NULL ELSE NOW() + make_interval(hours => $5::int) END, $6
+             FROM UNNEST($7::text[]) AS name
+             ON CONFLICT (agent_id, org_id, name) DO UPDATE
              SET environment = EXCLUDED.environment, expires_at = EXCLUDED.expires_at,
                  chosen_by = EXCLUDED.chosen_by, chosen_at = NOW(), owner_user_id = EXCLUDED.owner_user_id",
         )
         .bind(agent_id)
         .bind(owner)
+        .bind(org)
         .bind(&environment)
         .bind(hours)
         .bind(by)
@@ -223,18 +235,19 @@ impl WorldStore {
         Ok(Ok(names))
     }
 
-    pub async fn environment_value_for_agent(&self, owner: Uuid, agent_id: Uuid, name: &str) -> Result<Option<String>> {
+    pub async fn environment_value_for_agent(&self, owner: Uuid, org: Uuid, agent_id: Uuid, name: &str) -> Result<Option<String>> {
         let row: Option<(String, Vec<u8>, Vec<u8>)> = sqlx::query_as(&format!(
             "SELECT CASE WHEN v.environment IS NULL THEN e.name ELSE e.name || '@' || v.environment END,
                     COALESCE(v.ciphertext, e.ciphertext), COALESCE(v.nonce, e.nonce)
              FROM world_environment e
              LEFT JOIN world_environment_choices c
-               ON c.agent_id = $2 AND c.owner_user_id = e.owner_user_id AND c.name = e.name AND {ACTIVE_CHOICE}
+               ON c.agent_id = $3 AND c.owner_user_id = e.owner_user_id AND c.org_id = e.org_id AND c.name = e.name AND {ACTIVE_CHOICE}
              LEFT JOIN world_environment_variants v
-               ON v.owner_user_id = c.owner_user_id AND v.name = c.name AND v.environment = c.environment
-             WHERE e.owner_user_id = $1 AND e.name = $3 AND NOT COALESCE(v.vault, e.vault)"
+               ON v.owner_user_id = c.owner_user_id AND v.org_id = c.org_id AND v.name = c.name AND v.environment = c.environment
+             WHERE e.owner_user_id = $1 AND e.org_id = $2 AND e.name = $4 AND NOT COALESCE(v.vault, e.vault)"
         ))
         .bind(owner)
+        .bind(org)
         .bind(agent_id)
         .bind(name)
         .fetch_optional(self.pool())
@@ -301,25 +314,25 @@ mod tests {
             agents.push(id);
         }
         let (mine, theirs) = (agents[0], agents[1]);
-        store.save_environment(owner, "ANTHROPIC_API_KEY", "sk-ant-api03-default-value").await?;
-        store.save_environment(owner, "DEPLOY_TOKEN", "deploy-default").await?;
-        store.set_environment_agents(owner, "DEPLOY_TOKEN", &[mine]).await?;
-        assert!(!store.save_environment_variant(owner, "MISSING_KEY", "staging", "x-value").await?);
-        assert!(store.save_environment_variant(owner, "ANTHROPIC_API_KEY", "staging", "sk-ant-api03-staging-value").await?);
-        assert!(store.save_environment_variant(owner, "DEPLOY_TOKEN", "staging", "deploy-staging").await?);
+        let org = crate::orgs::DEFAULT_ORG;
+        store.save_environment(owner, org, "ANTHROPIC_API_KEY", "sk-ant-api03-default-value").await?;
+        store.save_environment(owner, org, "DEPLOY_TOKEN", "deploy-default").await?;
+        store.set_environment_agents(owner, org, "DEPLOY_TOKEN", &[mine]).await?;
+        assert!(!store.save_environment_variant(owner, org, "MISSING_KEY", "staging", "x-value").await?);
+        assert!(store.save_environment_variant(owner, org, "ANTHROPIC_API_KEY", "staging", "sk-ant-api03-staging-value").await?);
+        assert!(store.save_environment_variant(owner, org, "DEPLOY_TOKEN", "staging", "deploy-staging").await?);
 
         let before = store.key_version(mine).await?;
         assert_eq!(store.provider_keys_for_agent(mine).await?.get("ANTHROPIC_API_KEY").map(String::as_str), Some("sk-ant-api03-default-value"));
-        assert_eq!(store.choose_environment(owner, theirs, None, "staging", None, "person").await?, Err(ChoiceError::NotYourAgent));
-        assert_eq!(store.choose_environment(owner, mine, None, "prod", None, "person").await?, Err(ChoiceError::NoSuchEnvironment));
-        let switched = store.choose_environment(owner, mine, None, "Staging", Some(2), "agent:main").await?.unwrap();
+        assert_eq!(store.choose_environment(owner, org, theirs, None, "staging", None, "person").await?, Err(ChoiceError::NotYourAgent));
+        assert_eq!(store.choose_environment(owner, org, mine, None, "prod", None, "person").await?, Err(ChoiceError::NoSuchEnvironment));
+        let switched = store.choose_environment(owner, org, mine, None, "Staging", Some(2), "agent:main").await?.unwrap();
         assert_eq!(switched, vec!["ANTHROPIC_API_KEY".to_string(), "DEPLOY_TOKEN".to_string()]);
         assert_ne!(store.key_version(mine).await?, before);
         assert_eq!(store.provider_keys_for_agent(mine).await?.get("ANTHROPIC_API_KEY").map(String::as_str), Some("sk-ant-api03-staging-value"));
         assert_eq!(store.environment_for_agent(mine).await?.get("DEPLOY_TOKEN").map(String::as_str), Some("deploy-staging"));
         assert!(store.environment_for_agent(theirs).await?.is_empty());
-        assert_eq!(store.list_environment_choices(owner).await?.len(), 2);
-
+        assert_eq!(store.list_environment_choices(owner, org).await?.len(), 2);
         sqlx::query("UPDATE world_environment_choices SET expires_at = NOW() - INTERVAL '1 minute' WHERE agent_id = $1 AND name = 'DEPLOY_TOKEN'")
             .bind(mine)
             .execute(&pool)
@@ -344,10 +357,10 @@ mod tests {
             .await?;
         assert!(store.environment_for_agent(mine).await.is_err(), "a value copied onto another key must not decrypt");
 
-        assert_eq!(store.choose_environment(owner, mine, Some("ANTHROPIC_API_KEY"), "default", None, "person").await?.unwrap(), vec!["ANTHROPIC_API_KEY".to_string()]);
+        assert_eq!(store.choose_environment(owner, org, mine, Some("ANTHROPIC_API_KEY"), "default", None, "person").await?.unwrap(), vec!["ANTHROPIC_API_KEY".to_string()]);
         assert_eq!(store.provider_keys_for_agent(mine).await?.get("ANTHROPIC_API_KEY").map(String::as_str), Some("sk-ant-api03-default-value"));
-        assert!(store.delete_environment_variant(owner, "DEPLOY_TOKEN", "staging").await?);
-        assert!(store.list_environment_choices(owner).await?.is_empty());
+        assert!(store.delete_environment_variant(owner, org, "DEPLOY_TOKEN", "staging").await?);
+        assert!(store.list_environment_choices(owner, org).await?.is_empty());
         sqlx::query("UPDATE agent_profiles SET owner_user_id = $2 WHERE id = $1").bind(mine).bind(other).execute(&pool).await?;
         let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM world_environment_choices WHERE agent_id = $1").bind(mine).fetch_one(&pool).await?;
         assert_eq!(left, 0);

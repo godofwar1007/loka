@@ -496,13 +496,13 @@ impl WorldStore {
                 Err(_) => false,
             }
         });
-        let schedules = q("schedules", "SELECT to_jsonb(x) FROM schedules x WHERE x.agent_id = ANY($3) AND x.user_id = $1 AND $2::uuid IS NOT NULL").await?;
+        let schedules = q("schedules", "SELECT to_jsonb(x) FROM schedules x WHERE x.agent_id = ANY($3) AND x.user_id = $1 AND $2::uuid IS NOT NULL AND x.kind NOT IN ('action', 'script', 'http', 'tool')").await?;
         let feeds = q(
             "agent_feeds",
             "SELECT to_jsonb(x) - 'secret_ciphertext' - 'secret_nonce' FROM agent_feeds x WHERE x.agent_id = ANY($3) AND $1::uuid IS NOT NULL AND $2::uuid IS NOT NULL",
         )
         .await?;
-        let rules = q("world_rules", "SELECT to_jsonb(x) FROM world_rules x WHERE x.user_id = $1 AND (x.org_id IS NULL OR x.org_id = $2) AND cardinality($3::uuid[]) >= 0 ORDER BY x.position").await?;
+        let rules = q("world_rules", "SELECT to_jsonb(x) FROM world_rules x WHERE x.user_id = $1 AND x.org_id = $2 AND cardinality($3::uuid[]) >= 0 ORDER BY x.position").await?;
         let reports = q("world_reports", "SELECT to_jsonb(x) FROM world_reports x WHERE x.owner_user_id = $1 AND x.org_id = $2 AND cardinality($3::uuid[]) >= 0 ORDER BY x.created_at").await?;
         let regions = q("world_regions", "SELECT to_jsonb(x) FROM world_regions x WHERE x.owner_user_id = $1 AND x.org_id = $2 AND cardinality($3::uuid[]) >= 0").await?;
         let items = q(
@@ -544,7 +544,7 @@ impl WorldStore {
         };
         let practice_coach_prefs = q(
             "world_practice_coach_prefs",
-            "SELECT to_jsonb(p) FROM world_practice_coach_prefs p WHERE p.user_id = $1 AND p.agent_id = ANY($3) AND $2::uuid IS NOT NULL",
+            "SELECT to_jsonb(p) FROM world_practice_coach_prefs p WHERE p.user_id = $1 AND p.org_id = $2 AND p.agent_id = ANY($3)",
         )
         .await?;
         let quests = q("agent_tasks", "SELECT to_jsonb(x) FROM agent_tasks x WHERE x.user_id = $1 AND x.org_id = $2 AND cardinality($3::uuid[]) >= 0 ORDER BY x.created_at").await?;
@@ -1204,16 +1204,16 @@ impl WorldStore {
             let Some(agent) = id_of(pref, "agent_id").and_then(|id| ids.get(&id)).and_then(|n| Uuid::parse_str(n).ok()) else { continue };
             let Some(subject) = text_of(pref, "subject") else { continue };
             sqlx::query(
-                "INSERT INTO world_practice_coach_prefs (user_id, subject, agent_id) VALUES ($1, $2, $3)
-                 ON CONFLICT (user_id, subject) DO UPDATE SET agent_id = EXCLUDED.agent_id, updated_at = NOW()
-                 WHERE NOT EXISTS (SELECT 1 FROM agent_profiles a WHERE a.id = world_practice_coach_prefs.agent_id AND a.org_id = $4 AND a.archived_at IS NULL)",
+                "INSERT INTO world_practice_coach_prefs (user_id, org_id, subject, agent_id) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (user_id, org_id, subject) DO UPDATE SET agent_id = EXCLUDED.agent_id, updated_at = NOW()
+                 WHERE NOT EXISTS (SELECT 1 FROM agent_profiles a WHERE a.id = world_practice_coach_prefs.agent_id AND a.org_id = $2 AND a.archived_at IS NULL)",
             )
             .bind(user)
+            .bind(org)
             .bind(subject)
             .bind(agent)
-            .bind(org)
-                .execute(&mut *tx)
-                .await?;
+            .execute(&mut *tx)
+            .await?;
         }
 
         let source = bundle
@@ -1474,10 +1474,10 @@ mod tests {
         store.create_report(report("Plan", "Body")).await?;
         store.create_report(report("Index", "See [[Plan]].")).await?;
 
-        store.save_environment(owner, "OPENAI_API_KEY", "sk-test-value").await?;
-        store.set_environment_agents(owner, "OPENAI_API_KEY", &[agent.id]).await?;
-        store.save_environment(owner, "VAULTED_KEY", "op://Private/Item/credential").await?;
-        store.save_environment(other, "OTHER_KEY", "not-yours").await?;
+        store.save_environment(owner, home, "OPENAI_API_KEY", "sk-test-value").await?;
+        store.set_environment_agents(owner, home, "OPENAI_API_KEY", &[agent.id]).await?;
+        store.save_environment(owner, home, "VAULTED_KEY", "op://Private/Item/credential").await?;
+        store.save_environment(other, home, "OTHER_KEY", "not-yours").await?;
 
         let bundle = store.export_bundle(owner, home, Some("http://127.0.0.1:3000".into())).await?;
         assert_eq!((bundle.format.as_str(), bundle.version), (FORMAT, VERSION));

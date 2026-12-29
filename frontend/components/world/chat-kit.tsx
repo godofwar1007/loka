@@ -1391,7 +1391,7 @@ export function UnreadPill({ endRef, count }: { endRef: RefObject<HTMLElement | 
       <AnimatePresence>
         {open && (
           <motion.div key="unread" {...TOP_PILL} className="pointer-events-auto origin-top">
-            <button type="button" onClick={jump} className={cn(CHUNKY, "flex h-8 items-center gap-1.5 bg-w-alert px-2.5 text-w-xs font-semibold text-w-onalert")}>
+            <button type="button" onClick={jump} className={cn(CHUNKY, "flex h-8 items-center gap-1.5 bg-w-paper px-2.5 text-w-xs font-semibold text-w-ink")}>
               <ArrowUp size={13} weight="bold" />
               {count === 1 ? "1 new message" : `${count} new messages`}
             </button>

@@ -14,6 +14,13 @@ export const CHANGELOG: ChangelogEntry[] = [
   },
   {
     date: "2026-12-16",
+    title: "Isolated organizations and optional carry-forward setup",
+    items: [
+      "**Cleanly separated organizations**: each organization keeps its own tabs, layouts, to-dos, and chats across web, Mac, iPhone, and Apple Watch, and creating a new organization starts fresh with optional checkboxes to carry forward your main agent, personal rules, installed kit, or environment keys.",
+    ],
+  },
+  {
+    date: "2026-12-16",
     title: "Loka Marketplace, Eval and Hillclimb, and a lighter Mac app",
     items: [
       "**Loka Marketplace**: browse official Loka tools and skills in one place, with clear safety labels and one-click preview and install.",

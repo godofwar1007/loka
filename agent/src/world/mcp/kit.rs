@@ -90,13 +90,14 @@ impl Server {
             return Ok(String::new());
         }
         let owner = self.owner()?;
-        let stored = self.store.list_environment(owner).await?;
+        let org = self.caller.org_id.ok_or_else(|| anyhow!("agent has no organization"))?;
+        let stored = self.store.list_environment(owner, org).await?;
         let (mut wired, mut left) = (Vec::new(), Vec::new());
         for name in missing {
             match stored.iter().find(|entry| entry.name == name && !entry.vault).filter(|_| self.can(powers::MANAGE_POWERS)) {
                 Some(entry) => {
                     let ids: Vec<Uuid> = entry.agent_ids.iter().copied().chain([agent.id]).collect();
-                    self.store.set_environment_agents(owner, name, &ids).await?;
+                    self.store.set_environment_agents(owner, org, name, &ids).await?;
                     wired.push(name);
                 }
                 None => left.push(name),
@@ -111,11 +112,12 @@ impl Server {
         match name {
             "environment_keys" => {
                 if self.can(powers::OVERSEE) {
+                    let org = self.caller.org_id.ok_or_else(|| anyhow!("agent has no organization"))?;
                     let agents = self.store.list_agents_in(self.caller.org_id).await?;
-                    let entries = self.store.list_environment(self.owner()?).await?;
+                    let entries = self.store.list_environment(self.owner()?, org).await?;
                     let wanted = self
                         .store
-                        .wanted_keys(self.owner()?)
+                        .wanted_keys(self.owner()?, org)
                         .await?
                         .into_iter()
                         .map(|w| format!("\n{} wants: {}", w.agent_name, w.keys.join(", ")))
@@ -637,9 +639,10 @@ impl Server {
                 let key = need("key")?;
                 let target = self.managed_agent(need("agent")?).await?;
                 let owner = self.owner()?;
+                let org = self.caller.org_id.ok_or_else(|| anyhow!("agent has no organization"))?;
                 let entry = self
                     .store
-                    .list_environment(owner)
+                    .list_environment(owner, org)
                     .await?
                     .into_iter()
                     .find(|e| e.name == key)
@@ -649,7 +652,7 @@ impl Server {
                 if !revoke {
                     ids.push(target.id);
                 }
-                self.store.set_environment_agents(owner, key, &ids).await?;
+                self.store.set_environment_agents(owner, org, key, &ids).await?;
                 Ok(format!(
                     "{} {key} {} {}. It applies from their next session.",
                     if revoke { "Took" } else { "Granted" },

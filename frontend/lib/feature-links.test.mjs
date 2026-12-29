@@ -8,39 +8,40 @@ const session = "12345678-1234-4234-8234-123456789abc";
 const other = "abcdef12-3456-4789-abcd-ef1234567890";
 
 test("feature links recognize the exact same-origin Workshop diff and workspace", () => {
-  assert.deepEqual(featureLinkFromHref(`${origin}/world?workbench=${session}&diff=${session}`, origin), { kind: "workbench", sessionId: session });
+  assert.deepEqual(featureLinkFromHref(`${origin}/app?workbench=${session}&diff=${session}`, origin), { kind: "workbench", sessionId: session });
+  assert.deepEqual(featureLinkFromHref(`${origin}/app?report=${other}&workspace=1`, origin), { kind: "workspace", reportId: other });
   assert.deepEqual(featureLinkFromHref(`${origin}/world?report=${other}&workspace=1`, origin), { kind: "workspace", reportId: other });
-  assert.deepEqual(featureLinkFromHref(`${origin}/world?report=ABCDEF12-3456-4789-ABCD-EF1234567890&workspace=1&item=Focus_Note-7`, origin), {
+  assert.deepEqual(featureLinkFromHref(`${origin}/app?report=ABCDEF12-3456-4789-ABCD-EF1234567890&workspace=1&item=Focus_Note-7`, origin), {
     kind: "workspace",
     reportId: other,
     item: "Focus_Note-7",
   });
-  assert.deepEqual(featureLinkFromHref(`${origin}/world?report=${other}&workspace=1&item=not%20valid`, origin), { kind: "workspace", reportId: other });
-  assert.equal(featureLinkFromHref(`${origin}/world?report=${other}&item=Focus_Note-7`, origin), null);
+  assert.deepEqual(featureLinkFromHref(`${origin}/app?report=${other}&workspace=1&item=not%20valid`, origin), { kind: "workspace", reportId: other });
+  assert.equal(featureLinkFromHref(`${origin}/app?report=${other}&item=Focus_Note-7`, origin), null);
 });
 
 test("workspace links preserve their exact focused item through parsing", () => {
   const href = workspaceHref(origin, other, "Focus_Note-7");
-  assert.equal(href, `${origin}/world?report=${other}&item=Focus_Note-7&workspace=1`);
+  assert.equal(href, `${origin}/app?report=${other}&item=Focus_Note-7&workspace=1`);
   assert.deepEqual(featureLinkFromHref(href, origin), { kind: "workspace", reportId: other, item: "Focus_Note-7" });
   assert.deepEqual(featureLinkFromHref(workspaceHref(origin, other), origin), { kind: "workspace", reportId: other });
 });
 
 test("Workshop links stay bound to one exact session on this Loka", () => {
-  assert.equal(featureLinkFromHref(`${origin}/world?workbench=${session}&diff=${other}`, origin), null);
-  assert.equal(featureLinkFromHref(`${origin}/world?workbench=12345678&diff=12345678`, origin), null);
-  assert.equal(featureLinkFromHref(`https://outside.example/world?workbench=${session}&diff=${session}`, origin), null);
-  assert.equal(featureLinkFromHref(`https://outside.example/world?report=${other}&workspace=1`, origin), null);
-  assert.equal(featureLinkFromHref(`${origin}/world?workbench=${session}`, origin), null);
-  assert.equal(externalFeatureHref(`https://outside.example/world?workbench=${session}&diff=${session}`), true);
-  assert.equal(externalFeatureHref(`https://outside.example/world?report=${other}&workspace=1`), true);
-  assert.equal(externalFeatureHref(`${origin}/world?report=${other}&workspace=1&item=note`), true);
-  assert.equal(externalFeatureHref(`${origin}/world?report=${other}&item=note`), false);
+  assert.equal(featureLinkFromHref(`${origin}/app?workbench=${session}&diff=${other}`, origin), null);
+  assert.equal(featureLinkFromHref(`${origin}/app?workbench=12345678&diff=12345678`, origin), null);
+  assert.equal(featureLinkFromHref(`https://outside.example/app?workbench=${session}&diff=${session}`, origin), null);
+  assert.equal(featureLinkFromHref(`https://outside.example/app?report=${other}&workspace=1`, origin), null);
+  assert.equal(featureLinkFromHref(`${origin}/app?workbench=${session}`, origin), null);
+  assert.equal(externalFeatureHref(`https://outside.example/app?workbench=${session}&diff=${session}`), true);
+  assert.equal(externalFeatureHref(`https://outside.example/app?report=${other}&workspace=1`), true);
+  assert.equal(externalFeatureHref(`${origin}/app?report=${other}&workspace=1&item=note`), true);
+  assert.equal(externalFeatureHref(`${origin}/app?report=${other}&item=note`), false);
 });
 
 test("consuming a Workshop diff keeps unrelated navigation and refuses another session", () => {
-  assert.equal(consumeDiffHref(`${origin}/world?quest=${other}&diff=${session}#changes`, session), `/world?quest=${other}#changes`);
-  assert.equal(consumeDiffHref(`${origin}/world?diff=${other}`, session), null);
+  assert.equal(consumeDiffHref(`${origin}/app?quest=${other}&diff=${session}#changes`, session), `/app?quest=${other}#changes`);
+  assert.equal(consumeDiffHref(`${origin}/app?diff=${other}`, session), null);
 });
 
 test("chat feature links use the existing openers and Workshop diff mode", () => {

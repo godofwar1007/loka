@@ -696,8 +696,8 @@ mod tests {
             sqlx::raw_sql(include_str!("../../migrations/040_world_environment.sql")).execute(&pool).await?;
             sqlx::raw_sql(include_str!("../../migrations/096_shared_keys.sql")).execute(&pool).await?;
             sqlx::raw_sql(include_str!("../../migrations/076_agent_omp_configs.sql")).execute(&pool).await?;
-            sqlx::raw_sql(crate::orgs::ORG_COLUMNS_FOR_TESTS).execute(&pool).await?;
             sqlx::raw_sql(include_str!("../../migrations/126_key_environments.sql")).execute(&pool).await?;
+            sqlx::raw_sql(crate::orgs::ORG_COLUMNS_FOR_TESTS).execute(&pool).await?;
             sqlx::raw_sql(include_str!("../../migrations/137_vault_references.sql")).execute(&pool).await?;
             let owner = Uuid::new_v4();
             let agent = Uuid::new_v4();
@@ -715,10 +715,10 @@ mod tests {
             let skipped = store.resolved_omp_config(agent, "omp").await?.unwrap();
             assert!(!skipped.models_yml.contains("mine"));
             assert!(skipped.secrets.is_empty());
-            store.save_environment(owner, "MINE_KEY", "mine-secret").await?;
-            store.save_environment(owner, "TEAM_TOKEN", "team-secret").await?;
-            store.set_environment_agents(owner, "MINE_KEY", &[agent]).await?;
-            store.set_environment_agents(owner, "TEAM_TOKEN", &[agent]).await?;
+            store.save_environment(owner, crate::orgs::DEFAULT_ORG, "MINE_KEY", "mine-secret").await?;
+            store.save_environment(owner, crate::orgs::DEFAULT_ORG, "TEAM_TOKEN", "team-secret").await?;
+            store.set_environment_agents(owner, crate::orgs::DEFAULT_ORG, "MINE_KEY", &[agent]).await?;
+            store.set_environment_agents(owner, crate::orgs::DEFAULT_ORG, "TEAM_TOKEN", &[agent]).await?;
             let resolved = store.resolved_omp_config(agent, "omp").await?.unwrap();
             assert!(resolved.models_yml.contains("mine-secret"));
             assert!(resolved.models_yml.contains("Bearer team-secret"));

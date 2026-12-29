@@ -3,6 +3,7 @@
 import { ErrorState, InlineError } from "./error-ui";
 import { TOAST_CARD, TOAST_INNER, TOAST_TILE } from "./toast-kit";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { DndContext, DragOverlay, PointerSensor, pointerWithin, useDraggable, useDroppable, useSensor, useSensors, type DragEndEvent, type DragOverEvent, type DragStartEvent } from "@dnd-kit/core";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
 import { Alarm, ArrowsOut, BellRinging, CalendarBlank, CaretRight, CheckSquare, CircleHalf, Clock, Copy, Flag, LinkSimple, Notepad, Plus, Quotes, Square, UserCircle, X, Check, type Icon } from "@phosphor-icons/react";
@@ -17,7 +18,9 @@ import { BTN_PRIMARY_SM, BTN_SECONDARY_SM, CHUNKY, ITEM_CARD, MODAL, PILL_INFO, 
 import { BoardColumn } from "./board-kit";
 import { StatusIcon } from "./quest-ui";
 import { MOVE_FAILED, moveFailureNote, placeOpenTodo, shouldAutoDismissTodoPeek, type TodoPeekOutcome } from "@/lib/todo-board";
-import { createTrailingLoader, latestOnly, type TrailingLoader } from "@/lib/latest";
+import { latestOnly } from "@/lib/latest";
+import { qk } from "@/lib/query-keys";
+import { todosQueryOptions, useWorldScopeTag } from "@/lib/world-queries";
 import { AgentFace } from "./channel-ui";
 import { GHOST_ICON_BTN } from "./settings-shell";
 import { MENU, WSelect } from "./controls";
@@ -46,7 +49,7 @@ const FAILED_MS = 6000;
 type MoveStep = "up" | "down" | "left" | "right";
 const MOVE_KEYS: Record<string, MoveStep> = { ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right" };
 const SAVE_FAILED = "Could not save that change, so it is back as it was.";
-const todoCache: { list: Todo[] | null } = { list: null };
+const EMPTY_TODOS: Todo[] = [];
 const COLUMN_STATUS: Record<string, string> = { todo: "todo", progress: "in_progress", done: "done", cancelled: "cancelled" };
 const columnMark = (column: string, size = 12) => <StatusIcon status={COLUMN_STATUS[column] ?? "todo"} size={size} />;
 
@@ -673,25 +676,24 @@ function sortOpen(list: Todo[]): Todo[] {
 }
 
 export function TodoPeek({ id, agents, onClose, onExpand }: { id: string; agents: WorldAgent[]; onClose: () => void; onExpand: () => void }) {
-  const [todo, setTodo] = useState<Todo | null>(() => todoCache.list?.find((t) => t.id === id) ?? null);
-  const [missing, setMissing] = useState(false);
+  const scopeTag = useWorldScopeTag();
+  const queryClient = useQueryClient();
+  const todosKey = useMemo(() => qk.scoped(scopeTag).todos(), [scopeTag]);
+  const todosQuery = useQuery(todosQueryOptions(scopeTag));
+  const todo = useMemo(() => todosQuery.data?.find((t) => t.id === id) ?? null, [todosQuery.data, id]);
+  const missing = (todosQuery.isFetched || todosQuery.isError) && !todo;
   const [error, setError] = useState<string | null>(null);
   const now = useNow(30_000);
   const load = useCallback(() => {
-    void worldApi
-      .todos()
-      .then((list) => {
-        todoCache.list = list;
-        const found = list.find((t) => t.id === id) ?? null;
-        setTodo(found);
-        if (!found) setMissing(true);
-      })
-      .catch(() => setMissing(true));
-  }, [id]);
-  useEffect(load, [load]);
+    void queryClient.invalidateQueries({ queryKey: todosKey });
+  }, [queryClient, todosKey]);
   useEffect(() => {
-    if (missing && !todo) onClose();
-  }, [missing, todo, onClose]);
+    window.addEventListener("world:todos-stale", load);
+    return () => window.removeEventListener("world:todos-stale", load);
+  }, [load]);
+  useEffect(() => {
+    if (missing) onClose();
+  }, [missing, onClose]);
   const patch = (
     change: Partial<Todo>,
     send: Parameters<typeof worldApi.updateTodo>[1],
@@ -699,11 +701,11 @@ export function TodoPeek({ id, agents, onClose, onExpand }: { id: string; agents
     failureMessage = SAVE_FAILED,
   ) => {
     setError(null);
-    setTodo((current) => (current ? { ...current, ...change } : current));
+    queryClient.setQueryData<Todo[]>(todosKey, (prev) => (prev ? prev.map((t) => (t.id === id ? { ...t, ...change } : t)) : prev));
     void worldApi
       .updateTodo(id, send)
       .then((saved) => {
-        setTodo(saved);
+        queryClient.setQueryData<Todo[]>(todosKey, (prev) => (prev ? prev.map((t) => (t.id === id ? saved : t)) : [saved]));
         window.dispatchEvent(new Event("world:todos-stale"));
         if (shouldAutoDismissTodoPeek(outcome, true)) onClose();
       })
@@ -745,16 +747,23 @@ export function focusTodo(id: string, full = false) {
 }
 
 export function TodoBoard({ active = true, agents, filter = "", focus, onNavigate, onFailed }: { active?: boolean; agents: WorldAgent[]; filter?: string; focus?: { todo: Todo; nonce: number } | null; onNavigate?: (todo: Todo) => void; onFailed?: (failed: boolean) => void }) {
-  const [todos, setTodos] = useState<Todo[]>(() => todoCache.list ?? []);
-  const [loaded, setLoaded] = useState(() => todoCache.list !== null);
-  const [loadFailed, setLoadFailed] = useState(false);
+  const scopeTag = useWorldScopeTag();
+  const queryClient = useQueryClient();
+  const todosKey = useMemo(() => qk.scoped(scopeTag).todos(), [scopeTag]);
+  const todosQuery = useQuery(todosQueryOptions(scopeTag));
+  const todos = todosQuery.data ?? EMPTY_TODOS;
+  const loaded = todosQuery.isFetched || todosQuery.data !== undefined;
+  const loadFailed = todosQuery.isError && todosQuery.data === undefined;
   const failedShown = loadFailed && !todos.length;
   useEffect(() => {
     onFailed?.(failedShown);
   }, [failedShown, onFailed]);
-  useEffect(() => {
-    if (loaded) todoCache.list = todos;
-  }, [todos, loaded]);
+  const setTodos = useCallback(
+    (update: (prev: Todo[]) => Todo[]) => {
+      queryClient.setQueryData<Todo[]>(todosKey, (prev) => update(prev ?? []));
+    },
+    [queryClient, todosKey],
+  );
   const [pending, setPending] = useState<Record<string, number>>({});
   const [dragging, setDragging] = useState<string | null>(null);
   const [over, setOver] = useState<{ column: Column; before: string | null } | null>(null);
@@ -766,12 +775,11 @@ export function TodoBoard({ active = true, agents, filter = "", focus, onNavigat
   const boardRef = useRef<HTMLElement>(null);
   const [now, setNow] = useState(() => Date.now());
   const pendingRef = useRef(pending);
-  const loader = useRef<TrailingLoader | null>(null);
   pendingRef.current = pending;
 
   const load = useCallback(() => {
-    loader.current?.request();
-  }, []);
+    void queryClient.invalidateQueries({ queryKey: todosKey });
+  }, [queryClient, todosKey]);
 
   const focusedNonce = useRef(0);
   useEffect(() => {
@@ -794,21 +802,9 @@ export function TodoBoard({ active = true, agents, filter = "", focus, onNavigat
   };
 
   useEffect(() => {
-    const current = createTrailingLoader(worldApi.todos, (next) => {
-      setTodos(next);
-      setLoaded(true);
-      setLoadFailed(false);
-    }, () => {
-      setLoadFailed(todoCache.list === null);
-      setLoaded(true);
-    });
-    loader.current = current;
-    current.request();
     window.addEventListener("world:todos-stale", load);
     const tick = window.setInterval(() => setNow(Date.now()), 60_000);
     return () => {
-      current.stop();
-      if (loader.current === current) loader.current = null;
       window.removeEventListener("world:todos-stale", load);
       window.clearInterval(tick);
     };
@@ -928,6 +924,7 @@ export function TodoBoard({ active = true, agents, filter = "", focus, onNavigat
     const base: Todo = {
       id: tempId,
       owner_user_id: "",
+      org_id: "",
       text,
       status: "open",
       priority: 2,
@@ -1025,7 +1022,7 @@ export function TodoBoard({ active = true, agents, filter = "", focus, onNavigat
   if (loadFailed && !todos.length)
     return (
       <section className="grid min-h-0 flex-1 place-items-center">
-        <ErrorState size="lg" title="Your to-dos could not load" description="Check your connection and try again." onRetry={() => loader.current?.request()} />
+        <ErrorState size="lg" title="Your to-dos could not load" description="Check your connection and try again." onRetry={load} />
       </section>
     );
 

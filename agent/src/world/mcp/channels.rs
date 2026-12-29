@@ -59,9 +59,9 @@ pub(super) fn post_to_channel_text(args: &Value) -> Result<&str> {
 
 impl Server {
     pub(super) async fn github_feed_note(&self, agent: &WorldAgent) -> Result<&'static str> {
-        let on = match agent.owner_user_id {
-            Some(owner) => self.store.github_feed_settings(owner).await?.enabled,
-            None => false,
+        let on = match (agent.owner_user_id, agent.org_id) {
+            (Some(owner), Some(org)) => self.store.github_feed_settings(owner, org).await?.enabled,
+            _ => false,
         };
         Ok(if on {
             "\nGitHub events come from your person's GitHub notifications, read on their Mac, so you hear about threads they are part of (authored, review requests, mentions, comments, CI, subscriptions). Bursts are grouped into one turn. To follow one pull request instead of everything, subscribe with pr: owner/repo#123."
@@ -71,8 +71,8 @@ impl Server {
     }
 
     pub(super) async fn slack_channel_id(&self, agent: &WorldAgent, name: &str) -> Result<String> {
-        if let Some(owner) = agent.owner_user_id {
-            if let Some(id) = self.store.slack_channel_named(owner, name).await? {
+        if let (Some(owner), Some(org)) = (agent.owner_user_id, agent.org_id) {
+            if let Some(id) = self.store.slack_channel_named(owner, org, name).await? {
                 return Ok(id);
             }
         }

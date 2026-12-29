@@ -77,8 +77,9 @@ async fn main() -> anyhow::Result<()> {
         });
     }
     let config = config::load()?;
-
-    let world = loka_shared::world::WorldStore::new(db.pool().clone());
+    let (default_cli, default_model) = config.default_backend();
+    let world = loka_shared::world::WorldStore::new(db.pool().clone())
+        .with_default_backend(default_cli, default_model);
     if loka_shared::environment::rotating() {
         match world.rotate_environment_key().await {
             Ok(rotation) => tracing::info!(

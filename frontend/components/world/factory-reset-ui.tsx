@@ -57,7 +57,7 @@ export function FactoryResetSection() {
         } catch {}
       }
       await clearClientCachesForReset(queryClient);
-      window.location.replace("/world");
+      window.location.replace("/app");
     } catch (e) {
       markLocalFactoryResetInFlight(false);
       setState((prev) => ({

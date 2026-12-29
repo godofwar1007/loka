@@ -6002,20 +6002,23 @@ mod tests {
                 .await?;
         }
         for key in ["SAFE_KEY", "PROD_KEY"] {
-            sqlx::query("INSERT INTO world_environment (owner_user_id, name, ciphertext, nonce) VALUES ($1, $2, '\\x00', '\\x000000000000000000000000')")
+            sqlx::query("INSERT INTO world_environment (owner_user_id, org_id, name, ciphertext, nonce) VALUES ($1, $2, $3, '\\x00', '\\x000000000000000000000000')")
                 .bind(owner)
+                .bind(crate::orgs::DEFAULT_ORG)
                 .bind(key)
                 .execute(&pool)
                 .await?;
         }
-        sqlx::query("INSERT INTO world_environment_agents (owner_user_id, name, agent_id) VALUES ($1, 'SAFE_KEY', $2)")
+        sqlx::query("INSERT INTO world_environment_agents (owner_user_id, org_id, name, agent_id) VALUES ($1, $2, 'SAFE_KEY', $3)")
             .bind(owner)
+            .bind(crate::orgs::DEFAULT_ORG)
             .bind(parent_id)
             .execute(&pool)
             .await?;
         for key in ["SAFE_KEY", "PROD_KEY"] {
-            sqlx::query("INSERT INTO world_environment_agents (owner_user_id, name, agent_id) VALUES ($1, $2, $3)")
+            sqlx::query("INSERT INTO world_environment_agents (owner_user_id, org_id, name, agent_id) VALUES ($1, $2, $3, $4)")
                 .bind(owner)
+                .bind(crate::orgs::DEFAULT_ORG)
                 .bind(key)
                 .bind(child_id)
                 .execute(&pool)

@@ -121,7 +121,7 @@ export function KitPreviewClient({
               </ul>
             )}
             <div className="flex flex-wrap gap-2 pt-1">
-              <Link href="/world" className={BTN_PRIMARY}>
+              <Link href="/app" className={BTN_PRIMARY}>
                 <ArrowSquareOut size={15} weight="bold" />
                 Open in Loka
               </Link>
@@ -211,7 +211,7 @@ export function KitPreviewClient({
                 <FileArrowDown size={15} weight="bold" />
                 Download file
               </button>
-              <Link href="/world" className={BTN_SECONDARY}>
+              <Link href="/app" className={BTN_SECONDARY}>
                 Open Loka
               </Link>
             </>

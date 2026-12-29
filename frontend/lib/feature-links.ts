@@ -10,7 +10,7 @@ export function validFeatureItem(item: string | null | undefined): item is strin
 }
 
 export function workspaceHref(origin: string, reportId: string, item?: string): string {
-  const url = new URL("/world", origin);
+  const url = new URL("/app", origin);
   url.searchParams.set("report", reportId);
   if (item) url.searchParams.set("item", item);
   url.searchParams.set("workspace", "1");
@@ -21,7 +21,8 @@ export function featureLinkFromHref(href: string | null | undefined, origin: str
   if (!href || !/^https?:/i.test(href)) return null;
   try {
     const url = new URL(href);
-    if (url.origin !== origin || url.pathname.replace(/\/$/, "") !== "/world") return null;
+    const path = url.pathname.replace(/\/$/, "");
+    if (url.origin !== origin || (path !== "/app" && path !== "/world")) return null;
     const sessionId = url.searchParams.get("workbench");
     if (sessionId && EXACT_ID.test(sessionId) && url.searchParams.get("diff") === sessionId) {
       return { kind: "workbench", sessionId: sessionId.toLowerCase() };

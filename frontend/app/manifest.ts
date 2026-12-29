@@ -7,7 +7,7 @@ export default function manifest(): MetadataRoute.Manifest {
     description: "A workspace for persistent AI agents that take tasks and ship real work.",
     categories: ["developer", "productivity"],
     lang: "en",
-    start_url: "/world",
+    start_url: "/app",
     display: "standalone",
     background_color: "#eef6fd",
     theme_color: "#eef6fd",

@@ -40,7 +40,8 @@ export function messageRefFromHref(href?: string | null): string | null {
   if (typeof window === "undefined") return null;
   try {
     const url = new URL(href, window.location.origin);
-    if (url.pathname.replace(/\/$/, "") !== "/world") return null;
+    const path = url.pathname.replace(/\/$/, "");
+    if (path !== "/app" && path !== "/world") return null;
     const ref = url.searchParams.get("msg");
     return ref && REF.test(ref) ? ref : null;
   } catch {
@@ -49,7 +50,7 @@ export function messageRefFromHref(href?: string | null): string | null {
 }
 
 export function messageUrl(ref: string): string {
-  return `${window.location.origin}/world?msg=${ref}`;
+  return `${window.location.origin}/app?msg=${ref}`;
 }
 
 export type WorldLinkKind = "quest" | "report" | "todo" | "practice" | "team" | "list" | "place" | "region";
@@ -59,14 +60,15 @@ const WORLD_ID = /^[0-9a-fA-F][0-9a-fA-F-]{5,35}$/;
 const EXACT_WORLD_ID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 export function worldUrl(kind: WorldLinkKind, id: string): string {
-  return `${window.location.origin}/world?${kind}=${id}`;
+  return `${window.location.origin}/app?${kind}=${id}`;
 }
 
 export function worldRefFromHref(href?: string | null): { kind: WorldLinkKind; ref: string; item?: string } | null {
   if (!href || typeof window === "undefined" || !/^https?:/i.test(href)) return null;
   try {
     const url = new URL(href);
-    if (url.pathname.replace(/\/$/, "") !== "/world") return null;
+    const path = url.pathname.replace(/\/$/, "");
+    if (path !== "/app" && path !== "/world") return null;
     for (const kind of WORLD_LINK_KINDS) {
       const ref = url.searchParams.get(kind);
       if (!ref || !(kind === "practice" ? ATTEMPT_ID : EXACT_WORLD_LINK_KINDS.has(kind) ? EXACT_WORLD_ID : WORLD_ID).test(ref)) continue;

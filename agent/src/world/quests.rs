@@ -2029,8 +2029,8 @@ mod tests {
         let ungranted = arm_report_pr_action(&store, &agent, Some(&task), &merge_report(head), None, false).await;
         assert!(matches!(ungranted, ReportPrActionOutcome::Refused(_)), "must fail closed without allow rule: {ungranted:?}");
 
-        let rule = store.create_rule(Some(owner), None, "allow", "Merge reviewed PRs in Acme/Shop").await?;
-        store.set_rule_repos(rule.id, owner, None, &["Acme/Shop".to_string()]).await?.expect("allow rule");
+        let rule = store.create_rule(Some(owner), Some(loka_shared::orgs::DEFAULT_ORG), "allow", "Merge reviewed PRs in Acme/Shop").await?;
+        store.set_rule_repos(rule.id, owner, loka_shared::orgs::DEFAULT_ORG, false, &["Acme/Shop".to_string()]).await?.expect("allow rule");
 
         let no_review = arm_report_pr_action(&store, &agent, Some(&task), &merge_report(head), None, false).await;
         assert!(matches!(&no_review, ReportPrActionOutcome::Refused(r) if r.contains("review")), "must fail closed without review approval: {no_review:?}");

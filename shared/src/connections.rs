@@ -68,7 +68,7 @@ pub fn google_oauth_configured() -> bool {
 
 pub fn sanitize_return_to(raw: Option<&str>) -> String {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return "/world".to_string();
+        return "/app".to_string();
     };
     if raw.len() > 256
         || !raw.starts_with('/')
@@ -76,7 +76,7 @@ pub fn sanitize_return_to(raw: Option<&str>) -> String {
         || raw.contains('\\')
         || raw.chars().any(|c| c.is_control())
     {
-        return "/world".to_string();
+        return "/app".to_string();
     }
     raw.to_string()
 }
@@ -1240,11 +1240,11 @@ mod tests {
 
     #[test]
     fn sanitizes_return_to_against_open_redirects() {
-        assert_eq!(sanitize_return_to(Some("/world?tab=1")), "/world?tab=1");
-        assert_eq!(sanitize_return_to(None), "/world");
-        assert_eq!(sanitize_return_to(Some("https://evil.example")), "/world");
-        assert_eq!(sanitize_return_to(Some("//evil.example/path")), "/world");
-        assert_eq!(sanitize_return_to(Some("/world\r\nSet-Cookie: bad=1")), "/world");
+        assert_eq!(sanitize_return_to(Some("/app?tab=1")), "/app?tab=1");
+        assert_eq!(sanitize_return_to(None), "/app");
+        assert_eq!(sanitize_return_to(Some("https://evil.example")), "/app");
+        assert_eq!(sanitize_return_to(Some("//evil.example/path")), "/app");
+        assert_eq!(sanitize_return_to(Some("/app\r\nSet-Cookie: bad=1")), "/app");
     }
 
     #[test]
@@ -1340,7 +1340,7 @@ mod tests {
         }
 
         let (oauth_state, challenge) = store
-            .create_oauth_state(user_id, org_a, "google_calendar", Some("/world"), Some(agent_a))
+            .create_oauth_state(user_id, org_a, "google_calendar", Some("/app"), Some(agent_a))
             .await?;
         assert!(store.consume_oauth_state(&oauth_state, other_user_id, org_a).await.is_err());
         assert!(store.consume_oauth_state(&oauth_state, user_id, org_b).await.is_err());

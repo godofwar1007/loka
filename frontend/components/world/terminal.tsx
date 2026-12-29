@@ -216,6 +216,7 @@ function animatePanes(root: HTMLElement, before: Map<string, PaneBox>) {
 
 export function TerminalPanel({
   meId,
+  orgId = null,
   onClose,
   onMinimize,
   readerRef,
@@ -233,6 +234,7 @@ export function TerminalPanel({
   onTitle,
 }: {
   meId: string | null;
+  orgId?: string | null;
   onClose: () => void;
   onMinimize?: () => void;
   readerRef?: MutableRefObject<TerminalReader | null>;
@@ -251,7 +253,7 @@ export function TerminalPanel({
 }) {
   const workshop = source.kind === "workshop" ? source.sessionKey : null;
   const embed = source.kind === "embed" ? source : null;
-  const storageKey = workshop ? workshopLayoutKey(workshop) : embed ? embedLayoutKey(embed.key) : layoutKey(meId);
+  const storageKey = workshop ? workshopLayoutKey(workshop) : embed ? embedLayoutKey(embed.key) : layoutKey(meId, orgId);
   const devicesPanel = !workshop && !embed;
   const docked = devicesPanel && inPane;
   const profile = useMemo(() => keyProfile(isDesktopApp()), []);

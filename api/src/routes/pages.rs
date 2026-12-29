@@ -68,7 +68,7 @@ pub async fn frame(
     Path(id): Path<Uuid>,
 ) -> Result<Response, StatusCode> {
     if !framed(&headers) {
-        return Ok(Redirect::to(&format!("/world?report={id}")).into_response());
+        return Ok(Redirect::to(&format!("/app?report={id}")).into_response());
     }
     let report = super::reports::readable_page(&state, user.0, role, id).await?;
     if !report.is_html() {

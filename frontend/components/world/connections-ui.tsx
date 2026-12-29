@@ -131,7 +131,7 @@ export function ConnectCard({ provider }: { provider: string }) {
     setError(null);
     setFallbackNote(null);
     try {
-      const returnTo = typeof window !== "undefined" ? `${window.location.pathname}${window.location.search}` : "/world";
+      const returnTo = typeof window !== "undefined" ? `${window.location.pathname}${window.location.search}` : "/app";
       const res = await worldApi.startConnection(spec.provider, {
         return_to: returnTo,
         use_api_key: useApiKey,
@@ -333,7 +333,7 @@ function ConnectorCard({
     setFallbackNote(null);
     try {
       const res = await worldApi.startConnection(spec.provider, {
-        return_to: "/world",
+        return_to: "/app",
         use_api_key: useApiKey,
       });
       if (res.mode === "oauth" && res.auth_url) {

@@ -193,14 +193,16 @@ impl Server {
 
     async fn member_target(&self, entry: &str, owner: Uuid) -> Result<(&'static str, Uuid)> {
         if let Some(person) = entry.strip_prefix("person:") {
+            let org = self.caller.org_id.ok_or_else(|| anyhow!("agent has no organization"))?;
             let id = sqlx::query_scalar::<_, Uuid>(
                 "SELECT u.id FROM users u
                  WHERE (lower(u.email) = lower($2) OR lower(u.name) = lower($2))
-                   AND (u.id = $1 OR EXISTS (SELECT 1 FROM world_trusted t WHERE t.owner_user_id = $1 AND t.user_id = u.id))
+                   AND (u.id = $1 OR EXISTS (SELECT 1 FROM world_trusted t WHERE t.owner_user_id = $1 AND t.org_id = $3 AND t.user_id = u.id))
                  LIMIT 1",
             )
             .bind(owner)
             .bind(person.trim())
+            .bind(org)
             .fetch_optional(self.store.pool())
             .await?
             .ok_or_else(|| anyhow!(loka_shared::rooms::NOT_TRUSTED))?;

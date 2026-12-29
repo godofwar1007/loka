@@ -259,7 +259,7 @@ export function useWorldEngine(deps: WorldEngineDeps) {
           setVisited((v) => {
             if (to === HEARTH || v.includes(to)) return v;
             const next = [...v, to];
-            saveVisited(meRef.current?.id ?? null, next);
+            saveVisited(meRef.current?.id ?? null, next, meRef.current?.org?.id ?? null);
             return next;
           });
         };

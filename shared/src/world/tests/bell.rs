@@ -821,7 +821,7 @@ async fn rule_domain_round_trips_and_clears_in_db() -> Result<()> {
     assert_eq!(created.domain, None);
 
     let scoped = store
-        .set_rule_domain(created.id, owner, None, Some("Ops-Fleet"))
+        .set_rule_domain(created.id, owner, org, false, Some("Ops-Fleet"))
         .await?
         .expect("rule updated");
     assert_eq!(scoped.domain.as_deref(), Some("ops-fleet"));
@@ -833,7 +833,7 @@ async fn rule_domain_round_trips_and_clears_in_db() -> Result<()> {
     assert!(search.rules.iter().any(|r| r.id == created.id));
 
     let cleared = store
-        .set_rule_domain(created.id, owner, None, None)
+        .set_rule_domain(created.id, owner, org, false, None)
         .await?
         .expect("rule cleared");
     assert_eq!(cleared.domain, None);
@@ -1439,7 +1439,7 @@ async fn unified_notifications_dedupe_read_sync_and_smart_reply_settlement() -> 
         .await?;
 
     let cleared_fyi = store
-        .mark_conversation_read(owner, ConversationScope::Agent, agent, None)
+        .mark_conversation_read(owner, None, ConversationScope::Agent, agent, None)
         .await?;
     assert!(!cleared_fyi.is_empty());
     let remaining_kinds: Vec<String> = sqlx::query_scalar(

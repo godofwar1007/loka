@@ -1131,6 +1131,7 @@ pub fn build_registry() -> ContractRegistry {
     let todo_pop = Todo {
         id: todo_id,
         owner_user_id: user_id,
+        org_id,
         text: "Review generated contracts".into(),
         priority: 1,
         position: Some(1.0),
@@ -1153,6 +1154,7 @@ pub fn build_registry() -> ContractRegistry {
     let todo_min = Todo {
         id: todo_id,
         owner_user_id: user_id,
+        org_id,
         text: "Simple task".into(),
         priority: 2,
         position: None,
@@ -2590,6 +2592,7 @@ pub fn build_registry() -> ContractRegistry {
             fields: vec![
                 FieldSpec::req("id", "string", JsonKind::String),
                 FieldSpec::req("owner_user_id", "string", JsonKind::String),
+                FieldSpec::req("org_id", "string", JsonKind::String),
                 FieldSpec::req("text", "string", JsonKind::String),
                 FieldSpec::req("priority", "number", JsonKind::Number),
                 FieldSpec::req_null("position", "number", JsonKind::Number),

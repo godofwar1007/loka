@@ -430,11 +430,13 @@ pub struct NewAction<'a> {
 
 impl WorldStore {
     pub async fn grants_repo(&self, owner: Option<Uuid>, org: Option<Uuid>, repo: &str, agent: Uuid, teams: &[Uuid]) -> Result<bool> {
+        let org = org.unwrap_or(crate::orgs::DEFAULT_ORG);
         Ok(sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (
                SELECT 1 FROM world_rules
                WHERE enabled AND scope = 'allow'
-                 AND ((user_id IS NULL AND org_id = $2) OR (user_id = $1 AND (org_id IS NULL OR org_id = $2)))
+                 AND org_id = $2
+                 AND (user_id IS NULL OR user_id = $1)
                  AND EXISTS (SELECT 1 FROM unnest(github_repos) granted WHERE lower(granted) = lower($3))
                  AND (cardinality(task_kinds) = 0 OR 'task' = ANY(task_kinds))
                  AND ((cardinality(agent_ids) = 0 AND cardinality(team_ids) = 0) OR $4 = ANY(agent_ids) OR team_ids && $5))",
@@ -504,22 +506,23 @@ impl WorldStore {
         }))
     }
 
-    pub async fn set_rule_repos(&self, id: Uuid, user_id: Uuid, global_org: Option<Uuid>, repos: &[String]) -> Result<Option<crate::world::WorldRule>> {
+    pub async fn set_rule_repos(&self, id: Uuid, user_id: Uuid, org: Uuid, admin: bool, repos: &[String]) -> Result<Option<crate::world::WorldRule>> {
         let repos = clean_rule_repos(repos)?;
-        self.materialize_default(id, user_id).await?;
+        self.materialize_default(id, user_id, org).await?;
         let updated = sqlx::query_as::<_, crate::world::WorldRule>(
-            "UPDATE world_rules SET github_repos = $4, updated_at = NOW()
-             WHERE id = $1 AND (user_id = $2 OR (user_id IS NULL AND org_id = $3))
+            "UPDATE world_rules SET github_repos = $5, updated_at = NOW()
+             WHERE id = $1 AND org_id = $3 AND (user_id = $2 OR ($4 AND user_id IS NULL))
              RETURNING *",
         )
         .bind(id)
         .bind(user_id)
-        .bind(global_org)
+        .bind(org)
+        .bind(admin)
         .bind(repos)
         .fetch_optional(self.pool())
         .await?;
         if let Some(rule) = &updated {
-            self.notify_owner_runners(rule.user_id, global_org).await;
+            self.notify_owner_runners(rule.user_id, Some(org)).await;
         }
         Ok(updated)
     }
@@ -1022,28 +1025,29 @@ mod tests {
             return Ok(());
         };
         let q = quest(&url).await?;
+        let org = q.org.expect("the fixture agent has an org");
         let defaults = crate::default_rules::DEFAULTS.len();
         let listed = q.store.list_rules(q.user, q.org).await?;
         assert_eq!(listed.iter().filter(|r| r.stock).count(), defaults);
-        let id = crate::default_rules::default_id(q.user, "root_cause");
-        q.store.update_rule(id, q.user, None, None, None, Some(false)).await?.expect("a stock default turns into a real rule when changed");
+        let id = crate::default_rules::default_id(q.user, org, "root_cause");
+        q.store.update_rule(id, q.user, org, false, None, None, Some(false)).await?.expect("a stock default turns into a real rule when changed");
         assert!(!q.store.rules_for(Some(q.user), q.org).await?.iter().any(|r| r.default_key.as_deref() == Some("root_cause")), "switched off");
-        q.store.update_rule(id, q.user, None, None, Some("Fix the cause."), Some(true)).await?;
+        q.store.update_rule(id, q.user, org, false, None, Some("Fix the cause."), Some(true)).await?;
         let edited = q.store.rules_for(Some(q.user), q.org).await?.into_iter().find(|r| r.id == id).unwrap();
         assert_eq!((edited.body.as_str(), edited.stock), ("Fix the cause.", false));
-        assert_eq!(q.store.delete_rule(id, q.user, None).await?, 1);
+        assert_eq!(q.store.delete_rule(id, q.user, org, false).await?, 1);
         let reset = q.store.rules_for(Some(q.user), q.org).await?.into_iter().find(|r| r.id == id).unwrap();
         assert!(reset.stock && reset.body == crate::default_rules::find("root_cause").unwrap().body, "deleting a changed default brings the stock one back");
-        q.store.update_rule(id, q.user, None, None, None, Some(false)).await?;
+        q.store.update_rule(id, q.user, org, false, None, None, Some(false)).await?;
 
         let agent = q.store.get_agent(q.agent).await?.unwrap();
         assert_eq!(q.store.care_for(&agent, Some("Acme/Shop")).await, crate::care::Care::Balanced);
-        q.store.create_rule(Some(q.user), q.org, "care", "careful").await?;
-        let fun = q.store.create_rule(Some(q.user), q.org, "care", "fun").await?;
-        q.store.set_rule_repos(fun.id, q.user, None, &["Acme/Shop".into()]).await?;
+        q.store.create_rule(Some(q.user), Some(org), "care", "careful").await?;
+        let fun = q.store.create_rule(Some(q.user), Some(org), "care", "fun").await?;
+        q.store.set_rule_repos(fun.id, q.user, org, false, &["Acme/Shop".into()]).await?;
         assert_eq!(q.store.care_for(&agent, Some("acme/shop")).await, crate::care::Care::Fun, "the repo setting wins there");
         assert_eq!(q.store.care_for(&agent, Some("acme/other")).await, crate::care::Care::Careful);
-        assert!(q.store.create_rule(Some(q.user), q.org, "care", "reckless").await.is_err(), "the database only takes the three levels");
+        assert!(q.store.create_rule(Some(q.user), Some(org), "care", "reckless").await.is_err(), "the database only takes the three levels");
         Ok(())
     }
 
@@ -1054,19 +1058,21 @@ mod tests {
             return Ok(());
         };
         let q = quest(&url).await?;
+        let org = q.org.expect("the fixture agent has an org");
         let stranger = quest_in(q.pool.clone()).await?;
+        let stranger_org = stranger.org.expect("stranger org");
         let team: Uuid = sqlx::query_scalar("INSERT INTO agent_teams (owner_user_id, name, slug) VALUES ($1, 'Fleet', $2) RETURNING id")
             .bind(q.user)
             .bind(format!("fleet-{}", Uuid::new_v4().simple()))
             .fetch_one(&q.pool)
             .await?;
-        let rule = q.store.create_rule(Some(q.user), q.org, "allow", "Restart the Utah trial VM").await?;
-        assert!(matches!(q.store.set_rule_targets(rule.id, q.user, None, Some(&[stranger.agent]), None).await?, RuleTargets::Refused(_)), "never another owner's agent");
-        let RuleTargets::Saved(saved) = q.store.set_rule_targets(rule.id, q.user, None, Some(&[q.agent, q.agent]), Some(&[team])).await? else {
+        let rule = q.store.create_rule(Some(q.user), Some(org), "allow", "Restart the Utah trial VM").await?;
+        assert!(matches!(q.store.set_rule_targets(rule.id, q.user, org, false, Some(&[stranger.agent]), None).await?, RuleTargets::Refused(_)), "never another owner's agent");
+        let RuleTargets::Saved(saved) = q.store.set_rule_targets(rule.id, q.user, org, false, Some(&[q.agent, q.agent]), Some(&[team])).await? else {
             panic!("own agent and team are fine");
         };
         assert_eq!((saved.agent_ids, saved.team_ids), (vec![q.agent], vec![team]));
-        assert!(matches!(stranger.store.set_rule_targets(rule.id, stranger.user, None, Some(&[]), None).await?, RuleTargets::Missing), "only the rule's owner changes it");
+        assert!(matches!(stranger.store.set_rule_targets(rule.id, stranger.user, stranger_org, false, Some(&[]), None).await?, RuleTargets::Missing), "only the rule's owner changes it");
 
         sqlx::query("DELETE FROM agent_teams WHERE id = $1").bind(team).execute(&q.pool).await?;
         let kept = q.store.list_rules(q.user, q.org).await?.into_iter().find(|r| r.id == rule.id).unwrap();
@@ -1084,27 +1090,28 @@ mod tests {
             return Ok(());
         };
         let q = quest(&url).await?;
+        let org = q.org.expect("the fixture agent has an org");
         assert!(!q.store.grants_repo(Some(q.user), q.org, "Acme/Shop", q.agent, &[]).await?);
-        let talk = q.store.create_rule(Some(q.user), q.org, "talk", "Be brief").await?;
-        assert!(q.store.set_rule_repos(talk.id, q.user, None, &["Acme/Shop".into()]).await?.is_some(), "any rule can be limited to repos");
+        let talk = q.store.create_rule(Some(q.user), Some(org), "talk", "Be brief").await?;
+        assert!(q.store.set_rule_repos(talk.id, q.user, org, false, &["Acme/Shop".into()]).await?.is_some(), "any rule can be limited to repos");
         assert!(!q.store.grants_repo(Some(q.user), q.org, "Acme/Shop", q.agent, &[]).await?, "only an approved action grants pull request actions");
-        let allow = q.store.create_rule(Some(q.user), q.org, "allow", "Merge reviewed PRs in Acme/Shop pinned to the head").await?;
-        let saved = q.store.set_rule_repos(allow.id, q.user, None, &[" https://github.com/Acme/Shop ".into(), "acme/shop".into()]).await?.unwrap();
+        let allow = q.store.create_rule(Some(q.user), Some(org), "allow", "Merge reviewed PRs in Acme/Shop pinned to the head").await?;
+        let saved = q.store.set_rule_repos(allow.id, q.user, org, false, &[" https://github.com/Acme/Shop ".into(), "acme/shop".into()]).await?.unwrap();
         assert_eq!(saved.github_repos, vec!["Acme/Shop".to_string()]);
         assert!(q.store.grants_repo(Some(q.user), q.org, "acme/shop", q.agent, &[]).await?);
         assert!(!q.store.grants_repo(Some(q.user), q.org, "Acme/Other", q.agent, &[]).await?);
-        assert!(matches!(q.store.set_rule_targets(allow.id, q.user, None, Some(&[Uuid::new_v4()]), None).await?, crate::world::RuleTargets::Refused(_)));
+        assert!(matches!(q.store.set_rule_targets(allow.id, q.user, org, false, Some(&[Uuid::new_v4()]), None).await?, crate::world::RuleTargets::Refused(_)));
         let other: Uuid = sqlx::query_scalar("INSERT INTO agent_profiles (slug, name, cli, model, owner_user_id) VALUES ($1, 'Other', 'claude', 'haiku', $2) RETURNING id")
             .bind(format!("other-{}", Uuid::new_v4().simple()))
             .bind(q.user)
             .fetch_one(&q.pool)
             .await?;
-        q.store.set_rule_targets(allow.id, q.user, None, Some(&[other]), None).await?;
+        q.store.set_rule_targets(allow.id, q.user, org, false, Some(&[other]), None).await?;
         assert!(!q.store.grants_repo(Some(q.user), q.org, "acme/shop", q.agent, &[]).await?, "an approval limited to another agent grants this one nothing");
         assert!(q.store.grants_repo(Some(q.user), q.org, "acme/shop", other, &[]).await?);
-        q.store.set_rule_targets(allow.id, q.user, None, Some(&[]), None).await?;
-        assert!(q.store.set_rule_repos(allow.id, q.user, None, &["not a repo".into()]).await.is_err());
-        q.store.update_rule(allow.id, q.user, None, None, None, Some(false)).await?;
+        q.store.set_rule_targets(allow.id, q.user, org, false, Some(&[]), None).await?;
+        assert!(q.store.set_rule_repos(allow.id, q.user, org, false, &["not a repo".into()]).await.is_err());
+        q.store.update_rule(allow.id, q.user, org, false, None, None, Some(false)).await?;
         assert!(!q.store.grants_repo(Some(q.user), q.org, "Acme/Shop", q.agent, &[]).await?);
         Ok(())
     }

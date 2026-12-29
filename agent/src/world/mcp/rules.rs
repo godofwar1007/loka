@@ -47,7 +47,8 @@ impl Server {
         if agents.is_none() && teams.is_none() {
             return Ok(());
         }
-        match self.store.set_rule_targets(rule, owner, None, agents.as_deref(), teams.as_deref()).await? {
+        let org = self.caller.org_id.ok_or_else(|| anyhow!("agent has no organization"))?;
+        match self.store.set_rule_targets(rule, owner, org, false, agents.as_deref(), teams.as_deref()).await? {
             loka_shared::world::RuleTargets::Saved(_) => Ok(()),
             loka_shared::world::RuleTargets::Missing => bail!("that rule is gone"),
             loka_shared::world::RuleTargets::Refused(why) => bail!("{why}"),
@@ -222,7 +223,7 @@ impl Server {
                 if scope == Some(loka_shared::approvals::SCOPE) {
                     self.require_owner_asked().await?;
                 }
-                let admin = false;
+                let org = self.caller.org_id.ok_or_else(|| anyhow!("agent has no organization"))?;
                 let Some(prefix) = arg("id") else {
                     let body = care_body(scope, Some(need("body")?))?.unwrap_or_default();
                     let body = body.as_str();
@@ -234,36 +235,36 @@ impl Server {
                     let targeted = domain.is_some()
                         || ["agents", "teams", "github_repos", "task_kinds"].iter().any(|key| string_list(args.get(*key)).is_some_and(|list| !list.is_empty()));
                     if scope == Some(loka_shared::care::SCOPE) && !targeted {
-                        if let Some(existing) = self.store.untargeted_care_rule(owner, self.caller.org_id).await? {
-                            self.store.update_rule(existing.id, owner, None, None, Some(body), Some(true)).await?;
+                        if let Some(existing) = self.store.untargeted_care_rule(owner, Some(org)).await? {
+                            self.store.update_rule(existing.id, owner, org, false, None, Some(body), Some(true)).await?;
                             return Ok(format!("Set how careful everywhere to {body}. {RULE_TIMING}"));
                         }
                     }
-                    let rule = self.store.create_rule(Some(owner), self.caller.org_id, scope.unwrap_or("all"), body).await?;
+                    let rule = self.store.create_rule(Some(owner), Some(org), scope.unwrap_or("all"), body).await?;
                     if let Some(pin) = pin.flatten() {
-                        self.store.set_rule_model(rule.id, owner, None, Some(&pin)).await?.ok_or_else(|| anyhow!("{RULE_MODEL_ON_ALLOW}"))?;
+                        self.store.set_rule_model(rule.id, owner, org, false, Some(&pin)).await?.ok_or_else(|| anyhow!("{RULE_MODEL_ON_ALLOW}"))?;
                     }
                     if let Some(slug) = domain.as_deref() {
-                        self.store.set_rule_domain(rule.id, owner, None, Some(slug)).await?.ok_or_else(|| anyhow!("could not set that rule's domain"))?;
+                        self.store.set_rule_domain(rule.id, owner, org, false, Some(slug)).await?.ok_or_else(|| anyhow!("could not set that rule's domain"))?;
                     }
                     if let Some(repos) = string_list(args.get("github_repos")) {
                         if rule.scope == loka_shared::approvals::SCOPE {
                             self.require_owner_asked().await?;
                         }
-                        self.store.set_rule_repos(rule.id, owner, None, &repos).await?.ok_or_else(|| anyhow!("could not limit that rule to repos"))?;
+                        self.store.set_rule_repos(rule.id, owner, org, false, &repos).await?.ok_or_else(|| anyhow!("could not limit that rule to repos"))?;
                     }
                     if let Some(kinds) = string_list(args.get("task_kinds")) {
                         if rule.scope == loka_shared::approvals::SCOPE {
                             self.require_owner_asked().await?;
                         }
-                        self.store.set_rule_task_kinds(rule.id, owner, None, &kinds).await?.ok_or_else(|| anyhow!("could not limit that rule to work kinds"))?;
+                        self.store.set_rule_task_kinds(rule.id, owner, org, false, &kinds).await?.ok_or_else(|| anyhow!("could not limit that rule to work kinds"))?;
                     }
                     self.save_rule_targets(rule.id, owner, args).await?;
                     return Ok(format!("Added rule {} ({}). {RULE_TIMING}", &rule.id.to_string()[..8], rule.scope));
                 };
                 let rule = self
                     .store
-                    .list_rules(owner, self.caller.org_id)
+                    .list_rules(owner, Some(org))
                     .await?
                     .into_iter()
                     .find(|r| r.id.to_string().starts_with(prefix))
@@ -275,7 +276,7 @@ impl Server {
                     if rule.stock {
                         bail!("that is a Loka default your owner has not changed; turn it off with enabled false instead");
                     }
-                    self.store.delete_rule(rule.id, owner, self.caller.org_id.filter(|_| admin)).await?;
+                    self.store.delete_rule(rule.id, owner, org, false).await?;
                     return Ok(if rule.default_key.is_some() {
                         format!("Reset rule {} to the Loka default.", &rule.id.to_string()[..8])
                     } else {
@@ -299,23 +300,23 @@ impl Server {
                 }
                 let updated = self
                     .store
-                    .update_rule(rule.id, owner, self.caller.org_id.filter(|_| admin), scope, care_body(scope.or(Some(rule.scope.as_str())), arg("body"))?.as_deref(), enabled)
+                    .update_rule(rule.id, owner, org, false, scope, care_body(scope.or(Some(rule.scope.as_str())), arg("body"))?.as_deref(), enabled)
                     .await?
                     .ok_or_else(|| anyhow!("could not change that rule"))?;
                 if let Some(domain) = domain_update {
-                    self.store.set_rule_domain(updated.id, owner, None, domain.as_deref()).await?.ok_or_else(|| anyhow!("could not set that rule's domain"))?;
+                    self.store.set_rule_domain(updated.id, owner, org, false, domain.as_deref()).await?.ok_or_else(|| anyhow!("could not set that rule's domain"))?;
                 }
                 if let Some(repos) = repos {
-                    self.store.set_rule_repos(updated.id, owner, None, &repos).await?.ok_or_else(|| anyhow!("could not limit that rule to repos"))?;
+                    self.store.set_rule_repos(updated.id, owner, org, false, &repos).await?.ok_or_else(|| anyhow!("could not limit that rule to repos"))?;
                 }
                 if let Some(kinds) = kinds {
-                    self.store.set_rule_task_kinds(updated.id, owner, None, &kinds).await?.ok_or_else(|| anyhow!("could not limit that rule to work kinds"))?;
+                    self.store.set_rule_task_kinds(updated.id, owner, org, false, &kinds).await?.ok_or_else(|| anyhow!("could not limit that rule to work kinds"))?;
+                }
+                if let Some(pin) = pin {
+                    self.store.set_rule_model(updated.id, owner, org, false, pin.as_ref()).await?.ok_or_else(|| anyhow!("{RULE_MODEL_ON_ALLOW}"))?;
                 }
                 self.save_rule_targets(updated.id, owner, args).await?;
-                if let Some(pin) = pin {
-                    self.store.set_rule_model(updated.id, owner, None, pin.as_ref()).await?.ok_or_else(|| anyhow!("{RULE_MODEL_ON_ALLOW}"))?;
-                }
-                Ok(format!("Updated rule {}. {RULE_TIMING}", &rule.id.to_string()[..8]))
+                Ok(format!("Updated rule {} ({}). {RULE_TIMING}", &updated.id.to_string()[..8], updated.scope))
             }
             other => bail!("unknown tool {other}"),
         }

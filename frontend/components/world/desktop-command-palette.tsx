@@ -1283,7 +1283,7 @@ export function DesktopCommandPalette({
                 </Command.Item>
               )}
               {scope.kind === "report" && (
-                <Command.Item value="context:link" onSelect={() => void copyLink(`${window.location.origin}/world?report=${encodeURIComponent(scope.id)}`)} className={ITEM}>
+                <Command.Item value="context:link" onSelect={() => void copyLink(`${window.location.origin}/app?report=${encodeURIComponent(scope.id)}`)} className={ITEM}>
                   <ShareNetwork size={17} weight="bold" className="text-w-link" />
                   <span className="min-w-0 flex-1 truncate">{linkCopied ? "Link copied" : "Copy link to this page"}</span>
                 </Command.Item>

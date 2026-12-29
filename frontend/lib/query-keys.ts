@@ -14,6 +14,7 @@ export const qk = {
     root: () => ["world", "scoped", scopeTag] as const,
     agents: () => ["world", "scoped", scopeTag, "agents"] as const,
     items: () => ["world", "scoped", scopeTag, "items"] as const,
+    todos: () => ["world", "scoped", scopeTag, "todos"] as const,
     notifications: () => ["world", "scoped", scopeTag, "notifications"] as const,
     needsInput: () => ["world", "scoped", scopeTag, "needs-input"] as const,
     agentNeedsInput: (agentId: string) => ["world", "scoped", scopeTag, "needs-input", "agent", agentId] as const,

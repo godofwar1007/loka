@@ -1017,13 +1017,13 @@ async fn share_link_points_at_one_canvas_item() -> Result<()> {
     };
     let (report, _) = store.create_workspace(new, canvas, org).await?;
     let url = server.share_link("report", &format!("report:{}#n", report.id)).await?;
-    assert!(url.contains(&format!("/world?report={}&item=n", report.id)), "{url}");
+    assert!(url.contains(&format!("/app?report={}&item=n", report.id)), "{url}");
     let whole = server.share_link("report", &format!("report:{}", report.id)).await?;
-    assert!(whole.contains(&format!("/world?report={}", report.id)) && !whole.contains("item="), "{whole}");
+    assert!(whole.contains(&format!("/app?report={}", report.id)) && !whole.contains("item="), "{whole}");
     let missing = server.share_link("report", &format!("report:{}#zz", report.id)).await.unwrap_err();
     assert!(missing.to_string().contains("has no item zz"), "{missing}");
     let workspace = server.share_link("workspace", &format!("quest:{task}")).await?;
-    assert!(workspace.contains(&format!("/world?report={}&workspace=1", report.id)), "{workspace}");
+    assert!(workspace.contains(&format!("/app?report={}&workspace=1", report.id)), "{workspace}");
 
     let loser: Uuid = sqlx::query_scalar(
         "INSERT INTO agent_sessions (agent_id, role, backend, model, status, task_id, working_dir, attempt, attempt_state)
@@ -1042,7 +1042,7 @@ async fn share_link_points_at_one_canvas_item() -> Result<()> {
     .fetch_one(db.pool())
     .await?;
     let diff = server.share_link("quest-diff", &format!("quest:{task}")).await?;
-    assert!(diff.contains(&format!("/world?workbench={winner}&diff={winner}")), "{diff}");
+    assert!(diff.contains(&format!("/app?workbench={winner}&diff={winner}")), "{diff}");
 
     sqlx::query("DELETE FROM world_events WHERE agent_id = $1 OR payload->>'owner_user_id' = $2").bind(agent).bind(owner.to_string()).execute(db.pool()).await?;
     sqlx::query("DELETE FROM world_reports WHERE owner_user_id = $1").bind(owner).execute(db.pool()).await?;

@@ -212,35 +212,42 @@ pub struct GithubFeedSettings {
 }
 
 impl WorldStore {
-    pub async fn github_feed_settings(&self, user: Uuid) -> Result<GithubFeedSettings> {
+    pub async fn github_feed_settings(&self, user: Uuid, org: Uuid) -> Result<GithubFeedSettings> {
         let row = sqlx::query_as::<_, (bool, Option<DateTime<Utc>>, Option<DateTime<Utc>>)>(
-            "SELECT github_feed, github_feed_primed_at, github_feed_seen_at FROM users WHERE id = $1",
+            "SELECT github_feed, github_feed_primed_at, github_feed_seen_at
+             FROM user_org_integrations WHERE user_id = $1 AND org_id = $2",
         )
         .bind(user)
+        .bind(org)
         .fetch_optional(self.pool())
         .await?;
         let (enabled, primed_at, last_item_at) = row.unwrap_or((false, None, None));
         Ok(GithubFeedSettings { enabled, primed_at, last_item_at })
     }
 
-    pub async fn set_github_feed(&self, user: Uuid, enabled: bool) -> Result<GithubFeedSettings> {
+    pub async fn set_github_feed(&self, user: Uuid, org: Uuid, enabled: bool) -> Result<GithubFeedSettings> {
         sqlx::query(
-            "UPDATE users SET github_feed = $2,
-                    github_feed_primed_at = CASE WHEN $2 AND NOT github_feed THEN NULL ELSE github_feed_primed_at END
-             WHERE id = $1",
+            "INSERT INTO user_org_integrations (user_id, org_id, github_feed)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (user_id, org_id) DO UPDATE SET
+               github_feed = EXCLUDED.github_feed,
+               github_feed_primed_at = CASE WHEN EXCLUDED.github_feed AND NOT user_org_integrations.github_feed THEN NULL ELSE user_org_integrations.github_feed_primed_at END,
+               updated_at = NOW()",
         )
         .bind(user)
+        .bind(org)
         .bind(enabled)
         .execute(self.pool())
         .await?;
-        self.github_feed_settings(user).await
+        self.github_feed_settings(user, org).await
     }
 
     pub async fn github_feed_runner(&self, runner_id: Uuid) -> Result<bool> {
         Ok(sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (
                SELECT 1 FROM world_runners w JOIN users u ON u.id = w.owner_user_id
-               WHERE w.id = $1 AND w.platform = 'macos' AND u.github_feed AND u.disabled_at IS NULL
+               WHERE w.id = $1 AND w.platform = 'macos' AND u.disabled_at IS NULL
+                 AND EXISTS (SELECT 1 FROM user_org_integrations i WHERE i.user_id = u.id AND i.github_feed)
                  AND w.id = (
                    SELECT c.id FROM world_runners c
                    WHERE c.owner_user_id = w.owner_user_id AND c.platform = 'macos' AND c.status = 'online'
@@ -254,11 +261,37 @@ impl WorldStore {
     }
 
     pub async fn record_github(&self, owner: Uuid, items: &[GithubNotification]) -> Result<GithubRecorded> {
-        let mut tx = self.pool().begin().await?;
-        let state = sqlx::query_as::<_, (bool, Option<DateTime<Utc>>)>(
-            "SELECT github_feed, github_feed_primed_at FROM users WHERE id = $1 FOR UPDATE",
+        let orgs = sqlx::query_scalar::<_, Uuid>(
+            "SELECT org_id FROM user_org_integrations WHERE user_id = $1 AND github_feed = TRUE ORDER BY org_id",
         )
         .bind(owner)
+        .fetch_all(self.pool())
+        .await?;
+        if orgs.is_empty() {
+            return Ok(GithubRecorded::default());
+        }
+        let mut combined = GithubRecorded { enabled: true, ..GithubRecorded::default() };
+        for org in orgs {
+            let part = self.record_github_in_org(owner, org, items).await?;
+            combined.primed |= part.primed;
+            combined.created += part.created;
+            for quest in part.quests {
+                if !combined.quests.contains(&quest) {
+                    combined.quests.push(quest);
+                }
+            }
+        }
+        Ok(combined)
+    }
+
+    pub async fn record_github_in_org(&self, owner: Uuid, org: Uuid, items: &[GithubNotification]) -> Result<GithubRecorded> {
+        let mut tx = self.pool().begin().await?;
+        let state = sqlx::query_as::<_, (bool, Option<DateTime<Utc>>)>(
+            "SELECT github_feed, github_feed_primed_at
+             FROM user_org_integrations WHERE user_id = $1 AND org_id = $2 FOR UPDATE",
+        )
+        .bind(owner)
+        .bind(org)
         .fetch_optional(&mut *tx)
         .await?;
         let Some((true, primed_at)) = state else {
@@ -269,21 +302,29 @@ impl WorldStore {
         let mut sorted: Vec<&GithubNotification> = items.iter().take(BATCH_MAX).collect();
         sorted.sort_by_key(|item| item.updated_at);
         let mark = |item: &GithubNotification| {
-            sqlx::query("INSERT INTO github_seen (user_id, notification_id, updated_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
-                .bind(owner)
-                .bind(item.id.clone())
-                .bind(item.updated_at)
+            sqlx::query(
+                "INSERT INTO github_seen (user_id, org_id, notification_id, updated_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+            )
+            .bind(owner)
+            .bind(org)
+            .bind(item.id.clone())
+            .bind(item.updated_at)
         };
         let Some(primed_at) = primed_at else {
             for item in &sorted {
                 mark(item).execute(&mut *tx).await?;
             }
             let newest = sorted.last().map(|item| item.updated_at);
-            sqlx::query("UPDATE users SET github_feed_primed_at = GREATEST(NOW(), $2), github_feed_seen_at = NOW() WHERE id = $1")
-                .bind(owner)
-                .bind(newest)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE user_org_integrations
+                 SET github_feed_primed_at = GREATEST(NOW(), $3), github_feed_seen_at = NOW(), updated_at = NOW()
+                 WHERE user_id = $1 AND org_id = $2",
+            )
+            .bind(owner)
+            .bind(org)
+            .bind(newest)
+            .execute(&mut *tx)
+            .await?;
             tx.commit().await?;
             out.primed = true;
             return Ok(out);
@@ -294,7 +335,8 @@ impl WorldStore {
                 continue;
             }
             let mut payload = item.payload(owner);
-            let quests = quests_for(&mut tx, owner, item.event_type(), &payload).await?;
+            payload["org_id"] = json!(org);
+            let quests = quests_for(&mut tx, owner, org, item.event_type(), &payload).await?;
             if !quests.is_empty() {
                 payload["task_ids"] = json!(quests);
             }
@@ -303,13 +345,17 @@ impl WorldStore {
             event.task_id = quests.first().copied();
             event.payload = payload;
             let seq = emit_in(&mut tx, &event, None).await?;
-            sqlx::query("UPDATE github_seen SET event_seq = $4 WHERE user_id = $1 AND notification_id = $2 AND updated_at = $3")
-                .bind(owner)
-                .bind(&item.id)
-                .bind(item.updated_at)
-                .bind(seq)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE github_seen SET event_seq = $5
+                 WHERE user_id = $1 AND org_id = $2 AND notification_id = $3 AND updated_at = $4",
+            )
+            .bind(owner)
+            .bind(org)
+            .bind(&item.id)
+            .bind(item.updated_at)
+            .bind(seq)
+            .execute(&mut *tx)
+            .await?;
             for quest in quests {
                 if !out.quests.contains(&quest) {
                     out.quests.push(quest);
@@ -327,9 +373,14 @@ impl WorldStore {
             .execute(&mut *tx)
             .await?;
         }
-        sqlx::query("UPDATE users SET github_feed_seen_at = NOW() WHERE id = $1").bind(owner).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM github_seen WHERE user_id = $1 AND created_at < NOW() - make_interval(days => $2)")
+        sqlx::query("UPDATE user_org_integrations SET github_feed_seen_at = NOW(), updated_at = NOW() WHERE user_id = $1 AND org_id = $2")
             .bind(owner)
+            .bind(org)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM github_seen WHERE user_id = $1 AND org_id = $2 AND created_at < NOW() - make_interval(days => $3)")
+            .bind(owner)
+            .bind(org)
             .bind(SEEN_DAYS as i32)
             .execute(&mut *tx)
             .await?;
@@ -338,14 +389,14 @@ impl WorldStore {
     }
 }
 
-async fn quests_for(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, owner: Uuid, kind: &str, payload: &Value) -> Result<Vec<Uuid>> {
+async fn quests_for(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, owner: Uuid, org: Uuid, kind: &str, payload: &Value) -> Result<Vec<Uuid>> {
     let repo = payload.get("repo").and_then(Value::as_str).unwrap_or("");
     let number = payload.get("number").and_then(Value::as_i64);
     let branch = payload.get("branch").and_then(Value::as_str);
     Ok(sqlx::query_scalar::<_, Uuid>(
         "SELECT t.id FROM agent_tasks t
          JOIN agent_profiles p ON p.id = t.assigned_agent_id
-         WHERE p.owner_user_id = $1 AND t.status <> 'cancelled'
+         WHERE p.owner_user_id = $1 AND p.org_id = $7 AND t.org_id = $7 AND t.status <> 'cancelled'
            AND (
              EXISTS (SELECT 1 FROM agent_subscriptions s
                      WHERE s.task_id = t.id AND s.match <@ $5
@@ -362,6 +413,7 @@ async fn quests_for(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, owner: Uuid,
     .bind(number)
     .bind(payload)
     .bind(branch)
+    .bind(org)
     .fetch_all(&mut **tx)
     .await?)
 }
@@ -487,7 +539,8 @@ mod tests {
 
         let off = store.record_github(owner, &[note("1", "comment", 5, &repo, old)]).await?;
         assert!(!off.enabled, "nothing is stored while the feed is off");
-        store.set_github_feed(owner, true).await?;
+        let org = crate::orgs::DEFAULT_ORG;
+        store.set_github_feed(owner, org, true).await?;
         let primed = store.record_github(owner, &[note("1", "comment", 5, &repo, old)]).await?;
         assert!(primed.primed && primed.created == 0, "the first batch only primes");
         let events = |pool: sqlx::PgPool, owner: Uuid| async move {
@@ -579,9 +632,9 @@ mod tests {
         let removed = store.remove_watches(watcher, "github.", Some(&json!({ "repo": key, "number": 77 }))).await?;
         assert_eq!(removed, 1);
         assert_eq!(store.subscriptions(watcher).await?, vec!["github.review_requested".to_string()]);
-        store.set_github_feed(owner, false).await?;
-        store.set_github_feed(owner, true).await?;
-        assert!(store.github_feed_settings(owner).await?.primed_at.is_none(), "turning it back on primes again");
+        store.set_github_feed(owner, org, false).await?;
+        store.set_github_feed(owner, org, true).await?;
+        assert!(store.github_feed_settings(owner, org).await?.primed_at.is_none(), "turning it back on primes again");
         Ok(())
     }
 }
