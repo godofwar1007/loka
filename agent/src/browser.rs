@@ -3350,7 +3350,7 @@ mod tests {
         assert_eq!(runner_above_checked(50, 10, parent_ok, |_| AncestryCheck::SandboxDenied), AncestryCheck::SandboxDenied);
         assert_eq!(runner_above_checked(50, 99, parent_ok, |_| AncestryCheck::Verified), AncestryCheck::Untrusted);
         let cwd = std::env::current_dir().ok();
-        let dir = std::env::temp_dir().join(format!("loka-trusted-{}", Uuid::new_v4().simple()));
+        let dir = std::path::Path::new(crate::cli::SHORT_TEMP_ROOT).join(format!("loka-trusted-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o711)).unwrap();
         let sock = dir.join("browser.sock");
@@ -3358,7 +3358,7 @@ mod tests {
         assert!(trusted_socket_path_for(&sock, cwd.as_deref(), Some(&sock), false), "owner-only 0711 expected runner socket outside cwd is trusted");
         assert!(trusted_socket_path_for(&sock, cwd.as_deref(), None, false), "loka-* runner socket dir outside cwd is trusted");
         assert!(!trusted_socket_path_for(&sock, Some(&dir), Some(&sock), false), "a socket inside cwd is never trusted");
-        let rogue_dir = std::env::temp_dir().join(format!("rogue-{}", Uuid::new_v4().simple()));
+        let rogue_dir = std::path::Path::new(crate::cli::SHORT_TEMP_ROOT).join(format!("rogue-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&rogue_dir).unwrap();
         std::fs::set_permissions(&rogue_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let rogue_sock = rogue_dir.join("browser.sock");
@@ -3369,14 +3369,14 @@ mod tests {
         let _other = std::os::unix::net::UnixListener::bind(&wrong_name).unwrap();
         assert!(!trusted_socket_path(&wrong_name), "only browser.sock is trusted");
 
-        let quest_dir = std::env::temp_dir().join(format!("loka-q-{}", Uuid::new_v4().simple()));
+        let quest_dir = std::path::Path::new(crate::cli::SHORT_TEMP_ROOT).join(format!("loka-q-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&quest_dir).unwrap();
         std::fs::set_permissions(&quest_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let quest_sock = quest_dir.join("browser.sock");
         let _quest_listener = std::os::unix::net::UnixListener::bind(&quest_sock).unwrap();
         assert!(!trusted_socket_path(&quest_sock), "a socket inside a quest temp dir is never trusted");
 
-        let world_dir = std::env::temp_dir().join(format!("loka-world-{}", Uuid::new_v4().simple()));
+        let world_dir = std::path::Path::new(crate::cli::SHORT_TEMP_ROOT).join(format!("loka-world-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&world_dir).unwrap();
         std::fs::set_permissions(&world_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
         let world_sock = world_dir.join("browser.sock");
@@ -3392,7 +3392,7 @@ mod tests {
         let args = words("open https://example.com");
         assert_eq!(ask_runner(&args), Err(Refusal::Usage(OUTSIDE_A_RUN.into())));
         assert_eq!(ask_at(Some(OsString::new()), &args), Err(Refusal::Usage(OUTSIDE_A_RUN.into())));
-        let gone = std::env::temp_dir().join(format!("loka-gone-{}.sock", Uuid::new_v4().simple()));
+        let gone = std::path::Path::new(crate::cli::SHORT_TEMP_ROOT).join(format!("loka-gone-{}.sock", Uuid::new_v4().simple()));
         assert_eq!(ask_at(Some(gone.into_os_string()), &args), Err(Refusal::Usage(silent_note(inside_sandbox()))), "a run given the browser whose runner stopped answering is told so, not that it is outside a run");
         assert!(silent_note(true).starts_with(RUNNER_SILENT) && silent_note(true).contains(RUN_ALONE) && silent_note(false) == RUNNER_SILENT);
     }

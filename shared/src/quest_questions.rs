@@ -2224,7 +2224,8 @@ mod db_tests {
             store.settle_question(question, Settle::new(Outcome::Answered, "after the lock", Who::person(owner, "Ana"))).await.unwrap()
         });
         let mut waiting = false;
-        for _ in 0..100 {
+        for _ in 0..500 {
+            sqlx::query("SELECT pg_stat_clear_snapshot()").execute(&mut *blocker).await.unwrap();
             waiting = sqlx::query_scalar(
                 "SELECT EXISTS (
                    SELECT 1 FROM pg_stat_activity
