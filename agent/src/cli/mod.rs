@@ -594,11 +594,9 @@ pub(crate) fn mark_private_temp_owner(dir: &Path, id: uuid::Uuid, root: &Path) -
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 use std::io::Write;
                 let tmp = dir.join(format!("{PRIVATE_TEMP_OWNER}.{}.tmp", uuid::Uuid::new_v4().simple()));
-                let written = (|| -> std::io::Result<()> {
-                    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-                    write!(file, "{id}\n{}\n", root.display())?;
-                    file.flush()
-                })();
+                let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+                let written = write!(file, "{id}\n{}\n", root.display()).and_then(|()| file.flush());
+                drop(file);
                 if let Err(error) = written {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(error);
@@ -3773,20 +3771,61 @@ mod tests {
             let id = uuid::Uuid::new_v4();
             let dir = base.join(super::quest_temp_name(id));
             super::ensure_private_dir(&dir).unwrap();
-            let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
-            let handles: Vec<_> = (0..16)
-                .map(|_| {
-                    let barrier = barrier.clone();
-                    let dir = dir.clone();
-                    let root = root_a.clone();
-                    std::thread::spawn(move || {
-                        barrier.wait();
-                        super::mark_private_temp_owner(&dir, id, &root)
-                    })
-                })
-                .collect();
+            let gate = std::sync::Arc::new((std::sync::Mutex::new((0usize, 0u8)), std::sync::Condvar::new()));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut handles = Vec::with_capacity(16);
+            for _ in 0..16 {
+                let worker_gate = gate.clone();
+                let dir = dir.clone();
+                let root = root_a.clone();
+                let tx = tx.clone();
+                match std::thread::Builder::new().spawn(move || {
+                    let (lock, cvar) = &*worker_gate;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    state.0 += 1;
+                    cvar.notify_all();
+                    let (state, _) = cvar
+                        .wait_timeout_while(state, Duration::from_secs(10), |s| s.1 == 0)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if state.1 != 1 {
+                        return;
+                    }
+                    drop(state);
+                    let _ = tx.send(super::mark_private_temp_owner(&dir, id, &root));
+                }) {
+                    Ok(handle) => handles.push(handle),
+                    Err(error) => {
+                        let (lock, cvar) = &*gate;
+                        lock.lock().unwrap_or_else(|e| e.into_inner()).1 = 2;
+                        cvar.notify_all();
+                        panic!("round {round}: failed to spawn worker: {error}");
+                    }
+                }
+            }
+            drop(tx);
+            {
+                let (lock, cvar) = &*gate;
+                let (mut state, _) = cvar
+                    .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(10), |s| s.0 < 16)
+                    .unwrap();
+                if state.0 < 16 {
+                    state.1 = 2;
+                    cvar.notify_all();
+                    panic!("round {round}: only {}/16 workers reached start gate", state.0);
+                }
+                state.1 = 1;
+                cvar.notify_all();
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            for done in 0..16 {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let res = rx
+                    .recv_timeout(left)
+                    .unwrap_or_else(|e| panic!("round {round}: worker {done}/16 did not finish in time: {e}"));
+                res.unwrap_or_else(|e| panic!("round {round}: concurrent mark failed: {e}"));
+            }
             for handle in handles {
-                handle.join().unwrap().unwrap_or_else(|e| panic!("round {round}: concurrent mark failed: {e}"));
+                handle.join().unwrap();
             }
             assert_eq!(super::private_temp_owner(&dir), Some((id, root_a.clone())));
             let leftovers: Vec<_> = std::fs::read_dir(&dir)
