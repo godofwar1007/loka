@@ -63,7 +63,7 @@ fn main() {
     std::fs::write(std::env::current_exe().unwrap().with_file_name("selected"), std::process::id().to_string()).unwrap();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("hold-child-helper") {
-        std::thread::sleep(Duration::from_secs(60));
+        std::thread::sleep(Duration::from_secs(if args.len() > 2 { 8 } else { 60 }));
         return;
     }
     if args.iter().any(|a| a == "--version") {
@@ -108,6 +108,15 @@ fn main() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if mode.starts_with("pipe-") {
+        helper_cmd.arg("bounded");
+        if mode.contains("stdout") || mode.contains("both") || mode.contains("final") || mode.contains("partial") {
+            helper_cmd.stdout(Stdio::inherit());
+        }
+        if mode.contains("stderr") || mode.contains("both") {
+            helper_cmd.stderr(Stdio::inherit());
+        }
+    }
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut helper_cmd, 0x0800_0200);
     let helper = helper_cmd.spawn().unwrap();
@@ -117,6 +126,22 @@ fn main() {
 
     emit(r#"{"type":"system","subtype":"init","session_id":"ses_steer","permissionMode":"bypassPermissions"}"#);
     emit(r#"{"type":"user","isReplay":true,"message":{"role":"user","content":"init"}}"#);
+
+    if mode.starts_with("pipe-") {
+        if mode == "pipe-cancel" {
+            for _ in lines {}
+            return;
+        }
+        if mode == "pipe-final" {
+            emit(r#"{"type":"result","subtype":"success","is_error":false,"result":"buffered final answer","session_id":"ses_steer","num_turns":1}"#);
+            return;
+        }
+        if mode == "pipe-partial" {
+            emit(r#"{"type":"assistant","message":{"id":"partial","content":[{"type":"text","text":"partial before failure"}]}}"#);
+        }
+        eprintln!("controlled pipe failure");
+        std::process::exit(2);
+    }
 
     match mode.as_str() {
         "ordinary" => {

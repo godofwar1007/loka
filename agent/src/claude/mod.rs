@@ -1401,6 +1401,26 @@ async fn run_steerable(
     run_steerable_with_watchdog(opts, cmd, steer, started, expect, std::time::Duration::from_secs(15)).await
 }
 
+async fn steerable_line(
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    child: &mut tokio::process::Child,
+    exited: &mut Option<tokio::time::Instant>,
+) -> std::io::Result<Option<String>> {
+    if !cfg!(windows) {
+        return lines.next_line().await;
+    }
+    loop {
+        tokio::select! {
+            line = lines.next_line() => return line,
+            status = child.wait(), if exited.is_none() => {
+                status?;
+                *exited = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+            }
+            _ = async { tokio::time::sleep_until(exited.unwrap()).await }, if exited.is_some() => return Ok(None),
+        }
+    }
+}
+
 async fn run_steerable_with_watchdog(
     opts: &CliOptions<'_>,
     mut cmd: Command,
@@ -1422,7 +1442,7 @@ async fn run_steerable_with_watchdog(
     let mut stdin = child.stdin.take().context("claude stdin missing")?;
     stdin.write_all(user_line(opts.prompt, &opts.image_paths).await?.as_bytes()).await?;
     stdin.flush().await?;
-    let stderr = crate::cli::stderr_tail(child.stderr.take(), opts.redactor());
+    let (stderr, mut stderr_task) = crate::cli::stderr_tail_handle(child.stderr.take(), opts.redactor());
     let stdout = child.stdout.take().expect("stdout piped");
     let mut lines = BufReader::new(stdout).lines();
     let mut reader = TurnReader::new(started).expecting(expect);
@@ -1437,10 +1457,11 @@ async fn run_steerable_with_watchdog(
     let mut watchdog = tokio::time::interval(watchdog_every);
     watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut finished = false;
+    let mut exited = None;
 
     loop {
         tokio::select! {
-            line = lines.next_line() => {
+            line = steerable_line(&mut lines, &mut child, &mut exited) => {
                 let Some(line) = line? else { break };
                 let Ok(json) = serde_json::from_str::<serde_json::Value>(&line) else {
                     continue;
@@ -1520,6 +1541,14 @@ async fn run_steerable_with_watchdog(
 
     let status = child.wait().await?;
     let exit_code = status.code().unwrap_or(-1);
+    if cfg!(windows) {
+        if let Some(task) = stderr_task.as_mut() {
+            let deadline = exited.unwrap_or_else(|| tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+            if tokio::time::timeout_at(deadline, &mut *task).await.is_err() {
+                task.abort();
+            }
+        }
+    }
     if reader.is_error_response {
         note_error(&reader, opts);
         if let Some(tx) = &opts.event_tx {

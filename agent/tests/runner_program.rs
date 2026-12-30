@@ -2171,6 +2171,44 @@ fn main() {
         job
     }
 
+    #[test]
+    fn claude_exited_parent_retained_pipes_preserve_result_and_cleanup() {
+        let (api, place) = (Api::new(), Place::new());
+        fake_claude(&place.0.join("fake provider"));
+        let id = uuid::Uuid::new_v4();
+        let mut runner = place.runner_with(&api.address, id, |command| {
+            isolated_claude(&place, command).unwrap();
+            command.env("WORLD_TASK_SANDBOX", "off");
+        });
+        for mode in ["pipe-stdout", "pipe-stderr", "pipe-both", "pipe-none", "pipe-final", "pipe-partial", "pipe-cancel"] {
+            let pid_file = place.0.join(format!("{mode}.pids"));
+            let prompt = format!("mode={mode}|pid_file={}|", pid_file.display().to_string().replace('\\', "/"));
+            let job = claude_quest(id, &prompt);
+            let lease = job["lease_id"].as_str().unwrap().to_string();
+            api.asked.jobs.lock().unwrap().push(job);
+            let (parent, helper) = wait_pid_pair(&pid_file, || runner.text());
+            if mode == "pipe-cancel" {
+                assert!(parent.runs() && helper.runs());
+                *api.asked.cancel_lease.lock().unwrap() = Some(lease.clone());
+            }
+            assert!(wait_within(Duration::from_secs(4), || api.result_of(&lease).is_some()), "{mode}: retained output delayed completion\n{}", runner.text());
+            let result = api.result_of(&lease).unwrap();
+            assert!(wait_within(Duration::from_secs(2), || !parent.runs() && !helper.runs()), "{mode}: owned helper survived completion");
+            match mode {
+                "pipe-final" => assert_eq!(result["output"].as_str(), Some("buffered final answer"), "{result}"),
+                "pipe-cancel" => assert_eq!(result["error"].as_str(), Some("runner lease was cancelled or revoked"), "{result}"),
+                "pipe-partial" => {
+                    assert!(result["error"].as_str().is_some_and(|error| error.contains("exited with code 2")), "{result}");
+                    assert!(result.to_string().contains("partial before failure"), "partial output lost: {result}");
+                }
+                _ => assert!(result["error"].as_str().is_some_and(|error| error.contains("exited with code 2") && error.contains("controlled pipe failure")), "{mode}: {result}"),
+            }
+            eprintln!("PIPE_CASE_PASSED {mode}");
+        }
+        runner.ask("stop").unwrap();
+        assert!(runner.ends().success());
+    }
+
     fn wait_pid_pair(path: &Path, context: impl FnOnce() -> String) -> (Leftover, Leftover) {
         let read_pair = || {
             let text = std::fs::read_to_string(path).ok()?;
