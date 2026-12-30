@@ -118,18 +118,73 @@ async fn hub_end_to_end() {
     proxy_forwards_and_mirrors_mcp_param_headers_for_main_and_quest_jobs().await;
 }
 
-fn test_python() -> Option<&'static str> {
-    let candidates: &[&str] = if cfg!(windows) { &["python3", "python"] } else { &["python3"] };
-    for candidate in candidates {
-        if std::process::Command::new(candidate)
-            .arg("--version")
-            .output()
-            .is_ok_and(|out| out.status.success())
-        {
-            return Some(candidate);
-        }
+#[cfg(unix)]
+fn test_python() -> Option<String> {
+    std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+        .then(|| "python3".to_string())
+}
+
+#[cfg(windows)]
+fn is_valid_native_python_path(path: &Path) -> bool {
+    let in_windows_apps = path.components().any(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|part| part.eq_ignore_ascii_case("WindowsApps"))
+    });
+    if in_windows_apps || !path.is_absolute() || !path.is_file() {
+        return false;
     }
-    None
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.len() > 0)
+}
+
+#[cfg(windows)]
+fn resolve_native_python(candidate: &str) -> Option<String> {
+    let output = std::process::Command::new(candidate)
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let resolved = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
+    if !is_valid_native_python_path(&resolved) {
+        return None;
+    }
+    let verified = std::process::Command::new(&resolved)
+        .arg("--version")
+        .output()
+        .ok()?;
+    verified.status.success().then(|| resolved.to_string_lossy().into_owned())
+}
+
+#[cfg(windows)]
+fn test_python() -> Option<String> {
+    ["python", "python3"].into_iter().find_map(resolve_native_python)
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_python_resolver_rejects_windows_apps_and_relative_paths() {
+    let dir = tempfile_dir();
+    let real = dir.join("python.exe");
+    let empty = dir.join("empty.exe");
+    let apps = dir.join("WindowsApps").join("python3.exe");
+    std::fs::create_dir_all(apps.parent().unwrap()).unwrap();
+    std::fs::write(&real, b"binary").unwrap();
+    std::fs::write(&empty, b"").unwrap();
+    std::fs::write(&apps, b"binary").unwrap();
+    assert!(is_valid_native_python_path(&real));
+    assert!(!is_valid_native_python_path(&empty));
+    assert!(!is_valid_native_python_path(&apps));
+    assert!(!is_valid_native_python_path(Path::new("python.exe")));
+    assert!(!is_valid_native_python_path(&dir.join("missing.exe")));
+    let resolved = test_python().expect("native Windows python must resolve");
+    assert!(is_valid_native_python_path(Path::new(&resolved)), "resolved path rejected: {resolved}");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn sanitized_reply(reply: &Value, secrets: &[&str]) -> String {
@@ -142,14 +197,17 @@ fn sanitized_reply(reply: &Value, secrets: &[&str]) -> String {
 
 async fn shares_one_process_between_sessions_and_restarts_it() {
     let Some(python) = test_python() else {
-        assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "python is required on CI to run MCP hub rotation tests");
+        assert!(
+            !cfg!(windows) && std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "a working native python interpreter is required to run MCP hub rotation tests"
+        );
         return;
     };
     let hub = hub().await;
     let dir = tempfile_dir();
     let script = dir.join("fake.py");
     std::fs::write(&script, FAKE_SERVER).unwrap();
-    let definition = |token: &str| json!({ "command": python, "args": [script.to_string_lossy()], "env": { "TOKEN": token }, "shared": true });
+    let definition = |token: &str| json!({ "command": &python, "args": [script.to_string_lossy()], "env": { "TOKEN": token }, "shared": true });
     let owner = Some(Uuid::new_v4());
     let agent = Uuid::new_v4();
     let secrets = ["first-secret", "second-secret", "remote-secret-123"];
