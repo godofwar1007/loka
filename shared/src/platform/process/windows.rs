@@ -1221,9 +1221,13 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_process_that_cannot_be_opened_is_logged_and_an_exited_one_is_not() {
+    #[test]
+    fn a_process_that_cannot_be_opened_is_logged_and_an_exited_one_is_not() {
         use tracing_subscriber::layer::SubscriberExt;
+
+        thread_local! {
+            static BLOCKING_LOGS: std::cell::RefCell<Option<tracing::dispatcher::DefaultGuard>> = const { std::cell::RefCell::new(None) };
+        }
 
         let ping = || {
             let mut command = std::process::Command::new("ping.exe");
@@ -1231,43 +1235,66 @@ mod tests {
             command.spawn().unwrap()
         };
         let warned = WarnedPids::default();
-        let _logs = tracing::subscriber::set_default(tracing_subscriber::registry().with(warned.clone()));
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(warned.clone()));
+        let blocking_dispatch = dispatch.clone();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .on_thread_start(move || {
+                let guard = tracing::dispatcher::set_default(&blocking_dispatch);
+                BLOCKING_LOGS.with(|slot| *slot.borrow_mut() = Some(guard));
+            })
+            .on_thread_stop(|| {
+                BLOCKING_LOGS.with(|slot| {
+                    let _ = slot.borrow_mut().take();
+                });
+            })
+            .build()
+            .unwrap();
+        let _logs = tracing::dispatcher::set_default(&dispatch);
+        rt.block_on(async {
+            tokio::task::spawn_blocking(|| {
+                tracing::warn!(pid = 0u64, "blocking thread tracing check");
+            })
+            .await
+            .unwrap();
+            assert_eq!(warned.take(), vec![0]);
 
-        let mut locked = ping();
-        let pid = locked.id();
-        let target = ProcessId { pid, started_at: process_start(pid) };
-        assert!(target.can_be_stopped());
-        assert_eq!(crate::platform::process::identify_processes([pid]), vec![target]);
-        assert_eq!(warned.take(), Vec::<u64>::new());
-        allow_only(&locked, "");
-        if process_start_checked(pid) == ProcessLookup::Denied {
+            let mut locked = ping();
+            let pid = locked.id();
+            let target = ProcessId { pid, started_at: process_start(pid) };
+            assert!(target.can_be_stopped());
+            assert_eq!(crate::platform::process::identify_processes([pid]), vec![target]);
+            assert_eq!(warned.take(), Vec::<u64>::new());
+            allow_only(&locked, "");
+            if process_start_checked(pid) == ProcessLookup::Denied {
+                assert!(!target.can_be_stopped());
+                assert_eq!(warned.take(), vec![u64::from(pid)]);
+                assert_eq!(crate::platform::process::identify_processes([pid]), vec![]);
+                assert_eq!(warned.take(), vec![u64::from(pid)]);
+                assert_eq!(crate::platform::process::process_trees(&[target.into()]).await, vec![]);
+                assert_eq!(warned.take(), vec![u64::from(pid)]);
+                assert!(locked.try_wait().unwrap().is_none());
+            } else {
+                eprintln!("skipped: this account can open any process");
+            }
+            locked.kill().unwrap();
+            locked.wait().unwrap();
+
+            let mut exited = ping();
+            let pid = exited.id();
+            let target = ProcessId { pid, started_at: process_start(pid) };
+            exited.kill().unwrap();
+            exited.wait().unwrap();
+            drop(exited);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while process_start(pid).is_some() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
             assert!(!target.can_be_stopped());
-            assert_eq!(warned.take(), vec![u64::from(pid)]);
             assert_eq!(crate::platform::process::identify_processes([pid]), vec![]);
-            assert_eq!(warned.take(), vec![u64::from(pid)]);
             assert_eq!(crate::platform::process::process_trees(&[target.into()]).await, vec![]);
-            assert_eq!(warned.take(), vec![u64::from(pid)]);
-            assert!(locked.try_wait().unwrap().is_none());
-        } else {
-            eprintln!("skipped: this account can open any process");
-        }
-        locked.kill().unwrap();
-        locked.wait().unwrap();
-
-        let mut exited = ping();
-        let pid = exited.id();
-        let target = ProcessId { pid, started_at: process_start(pid) };
-        exited.kill().unwrap();
-        exited.wait().unwrap();
-        drop(exited);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while process_start(pid).is_some() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(!target.can_be_stopped());
-        assert_eq!(crate::platform::process::identify_processes([pid]), vec![]);
-        assert_eq!(crate::platform::process::process_trees(&[target.into()]).await, vec![]);
-        assert_eq!(warned.take(), Vec::<u64>::new());
+            assert_eq!(warned.take(), Vec::<u64>::new());
+        });
     }
 
     #[tokio::test]
