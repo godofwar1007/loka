@@ -31,7 +31,7 @@ function copyLines() {
   const paths = [...dirPaths, ...[...COPY_FILES, ...toolFiles()].map((file) => join(repo, file))];
   const out = [];
   for (const path of paths) {
-    const rel = relative(repo, path);
+    const rel = relative(repo, path).split(sep).join("/");
     const lines = shipped(path, readRepoText(path)).split("\n");
     for (let i = 0; i < lines.length; i++) {
       out.push({ at: `${rel}:${i + 1}`, line: lines[i] });

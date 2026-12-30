@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
-import { dirname, extname, join, relative } from "node:path";
+import { dirname, extname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { QUEST_STAGE_LABEL, needsYouFirst, questAwaitsPlan, questEventTaskId, questNeedsYou, questOpen, questStage, sessionAwaitsPlan } from "./quest-status.ts";
 
@@ -93,7 +93,7 @@ test("quest status views read the plan state only through the shared helpers", (
   const found = [];
   for (const root of VIEWS) {
     for (const path of files(join(repo, root))) {
-      const rel = relative(repo, path);
+      const rel = relative(repo, path).split(sep).join("/");
       if (HELPERS.has(rel)) continue;
       readFileSync(path, "utf8")
         .split("\n")

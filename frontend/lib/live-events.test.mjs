@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
-import { dirname, extname, join, relative } from "node:path";
+import { dirname, extname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   applyLiveEvent,
@@ -85,7 +85,7 @@ test("no client reads what was asked out of a run's prompt text", () => {
 
 function rustSources(dir) {
   return readdirSync(join(root, dir), { withFileTypes: true }).flatMap((entry) => {
-    const path = join(dir, entry.name);
+    const path = join(dir, entry.name).split(sep).join("/");
     if (entry.isDirectory()) return rustSources(path);
     return extname(entry.name) === ".rs" ? [path] : [];
   });
