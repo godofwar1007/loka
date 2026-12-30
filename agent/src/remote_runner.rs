@@ -8238,7 +8238,42 @@ providers:
     }
 
     #[cfg(windows)]
-    #[tokio::test]
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            let Ok(Ok(n)) = tokio::time::timeout(
+                Duration::from_millis(200),
+                tokio::io::AsyncReadExt::read(stream, &mut chunk),
+            )
+            .await
+            else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]);
+                let content_len = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= pos + 4 + content_len {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn production_lease_keeper_records_reason_before_termination_on_cancel_and_outage() {
         for (status, response, outage_limit, expected_reason) in [
             (
@@ -8256,16 +8291,16 @@ providers:
         ] {
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let port = listener.local_addr().unwrap().port();
-            let responded = Arc::new(Notify::new());
-            let notified = responded.clone();
+            let responded = Arc::new(AtomicBool::new(false));
+            let mark_responded = responded.clone();
             let _server = AbortOnDrop(tokio::spawn(async move {
                 while let Ok((mut stream, _)) = listener.accept().await {
-                    let notified = notified.clone();
+                    let mark_responded = mark_responded.clone();
                     tokio::spawn(async move {
-                        let mut buf = [0u8; 4096];
-                        let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                        read_http_request(&mut stream).await;
                         let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response).await;
-                        notified.notify_one();
+                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+                        mark_responded.store(true, Ordering::SeqCst);
                     });
                 }
             }));
@@ -8276,8 +8311,38 @@ providers:
                 runner_id: Uuid::new_v4(),
                 token: "tok".into(),
             });
-            let (mut child, _guard, pid, root) = spawn_test_ping();
+            let (_child, _guard, pid, root) = spawn_test_ping();
             let pids: SpawnedPids = Arc::new(Mutex::new(vec![root]));
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (reason_tx, reason_rx) = std::sync::mpsc::channel::<Arc<Mutex<Option<String>>>>();
+            let lock_pids = pids.clone();
+            let obs_responded = responded.clone();
+            let lock_thread = std::thread::spawn(move || {
+                let _pids_guard = lock_pids.lock().unwrap();
+                let _ = locked_tx.send(());
+                let Ok(stop_reason) = reason_rx.recv_timeout(Duration::from_secs(5)) else {
+                    return (false, None, false);
+                };
+                let wait_deadline = Instant::now() + Duration::from_secs(10);
+                while !obs_responded.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if !obs_responded.load(Ordering::SeqCst) {
+                    return (false, None, false);
+                }
+                let obs_deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < obs_deadline {
+                    let seen = stop_reason.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let Some(reason) = seen {
+                        let alive = loka_shared::platform::process::is_process_alive(pid);
+                        return (true, Some(reason), alive);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                (true, None, false)
+            });
+            locked_rx.recv_timeout(Duration::from_secs(5)).expect("pids lock acquired");
+
             let mut keeper = LeaseKeeper::start(
                 api,
                 std::env::temp_dir(),
@@ -8303,28 +8368,22 @@ providers:
                 },
                 Arc::new(Notify::new()),
             );
+            let _ = reason_tx.send(keeper.stop_reason.clone());
 
-            tokio::time::timeout(Duration::from_secs(15), responded.notified())
-                .await
-                .expect("heartbeat response sent");
+            let (responded_ok, recorded, alive_while_blocked) =
+                tokio::task::spawn_blocking(move || lock_thread.join().unwrap())
+                    .await
+                    .unwrap();
 
-            let mut saw_reason_before_exit = false;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-            while tokio::time::Instant::now() < deadline {
-                if let Some(reason) = keeper.recorded_stop_reason() {
-                    let still_alive = child.try_wait().unwrap().is_none();
-                    assert_eq!(reason, expected_reason, "status={status}");
-                    saw_reason_before_exit = still_alive;
-                    break;
-                }
-                if child.try_wait().unwrap().is_some() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+            assert!(responded_ok, "status={status}: heartbeat response not sent");
+            assert_eq!(
+                recorded.as_deref(),
+                Some(expected_reason),
+                "status={status}: stop_reason was not recorded before terminate_processes"
+            );
             assert!(
-                saw_reason_before_exit,
-                "status={status}: stop_reason was not recorded before child pid {pid} exited"
+                alive_while_blocked,
+                "status={status}: child pid {pid} exited before terminate_processes unblocked"
             );
 
             let stopped = tokio::time::timeout(Duration::from_secs(15), &mut keeper.stop_rx)
