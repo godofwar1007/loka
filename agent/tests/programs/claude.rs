@@ -80,7 +80,7 @@ fn main() {
         eprintln!("error: --thinking-display must be summarized");
         std::process::exit(1);
     }
-    if args.get(1).map(String::as_str) == Some("auth") && args.get(2).map(String::as_str) == Some("status") {
+    if args.windows(2).any(|pair| pair[0] == "auth" && pair[1] == "status") {
         println!(r#"{"loggedIn":true}"#);
         return;
     }
