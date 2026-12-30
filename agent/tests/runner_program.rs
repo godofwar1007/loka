@@ -2149,7 +2149,7 @@ fn main() {
         fake_claude(&sentinel);
         let mut command = place.agent(&["runner"]);
         command.env("PATH", &sentinel).env("ANTHROPIC_API_KEY", "harmless-test-credential").env("CLAUDE_CODE_OAUTH_TOKEN", "harmless-test-credential");
-        assert_eq!(isolated_claude(&place, &mut command).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(isolated_claude(&place, &mut command).expect_err("missing fake must refuse before provider launch").kind(), std::io::ErrorKind::NotFound);
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("claude.exe"), "not executable").unwrap();
         assert_eq!(isolated_claude(&place, &mut command).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
