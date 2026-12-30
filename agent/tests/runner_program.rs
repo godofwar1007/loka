@@ -2104,6 +2104,64 @@ fn main() {
         assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
     }
 
+    fn isolated_claude(place: &Place, command: &mut Command) -> std::io::Result<()> {
+        let folder = place.0.join("fake provider");
+        let program = folder.join("claude.exe");
+        let image = std::fs::read(&program)?;
+        let pe = image.get(60..64).map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()) as usize);
+        if !image.starts_with(b"MZ") || !pe.is_some_and(|offset| image.get(offset..offset.saturating_add(4)) == Some(b"PE\0\0")) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "fake Claude is not a native executable"));
+        }
+        let names = ["claude", "codex", "cursor", "agent", "omp", "pi", "opencode", "grok", "gh"];
+        let paths = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|dir| dir.is_absolute() && !names.iter().any(|name| {
+                ["exe", "cmd", "bat"].iter().any(|ext| dir.join(format!("{name}.{ext}")).exists())
+            }))
+            .collect::<Vec<_>>();
+        let runner_env: Vec<_> = command.get_envs()
+            .filter(|(name, _)| ["WORLD_RUNNER_URL", "WORLD_RUNNER_ID", "WORLD_RUNNER_TOKEN"].iter().any(|wanted| *name == std::ffi::OsStr::new(wanted)))
+            .filter_map(|(name, value)| value.map(|value| (name.to_os_string(), value.to_os_string())))
+            .collect();
+        command.env_clear().envs(runner_env);
+        for name in ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS"] {
+            if let Some(value) = std::env::var_os(name) { command.env(name, value); }
+        }
+        for name in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "CURSOR_CONFIG_DIR", "CURSOR_DATA_DIR"] {
+            command.env(name, place.0.join("home"));
+        }
+        for name in ["TMPDIR", "TEMP", "TMP", "LOKA_PRIVATE_TEMP_ROOT"] {
+            command.env(name, place.0.join("temp"));
+        }
+        command
+            .current_dir(&place.0)
+            .env("PATH", std::env::join_paths(std::iter::once(folder).chain(paths)).map_err(std::io::Error::other)?)
+            .env("GIT_CONFIG_GLOBAL", place.0.join("home/gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("WORLD_RUNNER_ROOT", place.root());
+        Ok(())
+    }
+
+    #[test]
+    fn claude_fixture_isolation_refuses_missing_or_invalid_fake_before_launch() {
+        let place = Place::new();
+        let folder = place.0.join("fake provider");
+        let sentinel = place.0.join("sentinel provider");
+        fake_claude(&sentinel);
+        let mut command = place.agent(&["runner"]);
+        command.env("PATH", &sentinel).env("ANTHROPIC_API_KEY", "harmless-test-credential").env("CLAUDE_CODE_OAUTH_TOKEN", "harmless-test-credential");
+        assert_eq!(isolated_claude(&place, &mut command).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("claude.exe"), "not executable").unwrap();
+        assert_eq!(isolated_claude(&place, &mut command).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert!(!sentinel.join("selected").exists(), "fallback sentinel must never execute");
+        fake_claude(&folder);
+        isolated_claude(&place, &mut command).unwrap();
+        let env: std::collections::BTreeMap<_, _> = command.get_envs().filter_map(|(k, v)| v.map(|v| (k.to_string_lossy().into_owned(), v.to_os_string()))).collect();
+        assert_eq!(std::env::split_paths(&env["PATH"]).next(), Some(folder));
+        assert_eq!(env["CLAUDE_CONFIG_DIR"], place.0.join("home").as_os_str());
+        assert!(!env.contains_key("ANTHROPIC_API_KEY") && !env.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
+    }
+
     fn claude_quest(runner: uuid::Uuid, prompt: &str) -> Value {
         let new = uuid::Uuid::new_v4;
         let task_id = new();
@@ -2132,12 +2190,12 @@ fn main() {
     #[test]
     fn claude_ordinary_steering_preserves_early_result_and_acknowledges_delivery() {
         let (api, place) = (Api::new(), Place::new());
-        fake_claude(&place.0.join("bin"));
+        fake_claude(&place.0.join("fake provider"));
         let id = uuid::Uuid::new_v4();
-        let pid_file = place.0.join("claude_ordinary.pids");
-        let inbox_log = place.0.join("claude_ordinary.jsonl");
+        let pid_file = place.0.join("claude ordinary.pids");
+        let inbox_log = place.0.join("claude ordinary.jsonl");
         let prompt = format!(
-            "mode=ordinary pid_file={} inbox_log={}",
+            "mode=ordinary|pid_file={}|inbox_log={}|",
             pid_file.display().to_string().replace('\\', "/"),
             inbox_log.display().to_string().replace('\\', "/")
         );
@@ -2147,7 +2205,7 @@ fn main() {
         api.asked.jobs.lock().unwrap().push(job);
 
         let mut runner = place.runner_with(&api.address, id, |command| {
-            with_the_fake_cli(&place, command);
+            isolated_claude(&place, command).unwrap();
             command.env("WORLD_TASK_SANDBOX", "off");
         });
 
@@ -2165,6 +2223,7 @@ fn main() {
 
         assert!(wait_for(|| api.result_of(&lease).is_some()), "steered quest did not finish:\n{}", runner.text());
         let result = api.result_of(&lease).unwrap();
+        assert!(wait_for(|| !claude_proc.runs() && !helper_proc.runs()), "owned processes survived before ordinary result assertion");
         assert_eq!(result["exit_code"].as_i64(), Some(0), "result={result}\n{}", runner.text());
         let output = result["output"].as_str().unwrap_or_default();
         assert!(
@@ -2203,12 +2262,12 @@ fn main() {
     #[test]
     fn claude_interrupt_steering_sends_control_request_before_user_message() {
         let (api, place) = (Api::new(), Place::new());
-        fake_claude(&place.0.join("bin"));
+        fake_claude(&place.0.join("fake provider"));
         let id = uuid::Uuid::new_v4();
         let pid_file = place.0.join("claude_interrupt.pids");
         let inbox_log = place.0.join("claude_interrupt.jsonl");
         let prompt = format!(
-            "mode=interrupt pid_file={} inbox_log={}",
+            "mode=interrupt|pid_file={}|inbox_log={}|",
             pid_file.display().to_string().replace('\\', "/"),
             inbox_log.display().to_string().replace('\\', "/")
         );
@@ -2218,7 +2277,7 @@ fn main() {
         api.asked.jobs.lock().unwrap().push(job);
 
         let mut runner = place.runner_with(&api.address, id, |command| {
-            with_the_fake_cli(&place, command);
+            isolated_claude(&place, command).unwrap();
             command.env("WORLD_TASK_SANDBOX", "off");
         });
 
@@ -2235,7 +2294,9 @@ fn main() {
 
         assert!(wait_for(|| api.result_of(&lease).is_some()), "interrupt-steered quest did not finish:\n{}", runner.text());
         let result = api.result_of(&lease).unwrap();
-        assert_eq!(result["exit_code"].as_i64(), Some(0), "result={result}\n{}", runner.text());
+        assert!(wait_for(|| !claude_proc.runs() && !helper_proc.runs()), "owned processes survived before interrupt protocol assertion");
+        eprintln!("interrupt completion observed with owned CLI and helper stopped");
+        assert_eq!(result["exit_code"].as_i64(), Some(0), "interrupt protocol failed: result={result}\n{}", runner.text());
         assert!(
             result["output"].as_str().is_some_and(|out| out.contains("after-interrupt")),
             "unexpected interrupt completion output: {result}\n{}",
@@ -2280,12 +2341,12 @@ fn main() {
     #[test]
     fn claude_steering_cancellation_and_controlled_error_leave_no_owned_processes() {
         let (api, place) = (Api::new(), Place::new());
-        fake_claude(&place.0.join("bin"));
+        fake_claude(&place.0.join("fake provider"));
         let id = uuid::Uuid::new_v4();
 
         let cancel_pids = place.0.join("claude_cancel.pids");
         let cancel_prompt = format!(
-            "mode=cancel pid_file={}",
+            "mode=cancel|pid_file={}|",
             cancel_pids.display().to_string().replace('\\', "/")
         );
         let cancel_job = claude_quest(id, &cancel_prompt);
@@ -2293,7 +2354,7 @@ fn main() {
         api.asked.jobs.lock().unwrap().push(cancel_job);
 
         let mut runner = place.runner_with(&api.address, id, |command| {
-            with_the_fake_cli(&place, command);
+            isolated_claude(&place, command).unwrap();
             command.env("WORLD_TASK_SANDBOX", "off");
         });
 
@@ -2321,7 +2382,7 @@ fn main() {
 
         let err_pids = place.0.join("claude_err.pids");
         let err_prompt = format!(
-            "mode=exit_error pid_file={}",
+            "mode=exit_error|pid_file={}|",
             err_pids.display().to_string().replace('\\', "/")
         );
         let err_job = claude_quest(id, &err_prompt);

@@ -23,9 +23,7 @@ fn keep_own_output() {}
 fn field(line: &str, key: &str) -> Option<String> {
     let start = line.find(key)? + key.len();
     let rest = &line[start..];
-    let end = rest
-        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\\' | ',' | '}'))
-        .unwrap_or(rest.len());
+    let end = rest.find('|')?;
     let value = &rest[..end];
     (!value.is_empty()).then(|| value.to_string())
 }
@@ -46,7 +44,23 @@ fn emit(line: &str) {
     out.flush().unwrap();
 }
 
+fn input(lines: &std::sync::mpsc::Receiver<String>, expected: &str, log: Option<&str>) -> String {
+    let line = lines.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|error| {
+        eprintln!("fake protocol violation: expected {expected}, observed missing input: {error}");
+        std::process::exit(3);
+    });
+    if let Some(path) = log {
+        append_line(path, &line);
+    }
+    if !line.contains(expected) {
+        eprintln!("fake protocol violation: expected {expected}, observed {line}");
+        std::process::exit(3);
+    }
+    line
+}
+
 fn main() {
+    std::fs::write(std::env::current_exe().unwrap().with_file_name("selected"), std::process::id().to_string()).unwrap();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("hold-child-helper") {
         std::thread::sleep(Duration::from_secs(60));
@@ -71,10 +85,13 @@ fn main() {
         return;
     }
 
-    let mut lines = BufReader::new(std::io::stdin()).lines();
-    let Some(Ok(first)) = lines.next() else {
-        return;
-    };
+    let (tx, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(std::io::stdin()).lines() {
+            if tx.send(line.unwrap()).is_err() { break; }
+        }
+    });
+    let first = input(&lines, "", None);
     if first.contains(r#""subtype":"initialize""#) || first.contains(r#""subtype": "initialize""#) {
         emit(r#"{"type":"control_response","response":{"response":{"models":[{"value":"sonnet","displayName":"Sonnet"}]}}}"#);
         return;
@@ -92,7 +109,7 @@ fn main() {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut helper_cmd, 0x0000_0200);
+    std::os::windows::process::CommandExt::creation_flags(&mut helper_cmd, 0x0800_0200);
     let helper = helper_cmd.spawn().unwrap();
     if let Some(path) = pid_file.as_deref() {
         std::fs::write(path, format!("{} {}", std::process::id(), helper.id())).unwrap();
@@ -103,27 +120,18 @@ fn main() {
 
     match mode.as_str() {
         "ordinary" => {
-            if let Some(Ok(second)) = lines.next() {
-                if let Some(path) = inbox_log.as_deref() {
-                    append_line(path, &second);
-                }
-                emit(r#"{"type":"result","subtype":"success","is_error":false,"result":"turn-1-early","session_id":"ses_steer","num_turns":1}"#);
-                std::thread::sleep(Duration::from_millis(120));
-                emit(r#"{"type":"user","isReplay":true,"message":{"role":"user","content":"steered"}}"#);
-                emit(r#"{"type":"result","subtype":"success","is_error":false,"result":"turn-2-steered","session_id":"ses_steer","num_turns":2}"#);
-            }
+            input(&lines, "\"type\":\"user\"", inbox_log.as_deref());
+            emit(r#"{"type":"result","subtype":"success","is_error":false,"result":"turn-1-early","session_id":"ses_steer","num_turns":1}"#);
+            emit(r#"{"type":"user","isReplay":true,"message":{"role":"user","content":"steered"}}"#);
+            emit(r#"{"type":"result","subtype":"success","is_error":false,"result":"turn-2-steered","session_id":"ses_steer","num_turns":2}"#);
             for _ in lines {}
         }
         "interrupt" => {
             emit(r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"sleep"}}]}}"#);
-            if let (Some(Ok(second)), Some(Ok(third))) = (lines.next(), lines.next()) {
-                if let Some(path) = inbox_log.as_deref() {
-                    append_line(path, &second);
-                    append_line(path, &third);
-                }
-                emit(r#"{"type":"user","isReplay":true,"message":{"role":"user","content":"interrupted"}}"#);
-                emit(r#"{"type":"result","subtype":"success","is_error":false,"result":"after-interrupt","session_id":"ses_steer","num_turns":2}"#);
-            }
+            input(&lines, "\"type\":\"control_request\"", inbox_log.as_deref());
+            input(&lines, "\"type\":\"user\"", inbox_log.as_deref());
+            emit(r#"{"type":"user","isReplay":true,"message":{"role":"user","content":"interrupted"}}"#);
+            emit(r#"{"type":"result","subtype":"success","is_error":false,"result":"after-interrupt","session_id":"ses_steer","num_turns":2}"#);
             for _ in lines {}
         }
         "cancel" => {
