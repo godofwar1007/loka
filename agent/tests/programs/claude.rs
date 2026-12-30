@@ -81,7 +81,7 @@ fn main() {
         std::process::exit(1);
     }
     if args.get(1).map(String::as_str) == Some("auth") && args.get(2).map(String::as_str) == Some("status") {
-        println!(r#"{{"loggedIn":true}}"#);
+        println!(r#"{"loggedIn":true}"#);
         return;
     }
 

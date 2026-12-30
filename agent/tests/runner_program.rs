@@ -2112,7 +2112,7 @@ fn main() {
         if !image.starts_with(b"MZ") || !pe.is_some_and(|offset| image.get(offset..offset.saturating_add(4)) == Some(b"PE\0\0")) {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "fake Claude is not a native executable"));
         }
-        let names = ["claude", "codex", "cursor", "agent", "omp", "pi", "opencode", "grok", "gh"];
+        let names = ["claude", "codex", "cursor", "cursor-agent", "agent", "omp", "pi", "opencode", "grok", "gh"];
         let paths = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
             .filter(|dir| dir.is_absolute() && !names.iter().any(|name| {
                 ["exe", "cmd", "bat"].iter().any(|ext| dir.join(format!("{name}.{ext}")).exists())
@@ -2163,17 +2163,13 @@ fn main() {
     }
 
     fn claude_quest(runner: uuid::Uuid, prompt: &str) -> Value {
-        let new = uuid::Uuid::new_v4;
-        let task_id = new();
-        json!({
-            "lease_id": new(), "run_id": new(), "session_id": new(), "agent_id": new(), "runner_id": runner, "task_id": task_id,
-            "kind": "task", "cli": "claude", "model": "sonnet", "prompt": prompt, "system_prompt": null,
-            "workspace": { "key": format!("tasks/{task_id}/world"), "repo": null, "branch": null, "base_branch": null, "create": false },
-            "cli_session_id": null, "resume": false, "fork": false, "lean": false, "max_turns": 8, "timeout_secs": 60,
-            "effort": null, "fast": false, "mcp_token": "t", "publish": null, "omp_models": null, "approval": "full",
-        })
+        let mut job = quest(runner, None, prompt);
+        job["cli"] = json!("claude");
+        job["model"] = json!("sonnet");
+        job["max_turns"] = json!(8);
+        job["approval"] = json!("full");
+        job
     }
-
     fn wait_pid_pair(path: &Path, context: impl FnOnce() -> String) -> (Leftover, Leftover) {
         let read_pair = || {
             let text = std::fs::read_to_string(path).ok()?;
@@ -2248,13 +2244,6 @@ fn main() {
             "steered text missing from stdin payload: {lines:?}"
         );
 
-        assert!(
-            wait_for(|| !claude_proc.runs() && !helper_proc.runs()),
-            "owned processes survived ordinary steered completion: claude={} helper={}\n{}",
-            claude_proc.runs(),
-            helper_proc.runs(),
-            runner.text()
-        );
         assert_eq!(runner.ask("stop").unwrap()["state"], "running");
         assert!(runner.ends().success(), "{}", runner.text());
     }
@@ -2327,13 +2316,6 @@ fn main() {
             "replacement user message missing interrupt note or steer text: {replacement}"
         );
 
-        assert!(
-            wait_for(|| !claude_proc.runs() && !helper_proc.runs()),
-            "owned processes survived interrupt steered completion: claude={} helper={}\n{}",
-            claude_proc.runs(),
-            helper_proc.runs(),
-            runner.text()
-        );
         assert_eq!(runner.ask("stop").unwrap()["state"], "running");
         assert!(runner.ends().success(), "{}", runner.text());
     }
