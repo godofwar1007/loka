@@ -284,15 +284,18 @@ struct Asked {
     clear_caches: AtomicBool,
     new_rules: AtomicBool,
     cancel_lease: Mutex<Option<String>>,
+    timeout_override: Mutex<Option<(String, u64)>>,
+    timeout_delivered: AtomicBool,
     finished: Mutex<Vec<(String, Value)>>,
 }
 
 impl Asked {
+    fn heartbeat_lease<'a>(&self, path: &'a str) -> Option<&'a str> {
+        path.strip_prefix("/api/runner/leases/")?.strip_suffix("/heartbeat")
+    }
+
     fn is_cancelled(&self, path: &str) -> bool {
-        let Some(rest) = path.strip_prefix("/api/runner/leases/") else {
-            return false;
-        };
-        let Some(lease) = rest.strip_suffix("/heartbeat") else {
+        let Some(lease) = self.heartbeat_lease(path) else {
             return false;
         };
         self.cancel_lease.lock().unwrap().as_deref() == Some(lease)
@@ -309,8 +312,21 @@ impl Asked {
         if let Some(lease) = path.strip_suffix("/complete") {
             self.finished.lock().unwrap().push((lease.rsplit('/').next().unwrap().to_string(), body.clone()));
         }
-        if path.contains("/leases/") && path.ends_with("/heartbeat") && self.new_rules.load(Ordering::SeqCst) {
-            return json!({ "steers": [], "command_rules": { "deny": [["rm"]] } });
+        if let Some(lease) = self.heartbeat_lease(path) {
+            if let Some(secs) = self
+                .timeout_override
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|(target, _)| target == lease)
+                .map(|(_, secs)| *secs)
+            {
+                self.timeout_delivered.store(true, Ordering::SeqCst);
+                return json!({ "steers": [], "timeout_secs": secs });
+            }
+            if self.new_rules.load(Ordering::SeqCst) {
+                return json!({ "steers": [], "command_rules": { "deny": [["rm"]] } });
+            }
         }
         json!({ "status": "online", "retry": false })
     }
@@ -1182,9 +1198,15 @@ mod windows {
         std::fs::read_to_string(path).ok()?.trim().parse::<u32>().ok().filter(|&pid| pid > 0)
     }
 
-    fn wait_pid(path: &Path, context: &str) -> Leftover {
-        assert!(wait_for(|| read_pid_file(path).is_some()), "pid file {} never populated:\n{context}", path.display());
+    fn wait_pid_with(path: &Path, context: impl FnOnce() -> String) -> Leftover {
+        if !wait_for(|| read_pid_file(path).is_some()) {
+            panic!("pid file {} never populated:\n{}", path.display(), context());
+        }
         Leftover(read_pid_file(path).unwrap())
+    }
+
+    fn wait_pid(path: &Path, context: &str) -> Leftover {
+        wait_pid_with(path, || context.to_string())
     }
 
     fn process_handle_count(pid: u32) -> Option<u32> {
@@ -1354,9 +1376,17 @@ mod windows {
                 .env("WORLD_RUN_CONCURRENCY", "4")
                 .env("WORLD_TASK_SANDBOX", "off");
         });
-        let server = wait_pid(&server_pid_file, &runner.text());
-        let cli1 = wait_pid(&cli1_pid_file, &runner.text());
-        let cli2 = wait_pid(&cli2_pid_file, &runner.text());
+        let diag = || {
+            format!(
+                "lease1={:?}\nlease2={:?}\n{}",
+                api.result_of(&lease1),
+                api.result_of(&lease2),
+                runner.text()
+            )
+        };
+        let server = wait_pid_with(&server_pid_file, diag);
+        let cli1 = wait_pid_with(&cli1_pid_file, diag);
+        let cli2 = wait_pid_with(&cli2_pid_file, diag);
         assert!(wait_for(|| shell1_done.exists()), "run 1 shell did not exit:\n{}", runner.text());
         assert!(api.result_of(&lease1).is_none(), "run 1 ended before cancellation:\n{}", runner.text());
         assert!(api.result_of(&lease2).is_none(), "run 2 ended before release:\n{}", runner.text());
@@ -1390,16 +1420,36 @@ mod windows {
         let id = uuid::Uuid::new_v4();
         let task_id = uuid::Uuid::new_v4();
         let cli_pid_file = place.0.join("timeout_cli.pid");
-        let prompt = format!("sleep_ms: 30000\nmarker: {}\n", cli_pid_file.display());
-        let run = quest_with(id, task_id, "task", None, 2, &prompt);
+        let prompt = format!("sleep_ms: 90000\nmarker: {}\n", cli_pid_file.display());
+        let run = quest_with(id, task_id, "task", None, 120, &prompt);
         let lease = run["lease_id"].as_str().unwrap().to_string();
         api.asked.jobs.lock().unwrap().push(run);
         let runner = place.runner_with(&api.address, id, |command| {
             with_the_fake_cli(&place, command);
             command.env("WORLD_TASK_SANDBOX", "off");
         });
-        let cli = wait_pid(&cli_pid_file, &runner.text());
-        assert!(wait_for(|| api.result_of(&lease).is_some()), "run did not time out:\n{}", runner.text());
+        let cli = wait_pid_with(&cli_pid_file, || {
+            format!("result={:?}\n{}", api.result_of(&lease), runner.text())
+        });
+        assert!(cli.runs(), "timeout cli {} exited before timeout override", cli.0);
+        assert!(
+            api.result_of(&lease).is_none(),
+            "run finished before timeout override: {:?}\n{}",
+            api.result_of(&lease),
+            runner.text()
+        );
+        *api.asked.timeout_override.lock().unwrap() = Some((lease.clone(), 1));
+        assert!(
+            wait_for(|| api.result_of(&lease).is_some()),
+            "run did not time out (timeout_delivered={}):\n{}",
+            api.asked.timeout_delivered.load(Ordering::SeqCst),
+            runner.text()
+        );
+        assert!(
+            api.asked.timeout_delivered.load(Ordering::SeqCst),
+            "shortened timeout heartbeat was never delivered:\n{}",
+            runner.text()
+        );
         let result = api.result_of(&lease).unwrap();
         assert_eq!(
             result["error"].as_str(),
@@ -1408,7 +1458,7 @@ mod windows {
             runner.text()
         );
         assert_eq!(result["exit_code"].as_i64(), Some(1), "timed-out run exit code: {result}\n{}", runner.text());
-        assert!(wait_for(|| !cli.runs()), "timed-out cli {} still alive:\n{}", cli.0, runner.text());
+        assert!(wait_for(|| !cli.runs()), "timed-out cli {} still alive", cli.0);
     }
 
     #[test]
