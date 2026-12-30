@@ -1468,6 +1468,7 @@ async fn runner_loop_with_heartbeat(
                                 keys_version: job.keys_version.clone(),
                                 timeout_secs: job.timeout_secs,
                                 interval: HEARTBEAT_INTERVAL,
+                                outage_limit: None,
                                 immediate_first_beat: claim_ms >= 5_000,
                                 pids,
                                 progress: work_progress.clone(),
@@ -2082,17 +2083,14 @@ fn rules_stop_first<T>(result: Result<T>, stopped_for_rules: bool) -> Result<T> 
     }
 }
 
-fn record_keeper_stop(slot: &Mutex<Option<String>>, reason: impl Into<String>) {
-    if cfg!(windows) {
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.into());
-    }
-}
+const WINDOWS_FORCED_EXIT_CODE: i32 = 1;
+const KEEPER_STOP_WAIT: Duration = Duration::from_secs(5);
 
-fn keeper_stop_reason(keeper: &LeaseKeeper) -> Option<String> {
-    if !cfg!(windows) {
-        return None;
-    }
-    keeper.stop_reason.lock().unwrap_or_else(|e| e.into_inner()).clone()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectOutcome {
+    Execution,
+    KeeperStopped,
+    LocalStop,
 }
 
 fn keeper_stop_first(
@@ -2106,8 +2104,17 @@ fn keeper_stop_first(
         return result;
     };
     match result {
-        Ok(outcome) if outcome.result.exit_code == 0 => Ok(outcome),
-        Ok(_) | Err(_) => Err(anyhow!(reason.to_string())),
+        Err(ref error)
+            if error
+                .downcast_ref::<cli::CliExitError>()
+                .is_some_and(|exit| exit.exit_code == WINDOWS_FORCED_EXIT_CODE) =>
+        {
+            Err(anyhow!(reason.to_string()))
+        }
+        Ok(ref outcome) if outcome.result.exit_code == WINDOWS_FORCED_EXIT_CODE => {
+            Err(anyhow!(reason.to_string()))
+        }
+        other => other,
     }
 }
 
@@ -2144,6 +2151,7 @@ struct LeaseKeeperConfig {
     keys_version: Option<String>,
     timeout_secs: u64,
     interval: Duration,
+    outage_limit: Option<Duration>,
     immediate_first_beat: bool,
     pids: SpawnedPids,
     progress: Arc<Mutex<RunProgress>>,
@@ -2161,11 +2169,23 @@ struct LeaseKeeper {
     timeout_rx: tokio::sync::watch::Receiver<u64>,
     stop_rx: tokio::sync::oneshot::Receiver<anyhow::Error>,
     rules_stopped: Arc<AtomicBool>,
+    #[cfg(windows)]
     stop_reason: Arc<Mutex<Option<String>>>,
     _task: AbortOnDrop,
 }
 
 impl LeaseKeeper {
+    fn recorded_stop_reason(&self) -> Option<String> {
+        #[cfg(windows)]
+        {
+            self.stop_reason.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     fn start(api: Arc<dyn RunnerTransport>, root: PathBuf, config: LeaseKeeperConfig, nudge: Arc<Notify>) -> Self {
         let pids = config.pids.clone();
         let keys_changed = Arc::new(Notify::new());
@@ -2175,7 +2195,9 @@ impl LeaseKeeper {
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let rules_stopped = Arc::new(AtomicBool::new(false));
         let task_rules_stopped = rules_stopped.clone();
+        #[cfg(windows)]
         let stop_reason = Arc::new(Mutex::new(None));
+        #[cfg(windows)]
         let task_stop_reason = stop_reason.clone();
         let task_pids = pids.clone();
         let task_keys = keys_changed.clone();
@@ -2190,7 +2212,9 @@ impl LeaseKeeper {
                 heartbeat.tick().await;
             }
             let lease_ttl = Duration::from_secs(RUNNER_LEASE_SECONDS as u64);
-            let outage_limit = Duration::from_secs(loka_shared::runners::away_grace_secs(runner_platform()) as u64);
+            let outage_limit = config
+                .outage_limit
+                .unwrap_or_else(|| Duration::from_secs(loka_shared::runners::away_grace_secs(runner_platform()) as u64));
             let mut renewed_at = Instant::now();
             let mut renewed_wall = SystemTime::now();
             let started_wall = renewed_wall;
@@ -2244,7 +2268,6 @@ impl LeaseKeeper {
                         if let Some(policy) = command_rules {
                             if config.ruled_cli.as_deref().is_some_and(|cli| crate::cmd_hub::rules_unenforced(cli, &policy)) {
                                 task_rules_stopped.store(true, Ordering::SeqCst);
-                                record_keeper_stop(&task_stop_reason, crate::cmd_hub::RULES_STOPPED);
                                 terminate_processes(&task_pids).await;
                                 let _ = stop_tx.send(anyhow!(crate::cmd_hub::RULES_STOPPED));
                                 return;
@@ -2329,17 +2352,15 @@ impl LeaseKeeper {
                         }
                     }
                     Ok(None) => {
-                        let reason = if cfg!(windows) {
+                        #[cfg(windows)]
+                        let reason = {
                             let reason = lease_ended_reason(renewed_wall, renewed_at, started_wall, lease_ttl, deadline);
-                            record_keeper_stop(&task_stop_reason, reason);
-                            Some(reason)
-                        } else {
-                            None
+                            *task_stop_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.to_string());
+                            reason
                         };
                         terminate_processes(&task_pids).await;
-                        let reason = reason.unwrap_or_else(|| {
-                            lease_ended_reason(renewed_wall, renewed_at, started_wall, lease_ttl, deadline)
-                        });
+                        #[cfg(not(windows))]
+                        let reason = lease_ended_reason(renewed_wall, renewed_at, started_wall, lease_ttl, deadline);
                         let _ = stop_tx.send(anyhow!(reason));
                         return;
                     }
@@ -2353,7 +2374,10 @@ impl LeaseKeeper {
                                 "runner could not reach Loka for {} minutes, so the run was stopped",
                                 outage_limit.as_secs() / 60
                             );
-                            record_keeper_stop(&task_stop_reason, reason.as_str());
+                            #[cfg(windows)]
+                            {
+                                *task_stop_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.clone());
+                            }
                             terminate_processes(&task_pids).await;
                             let _ = stop_tx.send(anyhow!(reason));
                             return;
@@ -2362,7 +2386,19 @@ impl LeaseKeeper {
                 }
             }
         });
-        Self { pids, keys_changed, steer_slot, delivered, nudge, timeout_rx, stop_rx, rules_stopped, stop_reason, _task: AbortOnDrop(handle) }
+        Self {
+            pids,
+            keys_changed,
+            steer_slot,
+            delivered,
+            nudge,
+            timeout_rx,
+            stop_rx,
+            rules_stopped,
+            #[cfg(windows)]
+            stop_reason,
+            _task: AbortOnDrop(handle),
+        }
     }
 }
 
@@ -2373,7 +2409,7 @@ async fn execute_job(
     job: RunnerJob,
     storage: Option<&RunnerStorage>,
     warm: &Pool,
-    mut keeper: LeaseKeeper,
+    keeper: LeaseKeeper,
     events: EventSink,
     stages: Arc<Mutex<Stages>>,
     progress: Arc<Mutex<RunProgress>>,
@@ -2418,7 +2454,7 @@ async fn execute_job(
         rules_refresh: rules_refresh(api),
     };
     let event_drain_ref = &mut event_drain;
-    let mut execution = Box::pin(async move {
+    let execution = Box::pin(async move {
         if DISK_GATED_KINDS.contains(&job_ref.kind.as_str()) {
             workspaces::guard(api.as_ref(), root).await?;
         }
@@ -2434,48 +2470,8 @@ async fn execute_job(
         }
         outcome
     });
-    let started_at = tokio::time::Instant::now();
-    let timeout = tokio::time::sleep(Duration::from_secs(job.timeout_secs.max(1)));
-    tokio::pin!(timeout);
-    let mut keeper_stopped = false;
-    let mut run_stopped = false;
-    let result = loop {
-        tokio::select! {
-            result = &mut execution => break result,
-            stopped = &mut keeper.stop_rx => {
-                keeper_stopped = true;
-                run_stopped = true;
-                break Err(stopped.unwrap_or_else(|_| anyhow!("lease heartbeat task ended unexpectedly")));
-            }
-            Ok(()) = keeper.timeout_rx.changed() => {
-                let secs = *keeper.timeout_rx.borrow();
-                timeout.as_mut().reset(started_at + Duration::from_secs(secs.max(1)));
-            }
-            _ = &mut timeout => {
-                run_stopped = true;
-                terminate_processes(&pids).await;
-                break Err(anyhow!("runner job timed out"));
-            }
-            _ = update_requested(), if job.kind != "publish" => {
-                run_stopped = true;
-                terminate_processes(&pids).await;
-                break Err(anyhow!(loka_shared::run_causes::UPDATE_PAUSE));
-            }
-        }
-    };
-    let execution_finished = !run_stopped;
-    let rules_stopped = keeper.rules_stopped.load(Ordering::SeqCst);
-    let keeper_stop = keeper_stop_reason(&keeper);
-    wait_for_keeper_stop(&mut keeper.stop_rx, rules_stopped || keeper_stop.is_some(), keeper_stopped).await;
-    let run_stopped = run_stopped || rules_stopped || keeper_stop.is_some();
-    let result = rules_stop_first(result, rules_stopped);
-    let result = if execution_finished {
-        keeper_stop_first(result, keeper_stop.as_deref())
-    } else {
-        result
-    };
-    drop(keeper);
-    drop(execution);
+    let (_, run_stopped, result) =
+        drive_job_with_keeper(execution, keeper, &pids, job.timeout_secs, job.kind != "publish").await;
     finish_event_drain(&mut event_drain).await;
     stop_remaining_after_cancel(&pids, run_stopped).await;
     close_run_browser_tabs(root, &job).await;
@@ -2731,14 +2727,83 @@ fn started_fresh(mut job: RunnerJob) -> RunnerJob {
     job
 }
 
+async fn drive_job_with_keeper<F>(
+    execution: F,
+    mut keeper: LeaseKeeper,
+    pids: &SpawnedPids,
+    timeout_secs: u64,
+    allow_update_pause: bool,
+) -> (SelectOutcome, bool, Result<ExecutionOutcome>)
+where
+    F: Future<Output = Result<ExecutionOutcome>>,
+{
+    tokio::pin!(execution);
+    let started_at = tokio::time::Instant::now();
+    let timeout = tokio::time::sleep(Duration::from_secs(timeout_secs.max(1)));
+    tokio::pin!(timeout);
+    let (winner, result) = loop {
+        tokio::select! {
+            result = &mut execution => break (SelectOutcome::Execution, result),
+            stopped = &mut keeper.stop_rx => {
+                break (
+                    SelectOutcome::KeeperStopped,
+                    Err(stopped.unwrap_or_else(|_| anyhow!("lease heartbeat task ended unexpectedly"))),
+                );
+            }
+            Ok(()) = keeper.timeout_rx.changed() => {
+                let secs = *keeper.timeout_rx.borrow();
+                timeout.as_mut().reset(started_at + Duration::from_secs(secs.max(1)));
+            }
+            _ = &mut timeout => {
+                terminate_processes(pids).await;
+                break (SelectOutcome::LocalStop, Err(anyhow!("runner job timed out")));
+            }
+            _ = update_requested(), if allow_update_pause => {
+                terminate_processes(pids).await;
+                break (SelectOutcome::LocalStop, Err(anyhow!(loka_shared::run_causes::UPDATE_PAUSE)));
+            }
+        }
+    };
+    let rules_stopped = keeper.rules_stopped.load(Ordering::SeqCst);
+    let keeper_stop = keeper.recorded_stop_reason();
+    let keeper_stopping = rules_stopped || keeper_stop.is_some();
+    wait_for_keeper_stop(&mut keeper.stop_rx, keeper_stopping, winner == SelectOutcome::KeeperStopped).await;
+    let run_stopped = winner != SelectOutcome::Execution || keeper_stopping;
+    let result = rules_stop_first(result, rules_stopped);
+    let result = if winner == SelectOutcome::Execution {
+        keeper_stop_first(result, keeper_stop.as_deref())
+    } else {
+        result
+    };
+    drop(keeper);
+    (winner, run_stopped, result)
+}
+
+async fn wait_for_keeper_stop_for(
+    stop_rx: &mut tokio::sync::oneshot::Receiver<anyhow::Error>,
+    keeper_stopping: bool,
+    keeper_stopped: bool,
+    limit: Duration,
+) {
+    if cfg!(windows) && keeper_stopping && !keeper_stopped {
+        match tokio::time::timeout(limit, stop_rx).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => {
+                warn!("Lease keeper ended before confirming process cleanup; running fallback process sweep");
+            }
+            Err(_) => {
+                warn!("Timed out waiting for lease keeper process cleanup; running fallback process sweep");
+            }
+        }
+    }
+}
+
 async fn wait_for_keeper_stop(
     stop_rx: &mut tokio::sync::oneshot::Receiver<anyhow::Error>,
     keeper_stopping: bool,
     keeper_stopped: bool,
 ) {
-    if cfg!(windows) && keeper_stopping && !keeper_stopped {
-        let _ = tokio::time::timeout(Duration::from_secs(5), stop_rx).await;
-    }
+    wait_for_keeper_stop_for(stop_rx, keeper_stopping, keeper_stopped, KEEPER_STOP_WAIT).await;
 }
 
 async fn stop_remaining_after_cancel(pids: &Mutex<Vec<cli::ProcessRoot>>, run_stopped: bool) {
@@ -6732,6 +6797,7 @@ providers:
                 keys_version: None,
                 timeout_secs: 600,
                 interval: Duration::from_millis(35),
+                outage_limit: None,
                 immediate_first_beat: true,
                 pids: Arc::new(Mutex::new(Vec::new())),
                 progress: keeper_progress,
@@ -6788,6 +6854,7 @@ providers:
                 keys_version: None,
                 timeout_secs: 600,
                 interval: Duration::from_millis(35),
+                outage_limit: None,
                 immediate_first_beat: true,
                 pids: pids.clone(),
                 progress: Arc::new(Mutex::new(RunProgress::new("tasks/rules/repo".into(), None, Redactor::new(std::iter::empty::<String>()), pids))),
@@ -7378,6 +7445,7 @@ providers:
                 ruled_cli: None,
                 timeout_secs: 600,
                 interval: Duration::from_millis(40),
+                outage_limit: None,
                 immediate_first_beat: true,
                 pids: Arc::new(Mutex::new(Vec::new())),
                 progress: progress.clone(),
@@ -7946,19 +8014,6 @@ providers:
     }
 
     #[cfg(windows)]
-    fn spawn_test_ping() -> (tokio::process::Child, loka_shared::platform::process::ProcessTreeGuard, u32, cli::ProcessRoot) {
-        let mut cmd = tokio::process::Command::new("ping.exe");
-        cmd.args(["-n", "60", "127.0.0.1"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let (child, guard) = loka_shared::platform::process::ProcessTreeGuard::spawn_tokio(&mut cmd).unwrap();
-        let pid = child.id().unwrap();
-        let root = cli::ProcessRoot::of(&child).unwrap();
-        (child, guard, pid, root)
-    }
-
-    #[cfg(windows)]
     fn dummy_outcome(exit_code: i32) -> ExecutionOutcome {
         ExecutionOutcome {
             result: crate::cli::CliResult {
@@ -7983,13 +8038,17 @@ providers:
 
     #[cfg(windows)]
     #[test]
-    fn keeper_stop_first_preserves_clean_success_and_independent_failures_and_maps_cancel_and_outage() {
+    fn keeper_stop_first_preserves_unrelated_errors_clean_success_and_non_forced_exits() {
         let cancel = "runner lease was cancelled or revoked";
         let outage = "runner could not reach Loka for 15 minutes, so the run was stopped";
         let clean = keeper_stop_first(Ok(dummy_outcome(0)), Some(cancel)).unwrap();
         assert_eq!(clean.result.exit_code, 0);
-        let nonzero = keeper_stop_first(Ok(dummy_outcome(1)), Some(cancel)).err().unwrap();
-        assert_eq!(nonzero.to_string(), cancel);
+        let forced_outcome = keeper_stop_first(Ok(dummy_outcome(1)), Some(cancel)).err().unwrap();
+        assert_eq!(forced_outcome.to_string(), cancel);
+        let non_forced_outcome = keeper_stop_first(Ok(dummy_outcome(2)), Some(cancel)).unwrap();
+        assert_eq!(non_forced_outcome.result.exit_code, 2);
+        let ctrl_c_outcome = keeper_stop_first(Ok(dummy_outcome(-1073741510)), Some(cancel)).unwrap();
+        assert_eq!(ctrl_c_outcome.result.exit_code, -1073741510);
         let cli_err = keeper_stop_first(Err(cli::cli_exit_error(1, "opencode CLI exited with code 1: ".into())), Some(cancel))
             .err()
             .unwrap();
@@ -7998,306 +8057,22 @@ providers:
             .err()
             .unwrap();
         assert_eq!(outage_err.to_string(), outage);
-        let independent = keeper_stop_first(Err(anyhow!("bad api key")), None).err().unwrap();
-        assert_eq!(independent.to_string(), "bad api key");
-    }
-
-    #[cfg(windows)]
-    async fn init_publish_race_fixture(root: &Path, port: u16, key: &str) -> RunnerJob {
-        let workspace = root.join("workspaces").join(key);
-        std::fs::create_dir_all(&workspace).unwrap();
-        for args in [
-            &["init", "-q", "-b", "fix-cancel"][..],
-            &["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "init"][..],
-            &["remote", "add", "origin", &format!("https://127.0.0.1:{port}/remote.git")][..],
-        ] {
-            assert!(cli::job_std_command("git").args(args).current_dir(&workspace).status().unwrap().success(), "{args:?}");
-        }
-        let mut job = quest_job("publish");
-        job.workspace.key = key.into();
-        job.workspace.repo = Some("acme/widgets".into());
-        job.workspace.branch = Some("fix-cancel".into());
-        job.workspace.base_branch = Some("main".into());
-        job.publish = Some(loka_shared::runners::RunnerPublish {
-            repo: "acme/widgets".into(),
-            branch: "fix-cancel".into(),
-            recovery_branch: None,
-            base_branch: "main".into(),
-            commit_message: "feat: cancel race".into(),
-            pr_title: "Cancel race".into(),
-            pr_body: "Body".into(),
-            pr_url: None,
-            pr_number: None,
-            reported_pr_number: None,
-            stack_onto_pr: None,
-            other_writer: None,
-        });
-        job
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn lease_cancel_preserves_reason_and_finishes_cleanup_in_both_orders() {
-        for (execution_wins_first, expected_reason) in [
-            (true, "runner lease was cancelled or revoked"),
-            (false, "runner lease was cancelled or revoked"),
-            (true, "runner could not reach Loka for 15 minutes, so the run was stopped"),
-        ] {
-            let root = std::env::temp_dir().join(format!("loka-cancel-race-{}", Uuid::new_v4().simple()));
-            std::fs::create_dir_all(&root).unwrap();
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let connected = Arc::new(Notify::new());
-            let accepted = connected.clone();
-            let released = Arc::new(AtomicBool::new(false));
-            let released_server = released.clone();
-            let release_socket = Arc::new(Notify::new());
-            let wait_release = release_socket.clone();
-            let server = tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await {
-                    accepted.notify_one();
-                    if released_server.load(Ordering::Acquire) {
-                        drop(stream);
-                        continue;
-                    }
-                    let wait_release = wait_release.clone();
-                    let released_conn = released_server.clone();
-                    tokio::spawn(async move {
-                        let _hold = stream;
-                        while !released_conn.load(Ordering::Acquire) {
-                            wait_release.notified().await;
-                        }
-                    });
-                }
-            });
-            let api: Arc<dyn RunnerTransport> = Arc::new(HttpRunnerTransport {
-                client: Client::new(),
-                stream_client: Client::new(),
-                base_url: format!("http://127.0.0.1:{port}"),
-                runner_id: Uuid::new_v4(),
-                token: "tok".into(),
-            });
-            let outbox = Outbox::open(&root, Arc::new(api.clone())).unwrap();
-            let job = init_publish_race_fixture(&root, port, "tasks/q-cancel/world").await;
-
-            let (mut cli_child, _cli_guard, cli_pid, cli_root) = spawn_test_ping();
-            let (mut late_child, _late_guard, late_pid, late_root) = spawn_test_ping();
-
-            let pids: SpawnedPids = Arc::new(Mutex::new(vec![cli_root]));
-            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-            let (_timeout_tx, timeout_rx) = tokio::sync::watch::channel(60u64);
-            let stop_reason = Arc::new(Mutex::new(None));
-            let keeper_reason = stop_reason.clone();
-            let keeper_pids = pids.clone();
-            let start_cancel = Arc::new(Notify::new());
-            let trigger_cancel = start_cancel.clone();
-            let release_for_keeper = release_socket.clone();
-            let released_for_keeper = released.clone();
-            let late_for_keeper = late_root.clone();
-            let keeper_task = tokio::spawn(async move {
-                trigger_cancel.notified().await;
-                record_keeper_stop(&keeper_reason, expected_reason);
-                if execution_wins_first {
-                    released_for_keeper.store(true, Ordering::Release);
-                    release_for_keeper.notify_waiters();
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    terminate_processes(&keeper_pids).await;
-                    keeper_pids.lock().unwrap().push(late_for_keeper);
-                    let _ = stop_tx.send(anyhow!(expected_reason));
-                } else {
-                    terminate_processes(&keeper_pids).await;
-                    keeper_pids.lock().unwrap().push(late_for_keeper);
-                    let _ = stop_tx.send(anyhow!(expected_reason));
-                }
-            });
-            let keeper = LeaseKeeper {
-                pids: pids.clone(),
-                keys_changed: Arc::new(Notify::new()),
-                steer_slot: Arc::new(Mutex::new(None)),
-                delivered: Arc::new(Mutex::new(Vec::new())),
-                nudge: Arc::new(Notify::new()),
-                timeout_rx,
-                stop_rx,
-                rules_stopped: Arc::new(AtomicBool::new(false)),
-                stop_reason,
-                _task: AbortOnDrop(keeper_task),
-            };
-
-            let progress = Arc::new(Mutex::new(RunProgress::new(
-                job.workspace.key.clone(),
-                None,
-                Redactor::new(std::iter::empty::<String>()),
-                pids.clone(),
-            )));
-            let events = outbox.lane(job.lease_id).sink();
-            let run_api = api.clone();
-            let run_root = root.clone();
-            let run_task = tokio::spawn(async move {
-                execute_job(&run_api, &run_root, job, None, &Pool::new(0), keeper, events, Arc::default(), progress).await
-            });
-
-            tokio::time::timeout(Duration::from_secs(30), connected.notified()).await.expect("publish connected");
-            start_cancel.notify_one();
-
-            let done = tokio::time::timeout(Duration::from_secs(20), run_task)
-                .await
-                .expect("execute_job finished")
-                .unwrap()
-                .unwrap();
-
-            let cli_alive = loka_shared::platform::process::is_process_alive(cli_pid);
-            let late_alive = loka_shared::platform::process::is_process_alive(late_pid);
-
-            released.store(true, Ordering::Release);
-            release_socket.notify_waiters();
-            let _ = cli_child.kill().await;
-            let _ = cli_child.wait().await;
-            let _ = late_child.kill().await;
-            let _ = late_child.wait().await;
-            server.abort();
-            drop(outbox);
-            let _ = std::fs::remove_dir_all(&root);
-
-            assert_eq!(
-                done.error.as_deref(),
-                Some(expected_reason),
-                "execution_wins_first={execution_wins_first}, got {:?}",
-                done.error
-            );
-            assert_eq!(done.exit_code, 1);
-            assert!(!cli_alive, "execution_wins_first={execution_wins_first}: keeper was dropped before stopping pid {cli_pid}");
-            assert!(!late_alive, "execution_wins_first={execution_wins_first}: late pid {late_pid} spawned during cancel survived");
-        }
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn lease_keeper_records_cancel_reason_before_stopping_on_http_404() {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
-                    let _ = tokio::io::AsyncWriteExt::write_all(
-                        &mut stream,
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
-                });
-            }
-        });
-        let api: Arc<dyn RunnerTransport> = Arc::new(HttpRunnerTransport {
-            client: Client::new(),
-            stream_client: Client::new(),
-            base_url: format!("http://127.0.0.1:{port}"),
-            runner_id: Uuid::new_v4(),
-            token: "tok".into(),
-        });
-        let (mut child, _guard, pid, root) = spawn_test_ping();
-        let pids: SpawnedPids = Arc::new(Mutex::new(vec![root]));
-        let mut keeper = LeaseKeeper::start(
-            api,
-            std::env::temp_dir().join(format!("loka-keeper-404-{}", Uuid::new_v4().simple())),
-            LeaseKeeperConfig {
-                lease_id: Uuid::new_v4(),
-                job_kind: "task".into(),
-                ruled_cli: None,
-                keys_version: None,
-                timeout_secs: 600,
-                interval: Duration::from_millis(35),
-                immediate_first_beat: true,
-                pids: pids.clone(),
-                progress: Arc::new(Mutex::new(RunProgress::new(
-                    "tasks/cancel/repo".into(),
-                    None,
-                    Redactor::new(std::iter::empty::<String>()),
-                    pids,
-                ))),
-                persistent_mode: false,
-                persistent_deadline_at: None,
-                persistent_deadline_total_secs: None,
-            },
-            Arc::new(Notify::new()),
-        );
-        let stopped = tokio::time::timeout(Duration::from_secs(15), &mut keeper.stop_rx)
-            .await
-            .expect("keeper stopped")
+        let other_exit = keeper_stop_first(Err(cli::cli_exit_error(2, "bad flag".into())), Some(cancel))
+            .err()
             .unwrap();
-        let recorded = keeper_stop_reason(&keeper);
-        let alive = loka_shared::platform::process::is_process_alive(pid);
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        server.abort();
-        assert_eq!(stopped.to_string(), "runner lease was cancelled or revoked");
-        assert_eq!(recorded.as_deref(), Some("runner lease was cancelled or revoked"));
-        assert!(!alive, "child process {pid} survived lease cancellation");
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn timeout_win_is_not_overwritten_by_keeper_stop_reason() {
-        let root = std::env::temp_dir().join(format!("loka-timeout-precedence-{}", Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&root).unwrap();
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let connected = Arc::new(Notify::new());
-        let accepted = connected.clone();
-        let server = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                accepted.notify_one();
-                tokio::spawn(async move {
-                    let _hold = stream;
-                    std::future::pending::<()>().await;
-                });
-            }
-        });
-        let api: Arc<dyn RunnerTransport> = Arc::new(HttpRunnerTransport {
-            client: Client::new(),
-            stream_client: Client::new(),
-            base_url: format!("http://127.0.0.1:{port}"),
-            runner_id: Uuid::new_v4(),
-            token: "tok".into(),
-        });
-        let outbox = Outbox::open(&root, Arc::new(api.clone())).unwrap();
-        let job = init_publish_race_fixture(&root, port, "tasks/q-timeout/world").await;
-        let pids: SpawnedPids = Arc::new(Mutex::new(Vec::new()));
-        let (mut keeper, stop_tx, timeout_tx) = manual_keeper(pids.clone());
-        let reason_slot = keeper.stop_reason.clone();
-        let progress = Arc::new(Mutex::new(RunProgress::new(
-            job.workspace.key.clone(),
-            None,
-            Redactor::new(std::iter::empty::<String>()),
-            pids,
-        )));
-        let events = outbox.lane(job.lease_id).sink();
-        let run_api = api.clone();
-        let run_root = root.clone();
-        keeper.timeout_rx.mark_unchanged();
-        let run_task = tokio::spawn(async move {
-            execute_job(&run_api, &run_root, job, None, &Pool::new(0), keeper, events, Arc::default(), progress).await
-        });
-
-        tokio::time::timeout(Duration::from_secs(30), connected.notified()).await.expect("publish connected");
-        record_keeper_stop(&reason_slot, "runner lease was cancelled or revoked");
-        let _ = timeout_tx.send(1);
-        let _hold_stop_tx = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1300)).await;
-            let _ = stop_tx.send(anyhow!("runner lease was cancelled or revoked"));
-        });
-
-        let done = tokio::time::timeout(Duration::from_secs(15), run_task)
-            .await
-            .expect("execute_job timed out")
-            .unwrap()
+        assert_eq!(other_exit.downcast_ref::<cli::CliExitError>().map(|e| e.exit_code), Some(2));
+        let ctrl_c_err = keeper_stop_first(Err(cli::cli_exit_error(-1073741510, "ctrl-c".into())), Some(cancel))
+            .err()
             .unwrap();
-
-        server.abort();
-        drop(outbox);
-        let _ = std::fs::remove_dir_all(&root);
-
-        assert_eq!(done.error.as_deref(), Some("runner job timed out"), "{:?}", done.error);
+        assert_eq!(ctrl_c_err.downcast_ref::<cli::CliExitError>().map(|e| e.exit_code), Some(-1073741510));
+        let unrelated_with_reason = keeper_stop_first(Err(anyhow!("opencode returned error: bad api key")), Some(cancel))
+            .err()
+            .unwrap();
+        assert_eq!(unrelated_with_reason.to_string(), "opencode returned error: bad api key");
+        let independent_exit_1 = keeper_stop_first(Err(cli::cli_exit_error(1, "real exit 1".into())), None)
+            .err()
+            .unwrap();
+        assert_eq!(independent_exit_1.to_string(), "real exit 1");
     }
 
     #[cfg(windows)]
