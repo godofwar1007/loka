@@ -81,7 +81,7 @@ fn main() {
         std::process::exit(1);
     }
     if args.windows(2).any(|pair| pair[0] == "auth" && pair[1] == "status") {
-        println!(r#"{"loggedIn":true}"#);
+        println!(r#"{{"loggedIn":true}}"#);
         return;
     }
 
