@@ -58,18 +58,24 @@ impl Place {
         self.0.join("root")
     }
 
-    fn agent(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_loka-agent"));
+    fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let mut command = Command::new(program);
         for (name, _) in std::env::vars_os() {
             let name = name.to_string_lossy();
             if name.starts_with("WORLD_") || name.starts_with("LOKA_") || name == "PORT" {
                 command.env_remove(name.as_ref());
             }
         }
-        command.args(args).env(HOME_VAR, self.0.join("home")).env("GIT_CONFIG_GLOBAL", self.0.join("home").join("gitconfig"));
+        command.env(HOME_VAR, self.0.join("home")).env("GIT_CONFIG_GLOBAL", self.0.join("home").join("gitconfig"));
         for name in ["TMPDIR", "TEMP", "TMP"] {
             command.env(name, self.0.join("temp"));
         }
+        command
+    }
+
+    fn agent(&self, args: &[&str]) -> Command {
+        let mut command = self.command(env!("CARGO_BIN_EXE_loka-agent"));
+        command.args(args);
         command
     }
 
@@ -196,12 +202,16 @@ impl Drop for Runner {
     }
 }
 
-fn wait_for(mut what: impl FnMut() -> bool) -> bool {
-    let until = Instant::now() + PATIENCE;
+fn wait_every(limit: Duration, step: Duration, mut what: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + limit;
     while !what() && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(step);
     }
     what()
+}
+
+fn wait_for(what: impl FnMut() -> bool) -> bool {
+    wait_every(PATIENCE, Duration::from_millis(20), what)
 }
 
 fn ask_worker(socket: &Path, op: &str) -> Option<Value> {
@@ -408,12 +418,19 @@ fn serve(mut stream: std::net::TcpStream, asked: &Asked) -> std::io::Result<()> 
     write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len())
 }
 
-fn fake_opencode(folder: &Path) {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("programs").join("opencode.rs");
-    std::fs::create_dir_all(folder).unwrap();
-    let program = folder.join(format!("opencode{}", std::env::consts::EXE_SUFFIX));
-    let built = Command::new("rustc").args(["--edition", "2021", "-o"]).arg(&program).arg(source).output().unwrap();
+fn compile_test_program(source_name: &str, program: &Path) -> PathBuf {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("programs").join(source_name);
+    if let Some(parent) = program.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let built = Command::new("rustc").args(["--edition", "2021", "-o"]).arg(program).arg(source).output().unwrap();
     assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    program.to_path_buf()
+}
+
+fn fake_opencode(folder: &Path) {
+    let program = folder.join(format!("opencode{}", std::env::consts::EXE_SUFFIX));
+    compile_test_program("opencode.rs", &program);
 }
 
 fn bash() -> Option<PathBuf> {
@@ -684,21 +701,18 @@ mod windows {
     }
 
     fn fake_ctrl_c_host(folder: &Path) -> PathBuf {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("programs").join("ctrl_c_host.rs");
-        std::fs::create_dir_all(folder).unwrap();
-        let program = folder.join("ctrl_c_host.exe");
-        let built = Command::new("rustc").args(["--edition", "2021", "-o"]).arg(&program).arg(source).output().unwrap();
-        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-        program
+        compile_test_program("ctrl_c_host.rs", &folder.join("ctrl_c_host.exe"))
     }
 
     #[test]
     fn repeated_ctrl_c_and_ctrl_break_still_stop_cleanly_in_hidden_console() {
         let bin_dir = std::env::temp_dir().join(format!("loka-ctrl-twice-bin-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
         let host = fake_ctrl_c_host(&bin_dir);
+        fake_opencode(&bin_dir);
         for events in ["0,0", "1,1", "0,0,0,0,0", "1,1,1,1,1", "0,1,0,1,0"] {
             let (api, place) = (Api::new(), Place::new());
-            fake_opencode(&place.0.join("bin"));
+            std::fs::create_dir_all(place.0.join("bin")).unwrap();
+            std::fs::copy(bin_dir.join("opencode.exe"), place.0.join("bin").join("opencode.exe")).unwrap();
             let id = uuid::Uuid::new_v4();
             let marker = place.0.join("pids");
             let job = quest(id, None, &format!("hold_child: {}\n", marker.display()));
@@ -706,13 +720,7 @@ mod windows {
             api.asked.jobs.lock().unwrap().push(job);
             let log_file = place.0.join("log");
             let err_file = place.0.join("errors");
-            let mut cmd = Command::new(&host);
-            for (name, _) in std::env::vars_os() {
-                let name = name.to_string_lossy();
-                if name.starts_with("WORLD_") || name.starts_with("LOKA_") || name == "PORT" {
-                    cmd.env_remove(name.as_ref());
-                }
-            }
+            let mut cmd = place.command(&host);
             with_the_fake_cli(&place, &mut cmd);
             cmd.args([
                 Path::new(env!("CARGO_BIN_EXE_loka-agent")).as_os_str(),
@@ -723,11 +731,6 @@ mod windows {
                 std::ffi::OsStr::new("50"),
                 std::ffi::OsStr::new("40"),
             ])
-            .env(HOME_VAR, place.0.join("home"))
-            .env("GIT_CONFIG_GLOBAL", place.0.join("home").join("gitconfig"))
-            .env("TMPDIR", place.0.join("temp"))
-            .env("TEMP", place.0.join("temp"))
-            .env("TMP", place.0.join("temp"))
             .env("WORLD_RUNNER_URL", &api.address)
             .env("WORLD_RUNNER_ID", id.to_string())
             .env("WORLD_RUNNER_TOKEN", "test-token")
@@ -814,12 +817,8 @@ mod windows {
         busy
     }
 
-    fn wait_within(limit: Duration, mut what: impl FnMut() -> bool) -> bool {
-        let until = Instant::now() + limit;
-        while !what() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        what()
+    fn wait_within(limit: Duration, what: impl FnMut() -> bool) -> bool {
+        wait_every(limit, Duration::from_millis(50), what)
     }
 
     fn assert_git_bash_tmp_is_unpinned(bash: &Path, leftover: &[String]) {
@@ -972,15 +971,6 @@ mod windows {
         assert!(runner.ends().success(), "{}", runner.text());
     }
 
-    fn compile_ctrl_c_host(folder: &Path) -> PathBuf {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("programs").join("ctrl_c_host.rs");
-        std::fs::create_dir_all(folder).unwrap();
-        let program = folder.join("ctrl_c_host.exe");
-        let built = Command::new("rustc").args(["--edition", "2021", "-o"]).arg(&program).arg(source).output().unwrap();
-        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-        program
-    }
-
     fn assert_interrupted_completion(result: &Value, expected_session: &str, context: &str) {
         assert_eq!(
             result["error"].as_str(),
@@ -1015,13 +1005,7 @@ mod windows {
         api.asked.jobs.lock().unwrap().push(job);
         let log_file = place.0.join("log");
         let err_file = place.0.join("errors");
-        let mut command = Command::new(host_bin);
-        for (name, _) in std::env::vars_os() {
-            let name = name.to_string_lossy();
-            if name.starts_with("WORLD_") || name.starts_with("LOKA_") || name == "PORT" {
-                command.env_remove(name.as_ref());
-            }
-        }
+        let mut command = place.command(host_bin);
         with_the_fake_cli(&place, &mut command);
         command
             .arg(env!("CARGO_BIN_EXE_loka-agent"))
@@ -1030,11 +1014,6 @@ mod windows {
             .arg(&log_file)
             .arg(&err_file)
             .arg(delay_ms)
-            .env(HOME_VAR, place.0.join("home"))
-            .env("GIT_CONFIG_GLOBAL", place.0.join("home").join("gitconfig"))
-            .env("TMPDIR", place.0.join("temp"))
-            .env("TEMP", place.0.join("temp"))
-            .env("TMP", place.0.join("temp"))
             .env("WORLD_RUNNER_URL", &api.address)
             .env("WORLD_RUNNER_ID", id.to_string())
             .env("WORLD_RUNNER_TOKEN", "test-token")
@@ -1060,7 +1039,7 @@ mod windows {
     #[test]
     fn ctrl_c_mid_run_reports_interrupted_with_checkpoint_ten_times() {
         let dir = std::env::temp_dir().join(format!("loka-ctrlc-host-{}", uuid::Uuid::new_v4().simple()));
-        let host = compile_ctrl_c_host(&dir);
+        let host = fake_ctrl_c_host(&dir);
         fake_opencode(&dir);
         for round in 0..10 {
             let (status, result, cli_pid, logs, _host_guard) =
@@ -1076,7 +1055,7 @@ mod windows {
     #[test]
     fn ctrl_break_mid_run_reports_interrupted_with_checkpoint_ten_times() {
         let dir = std::env::temp_dir().join(format!("loka-ctrlb-host-{}", uuid::Uuid::new_v4().simple()));
-        let host = compile_ctrl_c_host(&dir);
+        let host = fake_ctrl_c_host(&dir);
         fake_opencode(&dir);
         for round in 0..10 {
             let (status, result, cli_pid, logs, _host_guard) =
@@ -1131,7 +1110,7 @@ mod windows {
     #[test]
     fn good_end_and_real_failure_during_shutdown_keep_their_own_outcome() {
         let dir = std::env::temp_dir().join(format!("loka-shutdown-outcomes-{}", uuid::Uuid::new_v4().simple()));
-        let host = compile_ctrl_c_host(&dir);
+        let host = fake_ctrl_c_host(&dir);
         fake_opencode(&dir);
         for (event, session) in [(0, "ses_good"), (1, "ses_good_break")] {
             let prompt = if event == 1 {
@@ -1957,7 +1936,7 @@ fn main() {
     fn ctrl_c_host_and_parent_wait_both_bound_stuck_helpers() {
         let dir = std::env::temp_dir().join(format!("loka-m1-stuck-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
-        let host = compile_ctrl_c_host(&dir);
+        let host = fake_ctrl_c_host(&dir);
         let stuck_src = dir.join("stuck.rs");
         let stuck_bin = dir.join("stuck.exe");
         std::fs::write(
