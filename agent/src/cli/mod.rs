@@ -560,6 +560,24 @@ pub(crate) fn verify_private_temp_owner(dir: &Path, expected_id: uuid::Uuid, exp
     }
 }
 
+fn verify_existing_temp_owner(dir: &Path, id: uuid::Uuid, root: &Path) -> std::io::Result<()> {
+    match inspect_private_temp_owner(dir) {
+        PrivateTempOwner::Valid(existing_id, existing_owner)
+            if existing_id == id && owner_matches(&existing_owner, root) =>
+        {
+            Ok(())
+        }
+        PrivateTempOwner::Valid(_, _) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "refusing to reuse a temp folder owned by another quest or runner",
+        )),
+        PrivateTempOwner::Missing | PrivateTempOwner::Invalid => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "refusing to overwrite an invalid temp owner marker",
+        )),
+    }
+}
+
 pub(crate) fn mark_private_temp_owner(dir: &Path, id: uuid::Uuid, root: &Path) -> std::io::Result<()> {
     if loka_shared::platform::STRICT_ROOT_VERIFICATION
         && (!parent_is_real_dir(dir) || !loka_shared::platform::is_own_folder(dir))
@@ -572,29 +590,28 @@ pub(crate) fn mark_private_temp_owner(dir: &Path, id: uuid::Uuid, root: &Path) -
     let marker = dir.join(PRIVATE_TEMP_OWNER);
     if loka_shared::platform::STRICT_ROOT_VERIFICATION {
         match std::fs::symlink_metadata(&marker) {
-            Ok(_) => match inspect_private_temp_owner(dir) {
-                PrivateTempOwner::Valid(existing_id, existing_owner)
-                    if existing_id == id && owner_matches(&existing_owner, root) =>
-                {
-                    return Ok(());
-                }
-                PrivateTempOwner::Valid(_, _) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        "refusing to reuse a temp folder owned by another quest or runner",
-                    ));
-                }
-                PrivateTempOwner::Missing | PrivateTempOwner::Invalid => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "refusing to overwrite an invalid temp owner marker",
-                    ));
-                }
-            },
+            Ok(_) => return verify_existing_temp_owner(dir, id, root),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 use std::io::Write;
-                let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&marker)?;
-                return write!(file, "{id}\n{}\n", root.display());
+                let tmp = dir.join(format!("{PRIVATE_TEMP_OWNER}.{}.tmp", uuid::Uuid::new_v4().simple()));
+                let written = (|| -> std::io::Result<()> {
+                    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+                    write!(file, "{id}\n{}\n", root.display())?;
+                    file.flush()
+                })();
+                if let Err(error) = written {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(error);
+                }
+                let linked = std::fs::hard_link(&tmp, &marker);
+                let _ = std::fs::remove_file(&tmp);
+                return match linked {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        verify_existing_temp_owner(dir, id, root)
+                    }
+                    Err(error) => Err(error),
+                };
             }
             Err(error) => return Err(error),
         }
@@ -3733,6 +3750,64 @@ mod tests {
         }
         assert!(timeout_child.try_wait().unwrap().is_some());
         assert!(!timeout_still_there, "grandchild {timeout_pid} must be stopped after timeout");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_mark_private_temp_owner_succeeds_for_same_quest_and_still_rejects_mismatch() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = std::env::temp_dir().join(format!("loka-mark-race-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&base).unwrap();
+        let _cleanup = Cleanup(base.clone());
+        let root_a = base.join("runner-a");
+        let root_b = base.join("runner-b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+
+        for round in 0..10 {
+            let id = uuid::Uuid::new_v4();
+            let dir = base.join(super::quest_temp_name(id));
+            super::ensure_private_dir(&dir).unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+            let handles: Vec<_> = (0..16)
+                .map(|_| {
+                    let barrier = barrier.clone();
+                    let dir = dir.clone();
+                    let root = root_a.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        super::mark_private_temp_owner(&dir, id, &root)
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap().unwrap_or_else(|e| panic!("round {round}: concurrent mark failed: {e}"));
+            }
+            assert_eq!(super::private_temp_owner(&dir), Some((id, root_a.clone())));
+            let leftovers: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(leftovers.is_empty(), "round {round}: leftover temp marker files: {leftovers:?}");
+            let other_id = uuid::Uuid::new_v4();
+            let wrong_id = super::mark_private_temp_owner(&dir, other_id, &root_a).unwrap_err();
+            assert_eq!(wrong_id.kind(), std::io::ErrorKind::AlreadyExists);
+            let wrong_root = super::mark_private_temp_owner(&dir, id, &root_b).unwrap_err();
+            assert_eq!(wrong_root.kind(), std::io::ErrorKind::AlreadyExists);
+        }
+
+        let corrupt_id = uuid::Uuid::new_v4();
+        let corrupt_dir = base.join(super::quest_temp_name(corrupt_id));
+        super::ensure_private_dir(&corrupt_dir).unwrap();
+        std::fs::write(corrupt_dir.join(super::PRIVATE_TEMP_OWNER), "not-a-uuid\n").unwrap();
+        let corrupt_err = super::mark_private_temp_owner(&corrupt_dir, corrupt_id, &root_a).unwrap_err();
+        assert_eq!(corrupt_err.kind(), std::io::ErrorKind::InvalidData);
     }
 }
 
