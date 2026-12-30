@@ -286,6 +286,8 @@ struct Asked {
     cancel_lease: Mutex<Option<String>>,
     timeout_override: Mutex<Option<(String, u64)>>,
     timeout_delivered: AtomicBool,
+    steers: Mutex<std::collections::BTreeMap<String, Vec<Value>>>,
+    delivered_steers: Mutex<Vec<String>>,
     finished: Mutex<Vec<(String, Value)>>,
 }
 
@@ -313,6 +315,26 @@ impl Asked {
             self.finished.lock().unwrap().push((lease.rsplit('/').next().unwrap().to_string(), body.clone()));
         }
         if let Some(lease) = self.heartbeat_lease(path) {
+            if let Some(delivered) = body["delivered"].as_array() {
+                let mut seen = self.delivered_steers.lock().unwrap();
+                for id in delivered.iter().filter_map(Value::as_str) {
+                    if !seen.iter().any(|existing| existing == id) {
+                        seen.push(id.to_string());
+                    }
+                }
+            }
+            let pending_steers: Vec<Value> = {
+                let seen = self.delivered_steers.lock().unwrap();
+                self.steers
+                    .lock()
+                    .unwrap()
+                    .get(lease)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|s| s["id"].as_str().is_some_and(|id| !seen.iter().any(|done| done == id)))
+                    .collect()
+            };
             if let Some(secs) = self
                 .timeout_override
                 .lock()
@@ -322,10 +344,13 @@ impl Asked {
                 .map(|(_, secs)| *secs)
             {
                 self.timeout_delivered.store(true, Ordering::SeqCst);
-                return json!({ "steers": [], "timeout_secs": secs });
+                return json!({ "steers": pending_steers, "timeout_secs": secs });
             }
             if self.new_rules.load(Ordering::SeqCst) {
-                return json!({ "steers": [], "command_rules": { "deny": [["rm"]] } });
+                return json!({ "steers": pending_steers, "command_rules": { "deny": [["rm"]] } });
+            }
+            if !pending_steers.is_empty() {
+                return json!({ "steers": pending_steers });
             }
         }
         json!({ "status": "online", "retry": false })
@@ -2069,5 +2094,257 @@ fn main() {
         assert!(bystander.runs(), "outside bystander {} was killed on runner restart", bystander.0);
         assert_eq!(restarted.ask("stop").unwrap()["state"], "running");
         assert!(restarted.ends().success(), "{}", restarted.text());
+    }
+
+    fn fake_claude(folder: &Path) {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("programs").join("claude.rs");
+        std::fs::create_dir_all(folder).unwrap();
+        let program = folder.join(format!("claude{}", std::env::consts::EXE_SUFFIX));
+        let built = Command::new("rustc").args(["--edition", "2021", "-o"]).arg(&program).arg(source).output().unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    }
+
+    fn claude_quest(runner: uuid::Uuid, prompt: &str) -> Value {
+        let new = uuid::Uuid::new_v4;
+        let task_id = new();
+        json!({
+            "lease_id": new(), "run_id": new(), "session_id": new(), "agent_id": new(), "runner_id": runner, "task_id": task_id,
+            "kind": "task", "cli": "claude", "model": "sonnet", "prompt": prompt, "system_prompt": null,
+            "workspace": { "key": format!("tasks/{task_id}/world"), "repo": null, "branch": null, "base_branch": null, "create": false },
+            "cli_session_id": null, "resume": false, "fork": false, "lean": false, "max_turns": 8, "timeout_secs": 60,
+            "effort": null, "fast": false, "mcp_token": "t", "publish": null, "omp_models": null, "approval": "full",
+        })
+    }
+
+    fn wait_pid_pair(path: &Path, context: impl FnOnce() -> String) -> (Leftover, Leftover) {
+        let read_pair = || {
+            let text = std::fs::read_to_string(path).ok()?;
+            let mut nums = text.split_whitespace().filter_map(|p| p.parse::<u32>().ok()).filter(|&p| p > 0);
+            Some((nums.next()?, nums.next()?))
+        };
+        if !wait_for(|| read_pair().is_some()) {
+            panic!("pid pair file {} never populated:\n{}", path.display(), context());
+        }
+        let (first, second) = read_pair().unwrap();
+        (Leftover(first), Leftover(second))
+    }
+
+    #[test]
+    fn claude_ordinary_steering_preserves_early_result_and_acknowledges_delivery() {
+        let (api, place) = (Api::new(), Place::new());
+        fake_claude(&place.0.join("bin"));
+        let id = uuid::Uuid::new_v4();
+        let pid_file = place.0.join("claude_ordinary.pids");
+        let inbox_log = place.0.join("claude_ordinary.jsonl");
+        let prompt = format!(
+            "mode=ordinary pid_file={} inbox_log={}",
+            pid_file.display().to_string().replace('\\', "/"),
+            inbox_log.display().to_string().replace('\\', "/")
+        );
+        let job = claude_quest(id, &prompt);
+        let lease = job["lease_id"].as_str().unwrap().to_string();
+        let steer_id = uuid::Uuid::new_v4().to_string();
+        api.asked.jobs.lock().unwrap().push(job);
+
+        let mut runner = place.runner_with(&api.address, id, |command| {
+            with_the_fake_cli(&place, command);
+            command.env("WORLD_TASK_SANDBOX", "off");
+        });
+
+        let (claude_proc, helper_proc) = wait_pid_pair(&pid_file, || {
+            format!("result={:?}\n{}", api.result_of(&lease), runner.text())
+        });
+        assert!(claude_proc.runs(), "fake claude exited before steering");
+        assert!(helper_proc.runs(), "fake claude child helper exited before steering");
+
+        api.asked.steers.lock().unwrap().entry(lease.clone()).or_default().push(json!({
+            "id": steer_id,
+            "text": "ordinary steer directive",
+            "interrupt": false,
+        }));
+
+        assert!(wait_for(|| api.result_of(&lease).is_some()), "steered quest did not finish:\n{}", runner.text());
+        let result = api.result_of(&lease).unwrap();
+        assert_eq!(result["exit_code"].as_i64(), Some(0), "result={result}\n{}", runner.text());
+        let output = result["output"].as_str().unwrap_or_default();
+        assert!(
+            output.contains("turn-1-early") && output.contains("turn-2-steered"),
+            "early result discarded pending steer or lost turn output: {result}\n{}",
+            runner.text()
+        );
+        let steered: Vec<&str> = result["steered"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(steered.contains(&steer_id.as_str()), "steer id missing from completion.steered: {result}");
+
+        let inbox = std::fs::read_to_string(&inbox_log).expect("inbox log written");
+        let lines: Vec<Value> = inbox.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(lines.len(), 1, "expected 1 ordinary steer line, got {lines:?}");
+        assert_eq!(lines[0]["type"].as_str(), Some("user"), "{lines:?}");
+        assert!(
+            lines[0].to_string().contains("ordinary steer directive"),
+            "steered text missing from stdin payload: {lines:?}"
+        );
+
+        assert!(
+            wait_for(|| !claude_proc.runs() && !helper_proc.runs()),
+            "owned processes survived ordinary steered completion: claude={} helper={}\n{}",
+            claude_proc.runs(),
+            helper_proc.runs(),
+            runner.text()
+        );
+        assert_eq!(runner.ask("stop").unwrap()["state"], "running");
+        assert!(runner.ends().success(), "{}", runner.text());
+    }
+
+    #[test]
+    fn claude_interrupt_steering_sends_control_request_before_user_message() {
+        let (api, place) = (Api::new(), Place::new());
+        fake_claude(&place.0.join("bin"));
+        let id = uuid::Uuid::new_v4();
+        let pid_file = place.0.join("claude_interrupt.pids");
+        let inbox_log = place.0.join("claude_interrupt.jsonl");
+        let prompt = format!(
+            "mode=interrupt pid_file={} inbox_log={}",
+            pid_file.display().to_string().replace('\\', "/"),
+            inbox_log.display().to_string().replace('\\', "/")
+        );
+        let job = claude_quest(id, &prompt);
+        let lease = job["lease_id"].as_str().unwrap().to_string();
+        let steer_id = uuid::Uuid::new_v4().to_string();
+        api.asked.jobs.lock().unwrap().push(job);
+
+        let mut runner = place.runner_with(&api.address, id, |command| {
+            with_the_fake_cli(&place, command);
+            command.env("WORLD_TASK_SANDBOX", "off");
+        });
+
+        let (claude_proc, helper_proc) = wait_pid_pair(&pid_file, || {
+            format!("result={:?}\n{}", api.result_of(&lease), runner.text())
+        });
+        assert!(claude_proc.runs(), "fake claude exited before interrupt steer");
+
+        api.asked.steers.lock().unwrap().entry(lease.clone()).or_default().push(json!({
+            "id": steer_id,
+            "text": "switch direction now",
+            "interrupt": true,
+        }));
+
+        assert!(wait_for(|| api.result_of(&lease).is_some()), "interrupt-steered quest did not finish:\n{}", runner.text());
+        let result = api.result_of(&lease).unwrap();
+        assert_eq!(result["exit_code"].as_i64(), Some(0), "result={result}\n{}", runner.text());
+        assert!(
+            result["output"].as_str().is_some_and(|out| out.contains("after-interrupt")),
+            "unexpected interrupt completion output: {result}\n{}",
+            runner.text()
+        );
+        let steered: Vec<&str> = result["steered"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(steered.contains(&steer_id.as_str()), "steer id missing from completion.steered: {result}");
+
+        let inbox = std::fs::read_to_string(&inbox_log).expect("interrupt inbox log written");
+        let lines: Vec<Value> = inbox.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(lines.len(), 2, "expected interrupt control_request + user line, got {lines:?}");
+        assert_eq!(lines[0]["type"].as_str(), Some("control_request"), "first frame must be control_request: {lines:?}");
+        assert_eq!(
+            lines[0]["request"]["subtype"].as_str(),
+            Some("interrupt"),
+            "control_request subtype must be interrupt: {lines:?}"
+        );
+        assert_eq!(lines[1]["type"].as_str(), Some("user"), "second frame must be replacement user message: {lines:?}");
+        let replacement = lines[1].to_string();
+        assert!(
+            replacement.contains("switch direction now")
+                && replacement.contains("The step you were running was stopped"),
+            "replacement user message missing interrupt note or steer text: {replacement}"
+        );
+
+        assert!(
+            wait_for(|| !claude_proc.runs() && !helper_proc.runs()),
+            "owned processes survived interrupt steered completion: claude={} helper={}\n{}",
+            claude_proc.runs(),
+            helper_proc.runs(),
+            runner.text()
+        );
+        assert_eq!(runner.ask("stop").unwrap()["state"], "running");
+        assert!(runner.ends().success(), "{}", runner.text());
+    }
+
+    #[test]
+    fn claude_steering_cancellation_and_controlled_error_leave_no_owned_processes() {
+        let (api, place) = (Api::new(), Place::new());
+        fake_claude(&place.0.join("bin"));
+        let id = uuid::Uuid::new_v4();
+
+        let cancel_pids = place.0.join("claude_cancel.pids");
+        let cancel_prompt = format!(
+            "mode=cancel pid_file={}",
+            cancel_pids.display().to_string().replace('\\', "/")
+        );
+        let cancel_job = claude_quest(id, &cancel_prompt);
+        let cancel_lease = cancel_job["lease_id"].as_str().unwrap().to_string();
+        api.asked.jobs.lock().unwrap().push(cancel_job);
+
+        let mut runner = place.runner_with(&api.address, id, |command| {
+            with_the_fake_cli(&place, command);
+            command.env("WORLD_TASK_SANDBOX", "off");
+        });
+
+        let (cancel_cli, cancel_helper) = wait_pid_pair(&cancel_pids, || {
+            format!("result={:?}\n{}", api.result_of(&cancel_lease), runner.text())
+        });
+        assert!(cancel_cli.runs() && cancel_helper.runs());
+        *api.asked.cancel_lease.lock().unwrap() = Some(cancel_lease.clone());
+
+        assert!(wait_for(|| api.result_of(&cancel_lease).is_some()), "cancelled claude quest did not finish:\n{}", runner.text());
+        let cancel_res = api.result_of(&cancel_lease).unwrap();
+        assert_eq!(
+            cancel_res["error"].as_str(),
+            Some("runner lease was cancelled or revoked"),
+            "cancel_res={cancel_res}\n{}",
+            runner.text()
+        );
+        assert!(
+            wait_for(|| !cancel_cli.runs() && !cancel_helper.runs()),
+            "owned processes survived cancellation: cli={} helper={}\n{}",
+            cancel_cli.runs(),
+            cancel_helper.runs(),
+            runner.text()
+        );
+
+        let err_pids = place.0.join("claude_err.pids");
+        let err_prompt = format!(
+            "mode=exit_error pid_file={}",
+            err_pids.display().to_string().replace('\\', "/")
+        );
+        let err_job = claude_quest(id, &err_prompt);
+        let err_lease = err_job["lease_id"].as_str().unwrap().to_string();
+        api.asked.jobs.lock().unwrap().push(err_job);
+
+        assert!(wait_for(|| api.result_of(&err_lease).is_some()), "controlled error quest did not finish:\n{}", runner.text());
+        let err_res = api.result_of(&err_lease).unwrap();
+        assert_ne!(err_res["exit_code"].as_i64(), Some(0), "err_res={err_res}\n{}", runner.text());
+        assert!(
+            err_res["error"].as_str().is_some_and(|e| e.contains("controlled fake claude error")),
+            "err_res={err_res}\n{}",
+            runner.text()
+        );
+        let (err_cli, err_helper) = wait_pid_pair(&err_pids, || runner.text());
+        assert!(
+            wait_for(|| !err_cli.runs() && !err_helper.runs()),
+            "owned processes survived controlled CLI error: cli={} helper={}\n{}",
+            err_cli.runs(),
+            err_helper.runs(),
+            runner.text()
+        );
+        assert_eq!(runner.ask("stop").unwrap()["state"], "running");
+        assert!(runner.ends().success(), "{}", runner.text());
     }
 }
