@@ -1485,7 +1485,8 @@ async fn run_steerable_with_watchdog(
                 if !reader.result_text.trim().is_empty() {
                     outputs.push(reader.result_text.clone());
                 }
-                while let Ok(next) = steer.try_recv() {
+                while exited.is_none() {
+                    let Ok(next) = steer.try_recv() else { break };
                     state.write(&mut stdin, &next.text, false).await?;
                     let _ = next.ack.send(true);
                 }
@@ -1498,14 +1499,14 @@ async fn run_steerable_with_watchdog(
                     break;
                 }
             }
-            Some(next) = steer.recv() => {
+            Some(next) = steer.recv(), if exited.is_none() => {
                 let interrupt = next.interrupt || state.tools.stuck_longer_than(interrupt_after);
                 let written = state.write(&mut stdin, &next.text, interrupt).await;
                 let _ = next.ack.send(written.is_ok());
                 written?;
                 info!(interrupt, "Steered running Claude session");
             }
-            _ = watchdog.tick() => {
+            _ = watchdog.tick(), if exited.is_none() => {
                 if let (Some(limit), Some(age)) = (hang_after, state.tools.oldest()) {
                     if age >= limit {
                         warn!(secs = age.as_secs(), "Claude tool call looks stuck, interrupting");
