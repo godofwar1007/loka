@@ -8014,6 +8014,329 @@ providers:
     }
 
     #[cfg(windows)]
+    fn spawn_test_ping() -> (tokio::process::Child, loka_shared::platform::process::ProcessTreeGuard, u32, cli::ProcessRoot) {
+        let mut cmd = tokio::process::Command::new("ping.exe");
+        cmd.args(["-n", "60", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let (child, guard) = loka_shared::platform::process::ProcessTreeGuard::spawn_tokio(&mut cmd).unwrap();
+        let pid = child.id().unwrap();
+        let root = cli::ProcessRoot::of(&child).unwrap();
+        (child, guard, pid, root)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn drive_job_with_keeper_covers_cancel_orders_unrelated_errors_success_timeout_and_fallback() {
+        let cancel = "runner lease was cancelled or revoked";
+
+        {
+            let (_cli_child, _cli_guard, cli_pid, cli_root) = spawn_test_ping();
+            let (_late_child, _late_guard, late_pid, late_root) = spawn_test_ping();
+            let pids: SpawnedPids = Arc::new(Mutex::new(vec![cli_root]));
+            let (mut keeper, stop_tx, _timeout_tx) = manual_keeper(pids.clone());
+            let reason_slot = keeper.stop_reason.clone();
+            let recorded = Arc::new(Notify::new());
+            let recorded_exec = recorded.clone();
+            let exec_returned = Arc::new(Notify::new());
+            let wait_exec = exec_returned.clone();
+            let keeper_pids = pids.clone();
+            keeper._task = AbortOnDrop(tokio::spawn(async move {
+                *reason_slot.lock().unwrap() = Some(cancel.to_string());
+                recorded.notify_one();
+                wait_exec.notified().await;
+                terminate_processes(&keeper_pids).await;
+                keeper_pids.lock().unwrap().push(late_root);
+                let _ = stop_tx.send(anyhow!(cancel));
+            }));
+            let execution = async move {
+                recorded_exec.notified().await;
+                exec_returned.notify_one();
+                Err(cli::cli_exit_error(1, "opencode CLI exited with code 1: ".into()))
+            };
+            let (winner, run_stopped, result) = tokio::time::timeout(
+                Duration::from_secs(15),
+                drive_job_with_keeper(execution, keeper, &pids, 60, false),
+            )
+            .await
+            .expect("execution-wins cancel finished");
+            let cli_alive_after_drive = loka_shared::platform::process::is_process_alive(cli_pid);
+            stop_remaining_after_cancel(&pids, run_stopped).await;
+            let late_alive_after_sweep = loka_shared::platform::process::is_process_alive(late_pid);
+            assert_eq!(winner, SelectOutcome::Execution);
+            assert_eq!(result.err().unwrap().to_string(), cancel);
+            assert!(!cli_alive_after_drive, "keeper was dropped before terminating pid {cli_pid}");
+            assert!(!late_alive_after_sweep, "late pid {late_pid} survived post-cancel sweep");
+            assert!(run_stopped);
+        }
+
+        {
+            let (_cli_child, _cli_guard, cli_pid, cli_root) = spawn_test_ping();
+            let (_late_child, _late_guard, late_pid, late_root) = spawn_test_ping();
+            let pids: SpawnedPids = Arc::new(Mutex::new(vec![cli_root]));
+            let (mut keeper, stop_tx, _timeout_tx) = manual_keeper(pids.clone());
+            let reason_slot = keeper.stop_reason.clone();
+            let keeper_pids = pids.clone();
+            keeper._task = AbortOnDrop(tokio::spawn(async move {
+                *reason_slot.lock().unwrap() = Some(cancel.to_string());
+                terminate_processes(&keeper_pids).await;
+                keeper_pids.lock().unwrap().push(late_root);
+                let _ = stop_tx.send(anyhow!(cancel));
+            }));
+            let (winner, run_stopped, result) = tokio::time::timeout(
+                Duration::from_secs(15),
+                drive_job_with_keeper(std::future::pending(), keeper, &pids, 60, false),
+            )
+            .await
+            .expect("keeper-wins cancel finished");
+            let cli_alive_after_drive = loka_shared::platform::process::is_process_alive(cli_pid);
+            stop_remaining_after_cancel(&pids, run_stopped).await;
+            let late_alive_after_sweep = loka_shared::platform::process::is_process_alive(late_pid);
+            assert_eq!(winner, SelectOutcome::KeeperStopped);
+            assert!(run_stopped);
+            assert_eq!(result.err().unwrap().to_string(), cancel);
+            assert!(!cli_alive_after_drive);
+            assert!(!late_alive_after_sweep);
+        }
+
+        {
+            let (_cli_child, _cli_guard, cli_pid, cli_root) = spawn_test_ping();
+            let pids: SpawnedPids = Arc::new(Mutex::new(vec![cli_root]));
+            let (mut keeper, stop_tx, _timeout_tx) = manual_keeper(pids.clone());
+            let reason_slot = keeper.stop_reason.clone();
+            let recorded = Arc::new(Notify::new());
+            let recorded_exec = recorded.clone();
+            let exec_returned = Arc::new(Notify::new());
+            let wait_exec = exec_returned.clone();
+            let keeper_pids = pids.clone();
+            keeper._task = AbortOnDrop(tokio::spawn(async move {
+                *reason_slot.lock().unwrap() = Some(cancel.to_string());
+                recorded.notify_one();
+                wait_exec.notified().await;
+                terminate_processes(&keeper_pids).await;
+                let _ = stop_tx.send(anyhow!(cancel));
+            }));
+            let execution = async move {
+                recorded_exec.notified().await;
+                exec_returned.notify_one();
+                Err(anyhow!("workspace disk full"))
+            };
+            let (winner, run_stopped, result) = tokio::time::timeout(
+                Duration::from_secs(15),
+                drive_job_with_keeper(execution, keeper, &pids, 60, false),
+            )
+            .await
+            .expect("unrelated-error overlap finished");
+            let cli_alive_after_drive = loka_shared::platform::process::is_process_alive(cli_pid);
+            stop_remaining_after_cancel(&pids, run_stopped).await;
+            assert_eq!(winner, SelectOutcome::Execution);
+            assert!(run_stopped);
+            assert_eq!(result.err().unwrap().to_string(), "workspace disk full");
+            assert!(!cli_alive_after_drive);
+        }
+
+        {
+            let (_cli_child, _cli_guard, _cli_pid, cli_root) = spawn_test_ping();
+            let pids: SpawnedPids = Arc::new(Mutex::new(vec![cli_root]));
+            let (mut keeper, stop_tx, _timeout_tx) = manual_keeper(pids.clone());
+            let reason_slot = keeper.stop_reason.clone();
+            let recorded = Arc::new(Notify::new());
+            let recorded_exec = recorded.clone();
+            let exec_returned = Arc::new(Notify::new());
+            let wait_exec = exec_returned.clone();
+            let keeper_pids = pids.clone();
+            keeper._task = AbortOnDrop(tokio::spawn(async move {
+                *reason_slot.lock().unwrap() = Some(cancel.to_string());
+                recorded.notify_one();
+                wait_exec.notified().await;
+                terminate_processes(&keeper_pids).await;
+                let _ = stop_tx.send(anyhow!(cancel));
+            }));
+            let execution = async move {
+                recorded_exec.notified().await;
+                exec_returned.notify_one();
+                Ok(dummy_outcome(0))
+            };
+            let (winner, _run_stopped, result) = tokio::time::timeout(
+                Duration::from_secs(15),
+                drive_job_with_keeper(execution, keeper, &pids, 60, false),
+            )
+            .await
+            .expect("natural-success overlap finished");
+            assert_eq!(winner, SelectOutcome::Execution);
+            assert_eq!(result.unwrap().result.exit_code, 0);
+        }
+
+        {
+            let (mut cli_child, _cli_guard, cli_pid, cli_root) = spawn_test_ping();
+            let pids: SpawnedPids = Arc::new(Mutex::new(vec![cli_root]));
+            let (keeper, stop_tx, _timeout_tx) = manual_keeper(pids.clone());
+            *keeper.stop_reason.lock().unwrap() = Some(cancel.to_string());
+            let _send_after_timeout_kills = AbortOnDrop(tokio::spawn(async move {
+                let _ = cli_child.wait().await;
+                let _ = stop_tx.send(anyhow!(cancel));
+            }));
+            let (winner, run_stopped, result) = tokio::time::timeout(
+                Duration::from_secs(15),
+                drive_job_with_keeper(std::future::pending(), keeper, &pids, 1, false),
+            )
+            .await
+            .expect("timeout-wins finished");
+            stop_remaining_after_cancel(&pids, run_stopped).await;
+            assert_eq!(winner, SelectOutcome::LocalStop);
+            assert!(run_stopped);
+            assert_eq!(result.err().unwrap().to_string(), "runner job timed out");
+            assert!(!loka_shared::platform::process::is_process_alive(cli_pid));
+        }
+
+        {
+            let (_cli_child, _cli_guard, cli_pid, cli_root) = spawn_test_ping();
+            let (_late_child, _late_guard, late_pid, late_root) = spawn_test_ping();
+            let pids: SpawnedPids = Arc::new(Mutex::new(vec![cli_root, late_root]));
+            let (mut keeper, stop_tx, _timeout_tx) = manual_keeper(pids.clone());
+            *keeper.stop_reason.lock().unwrap() = Some(cancel.to_string());
+            let exec_returned = Arc::new(Notify::new());
+            let wait_exec = exec_returned.clone();
+            keeper._task = AbortOnDrop(tokio::spawn(async move {
+                wait_exec.notified().await;
+                drop(stop_tx);
+            }));
+            let execution = async move {
+                exec_returned.notify_one();
+                Err(cli::cli_exit_error(1, "opencode CLI exited with code 1: ".into()))
+            };
+            let (winner, run_stopped, result) = tokio::time::timeout(
+                Duration::from_secs(15),
+                drive_job_with_keeper(execution, keeper, &pids, 60, false),
+            )
+            .await
+            .expect("dropped-channel fallback finished");
+            stop_remaining_after_cancel(&pids, run_stopped).await;
+            assert_eq!(winner, SelectOutcome::Execution);
+            assert!(run_stopped);
+            assert_eq!(result.err().unwrap().to_string(), cancel);
+            assert!(!loka_shared::platform::process::is_process_alive(cli_pid));
+            assert!(!loka_shared::platform::process::is_process_alive(late_pid));
+        }
+
+        {
+            let (_cli_child, _cli_guard, cli_pid, cli_root) = spawn_test_ping();
+            let (_late_child, _late_guard, late_pid, late_root) = spawn_test_ping();
+            let pids: SpawnedPids = Arc::new(Mutex::new(vec![cli_root, late_root]));
+            let (_stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                wait_for_keeper_stop_for(&mut stop_rx, true, false, Duration::from_millis(50)),
+            )
+            .await
+            .expect("bounded wait timed out cleanly");
+            stop_remaining_after_cancel(&pids, true).await;
+            assert!(!loka_shared::platform::process::is_process_alive(cli_pid));
+            assert!(!loka_shared::platform::process::is_process_alive(late_pid));
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn production_lease_keeper_records_reason_before_termination_on_cancel_and_outage() {
+        for (status, response, outage_limit, expected_reason) in [
+            (
+                404u16,
+                &b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+                None,
+                "runner lease was cancelled or revoked",
+            ),
+            (
+                500u16,
+                &b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+                Some(Duration::ZERO),
+                "runner could not reach Loka for 0 minutes, so the run was stopped",
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let responded = Arc::new(Notify::new());
+            let notified = responded.clone();
+            let _server = AbortOnDrop(tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let notified = notified.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response).await;
+                        notified.notify_one();
+                    });
+                }
+            }));
+            let api: Arc<dyn RunnerTransport> = Arc::new(HttpRunnerTransport {
+                client: Client::new(),
+                stream_client: Client::new(),
+                base_url: format!("http://127.0.0.1:{port}"),
+                runner_id: Uuid::new_v4(),
+                token: "tok".into(),
+            });
+            let (mut child, _guard, pid, root) = spawn_test_ping();
+            let pids: SpawnedPids = Arc::new(Mutex::new(vec![root]));
+            let mut keeper = LeaseKeeper::start(
+                api,
+                std::env::temp_dir(),
+                LeaseKeeperConfig {
+                    lease_id: Uuid::new_v4(),
+                    job_kind: "task".into(),
+                    ruled_cli: None,
+                    keys_version: None,
+                    timeout_secs: 600,
+                    interval: Duration::from_millis(35),
+                    outage_limit,
+                    immediate_first_beat: true,
+                    pids: pids.clone(),
+                    progress: Arc::new(Mutex::new(RunProgress::new(
+                        "tasks/cancel/repo".into(),
+                        None,
+                        Redactor::new(std::iter::empty::<String>()),
+                        pids,
+                    ))),
+                    persistent_mode: false,
+                    persistent_deadline_at: None,
+                    persistent_deadline_total_secs: None,
+                },
+                Arc::new(Notify::new()),
+            );
+
+            tokio::time::timeout(Duration::from_secs(15), responded.notified())
+                .await
+                .expect("heartbeat response sent");
+
+            let mut saw_reason_before_exit = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while tokio::time::Instant::now() < deadline {
+                if let Some(reason) = keeper.recorded_stop_reason() {
+                    let still_alive = child.try_wait().unwrap().is_none();
+                    assert_eq!(reason, expected_reason, "status={status}");
+                    saw_reason_before_exit = still_alive;
+                    break;
+                }
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                saw_reason_before_exit,
+                "status={status}: stop_reason was not recorded before child pid {pid} exited"
+            );
+
+            let stopped = tokio::time::timeout(Duration::from_secs(15), &mut keeper.stop_rx)
+                .await
+                .expect("keeper sent stop_rx")
+                .unwrap();
+            assert_eq!(stopped.to_string(), expected_reason, "status={status}");
+            assert!(!loka_shared::platform::process::is_process_alive(pid), "status={status}: child {pid} survived");
+        }
+    }
+
+    #[cfg(windows)]
     fn dummy_outcome(exit_code: i32) -> ExecutionOutcome {
         ExecutionOutcome {
             result: crate::cli::CliResult {
