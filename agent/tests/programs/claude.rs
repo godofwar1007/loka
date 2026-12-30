@@ -110,10 +110,10 @@ fn main() {
         .stderr(Stdio::null());
     if mode.starts_with("pipe-") {
         helper_cmd.arg("bounded");
-        if mode.contains("stdout") || mode.contains("both") || mode.contains("final") || mode.contains("partial") {
+        if mode.contains("stdout") || mode.contains("both") || mode.contains("final") || mode.contains("partial") || mode == "pipe-cancel" {
             helper_cmd.stdout(Stdio::inherit());
         }
-        if mode.contains("stderr") || mode.contains("both") {
+        if mode.contains("stderr") || mode.contains("both") || mode == "pipe-cancel" {
             helper_cmd.stderr(Stdio::inherit());
         }
     }

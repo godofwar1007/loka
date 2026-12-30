@@ -1410,6 +1410,9 @@ async fn steerable_line(
         return lines.next_line().await;
     }
     loop {
+        if exited.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return Ok(None);
+        }
         tokio::select! {
             line = lines.next_line() => return line,
             status = child.wait(), if exited.is_none() => {
