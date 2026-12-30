@@ -1550,6 +1550,7 @@ async fn run_steerable_with_watchdog(
             let deadline = exited.unwrap_or_else(|| tokio::time::Instant::now() + std::time::Duration::from_secs(1));
             if tokio::time::timeout_at(deadline, &mut *task).await.is_err() {
                 task.abort();
+                let _ = task.await;
             }
         }
     }
