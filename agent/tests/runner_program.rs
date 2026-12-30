@@ -2076,11 +2076,8 @@ fn main() {
     }
 
     fn fake_claude(folder: &Path) {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("programs").join("claude.rs");
-        std::fs::create_dir_all(folder).unwrap();
         let program = folder.join(format!("claude{}", std::env::consts::EXE_SUFFIX));
-        let built = Command::new("rustc").args(["--edition", "2021", "-o"]).arg(&program).arg(source).output().unwrap();
-        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        compile_test_program("claude.rs", &program);
     }
 
     fn isolated_claude(place: &Place, command: &mut Command) -> std::io::Result<()> {
@@ -2178,7 +2175,7 @@ fn main() {
                 "pipe-cancel" => assert_eq!(result["error"].as_str(), Some("runner lease was cancelled or revoked"), "{result}"),
                 "pipe-partial" => {
                     assert!(result["error"].as_str().is_some_and(|error| error.contains("exited with code 2")), "{result}");
-                    assert!(result.to_string().contains("partial before failure"), "partial output lost: {result}");
+                    assert_eq!(result["output"].as_str(), Some("partial before failure"), "partial output lost: {result}");
                 }
                 _ => assert!(result["error"].as_str().is_some_and(|error| error.contains("exited with code 2") && error.contains("controlled pipe failure")), "{mode}: {result}"),
             }
