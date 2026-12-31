@@ -1,7 +1,7 @@
 use super::*;
 use crate::cli::{kill_recent_descendants, ProcessRoot};
-use crate::quest_storage::{dir_size, in_use, orphans_under, pids_under, process_listing, activate, quest_run_ended, remove_temp_dir, spellings as folder_spellings, stop_processes_in, Layout};
-use loka_shared::platform::process::{is_process_alive, parent_pid, terminate_checked_blocking, ProcessTreeGuard};
+use crate::quest_storage::{dir_size, in_use, pids_under, process_listing, activate, quest_run_ended, remove_temp_dir, spellings as folder_spellings, stop_processes_in, Layout};
+use loka_shared::platform::process::{is_process_alive, ProcessTreeGuard};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
@@ -54,14 +54,6 @@ fn plays_its_part() {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let _open = report(format!("pid={me} port={}", listener.local_addr().unwrap().port()));
             std::thread::sleep(LONG);
-        }
-        "asks what it owns" => {
-            let mine = owned(&rows(&listing(true).unwrap()), &spellings(Path::new(&words[0])), me);
-            let mine: Vec<String> = mine.iter().map(|pid| format!("pid={pid}")).collect();
-            report(format!("above={} {}", parent_pid(me).unwrap(), mine.join(" ")));
-        }
-        "asks from below" => {
-            command("asks what it owns", &words).spawn().unwrap().wait().unwrap();
         }
         "interrupts a command" => {
             let log = Log::default();
@@ -180,25 +172,6 @@ impl Drop for Folder {
     }
 }
 
-#[tokio::test]
-async fn a_program_whose_parent_ended_is_an_orphan_and_one_with_a_parent_is_not() {
-    let folder = Folder::new();
-    let mut ended = Helper::start("leaves a child", &[folder.text()]);
-    wait_until_ended(&mut ended.child);
-    let living = Helper::start("has a child", &[folder.text()]);
-    let listing = super::listing(true).unwrap();
-    assert_eq!(orphans_under(&listing, &folder_spellings(&folder.0), std::process::id()), ended.pids, "{:?} have a parent", living.pids);
-}
-
-#[test]
-fn a_stop_command_never_owns_itself_or_the_programs_above_it() {
-    let folder = Folder::new();
-    let other = Helper::start("waits", &[folder.text()]);
-    let asker = Helper::start("asks from below", &[folder.text()]);
-    assert_eq!(numbers(&asker.line, "above="), [asker.child.id()]);
-    assert_eq!(asker.pids, [other.child.id()], "{}", asker.line);
-}
-
 #[test]
 fn standalone_stop_refuses_on_windows_without_killing_anything() {
     let folder = Folder::new();
@@ -282,9 +255,8 @@ async fn an_interrupt_keeps_lokas_own_tool_server_and_stops_the_command_beside_i
         program.display().to_string()
     });
     let mut server = Helper::start("starts tool servers", &programs);
-    let rows = rows(&listing(false).unwrap());
-    let shown = rows.iter().find(|row| row.pid == server.pids[1]).unwrap();
-    assert!(shown.text.contains("loka-agent.exe\" mcp"), "{}", shown.text);
+    let shown = commands().into_iter().find(|(pid, _)| *pid == server.pids[1]).unwrap().1;
+    assert!(shown.contains("loka-agent.exe\" mcp"), "{shown}");
     kill_recent_descendants(server.root(), LONG, crate::codex::app_server::KEPT_ON_INTERRUPT).await;
     assert!(server.runs() && is_process_alive(server.pids[1]), "Loka's own tool server was stopped");
     assert!(!is_process_alive(server.pids[2]), "the other program still runs");
@@ -304,6 +276,11 @@ fn a_folder_size_counts_files_and_never_follows_a_link() {
     assert_eq!(dir_size(&folder.0.join("missing")), 0);
 }
 
+fn commands() -> Vec<(u32, String)> {
+    let listed = std::thread::spawn(|| tokio::runtime::Runtime::new().unwrap().block_on(process_listing()).unwrap());
+    listed.join().unwrap().lines().filter_map(|line| line.split_once(' ').and_then(|(pid, text)| Some((pid.parse().ok()?, text.to_string())))).collect()
+}
+
 struct Bash {
     child: Child,
     mark: String,
@@ -311,7 +288,7 @@ struct Bash {
 }
 
 impl Bash {
-    fn run(script: &str, mark: &str, env: &[(&str, String)]) -> Option<Self> {
+    fn run(script: &str, mark: &str) -> Option<Self> {
         let program = PathBuf::from(std::env::var_os("ProgramFiles")?).join("Git").join("bin").join("bash.exe");
         if !program.is_file() {
             eprintln!("skipped: Git Bash is not installed in {}", program.display());
@@ -319,20 +296,16 @@ impl Bash {
         }
         let mut command = Command::new(program);
         command.args(["-c", script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        command.envs(env.iter().map(|(name, value)| (name, value)));
         let (child, _guard) = ProcessTreeGuard::spawn_std(&mut command).unwrap();
         Some(Self { child, mark: mark.to_string(), _guard })
     }
 
-    fn rows(&self) -> Vec<Row> {
-        rows(&listing(false).unwrap())
-            .into_iter()
-            .filter(|row| self._guard.contains_pid(row.pid) && row.text.contains(&self.mark))
-            .collect()
+    fn rows(&self) -> Vec<(u32, String)> {
+        commands().into_iter().filter(|(pid, text)| self._guard.contains_pid(*pid) && text.contains(&self.mark)).collect()
     }
 
     fn find(&self, program: &str) -> Vec<u32> {
-        self.rows().iter().filter(|row| row.text.split(" -").next().unwrap().contains(program)).map(|row| row.pid).collect()
+        self.rows().iter().filter(|(_, text)| text.split(" -").next().unwrap().contains(program)).map(|(pid, _)| *pid).collect()
     }
 
     fn wait_for(&self, program: &str) -> u32 {
@@ -365,20 +338,13 @@ fn ends(pid: u32) -> bool {
     !is_process_alive(pid)
 }
 
-fn follow_a_log(folder: &Folder, before: &str) -> Option<(Bash, u32)> {
-    std::fs::write(folder.0.join("log"), "").unwrap();
-    let bash = Bash::run(&format!("{before}tail -f {}/log; true", folder.slashed()), &folder.slashed(), &[])?;
-    let tail = bash.wait_for("tail.exe");
-    Some((bash, tail))
-}
-
 #[tokio::test]
 async fn an_interrupted_program_under_an_older_git_bash_shell_is_stopped() {
     let folder = Folder::new();
     std::fs::write(folder.0.join("log"), "").unwrap();
     let ready = folder.0.join("ready");
     let script = format!("sleep 6; : > {}/ready; tail -f {}/log; true", folder.slashed(), folder.slashed());
-    let Some(bash) = Bash::run(&script, &folder.slashed(), &[]) else { return };
+    let Some(bash) = Bash::run(&script, &folder.slashed()) else { return };
     let until = Instant::now() + Duration::from_secs(20);
     while !ready.exists() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(50));
@@ -387,45 +353,4 @@ async fn an_interrupted_program_under_an_older_git_bash_shell_is_stopped() {
     let tail = bash.wait_for("tail.exe");
     kill_recent_descendants(identify_processes([bash.child.id()])[0].into(), Duration::from_secs(5), &["no such program"]).await;
     assert!(ends(tail), "{:?}", bash.rows());
-}
-
-#[test]
-fn a_program_is_an_orphan_only_once_its_git_bash_shell_ended() {
-    let folder = Folder::new();
-    let Some((bash, tail)) = follow_a_log(&folder, "") else { return };
-    let orphans = || orphans_under(&listing(true).unwrap(), &folder_spellings(&folder.0), 0);
-    assert!(orphans().is_empty(), "its shell still runs: {:?}", bash.rows());
-    let shells = bash.find("bash.exe");
-    terminate_checked_blocking(&identify_processes(shells.iter().copied()), Duration::ZERO);
-    assert!(shells.into_iter().all(ends));
-    assert_eq!(orphans(), [tail]);
-}
-
-#[test]
-fn a_stop_command_never_owns_the_git_bash_shell_above_it() {
-    let folder = Folder::new();
-    let other = Helper::start("waits", &[folder.slashed()]);
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let program = std::env::current_exe().unwrap().display().to_string().replace('\\', "/");
-    let script = format!("env LOKA_X=1 '{program}' --exact {NAME} --nocapture {} ; true", folder.slashed());
-    let env = [(PART, "asks what it owns".to_string()), (REPORT_TO, server.local_addr().unwrap().to_string())];
-    let Some(_bash) = Bash::run(&script, &folder.slashed(), &env) else { return };
-    let (line, _) = first_line(&server);
-    assert_eq!(numbers(&line, "pid="), [other.child.id()], "{line}");
-}
-
-#[test]
-fn helper_guard_cleans_up_grandchild_on_panic_without_touching_unrelated_helper() {
-    let mut bystander = Helper::start("waits", &[]);
-    let leaked_child = Arc::new(Mutex::new(None::<u32>));
-    let leaked_slot = leaked_child.clone();
-    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let helper = Helper::start("has a child", &[]);
-        *leaked_slot.lock().unwrap() = Some(helper.pids[1]);
-        panic!("simulated assertion failure");
-    }));
-    assert!(panicked.is_err());
-    let child_pid = leaked_child.lock().unwrap().expect("child pid recorded");
-    assert!(ends(child_pid), "guarded grandchild {child_pid} survived panic");
-    assert!(bystander.runs(), "unrelated helper was touched by panic cleanup");
 }

@@ -174,7 +174,7 @@ pub async fn list_commands() -> Option<ProcessList> {
     Some(process_list(output))
 }
 
-pub async fn list_commands_with_age() -> Option<ProcessList> {
+async fn list_commands_with_age() -> Option<ProcessList> {
     let output = tokio::process::Command::new("ps").args(["-axo", "pid=,ppid=,etime=,command="]).output().await.ok()?;
     Some(process_list(output))
 }

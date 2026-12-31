@@ -1,5 +1,4 @@
 mod listing;
-mod ports;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -30,14 +29,22 @@ use windows_sys::Win32::System::Threading::{
 
 use super::{ProcessId, ProcessLookup, ProcessRoot, Termination};
 
-pub use listing::{
-    CLEANS_UP_WITHOUT_PROCESS_LIST, list_commands, list_commands_with_age, list_commands_with_parent,
-    list_commands_with_parent_blocking, mentions, recent_descendants,
-};
-pub use ports::port_listeners;
+pub use listing::{CLEANS_UP_WITHOUT_PROCESS_LIST, list_commands, mentions, recent_descendants};
 
 const EXITED_PARENT_DEPTH: usize = 64;
 const STATUS_CONTROL_C_EXIT: i32 = 0xC000_013Au32 as i32;
+
+pub async fn list_commands_with_parent() -> Option<super::ProcessList> {
+    None
+}
+
+pub fn list_commands_with_parent_blocking(_with_env: bool) -> Option<super::ProcessList> {
+    None
+}
+
+pub fn port_listeners(_port: u16) -> Vec<u32> {
+    Vec::new()
+}
 
 pub fn isolate_console_group(cmd: &mut std::process::Command) {
     use std::os::windows::process::CommandExt;

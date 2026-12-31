@@ -762,29 +762,18 @@ mod windows {
         let _ = std::fs::remove_dir_all(&bin_dir);
     }
 
+    fn running_commands() -> Vec<(u32, String)> {
+        let list = tokio::runtime::Runtime::new().unwrap().block_on(loka_shared::platform::process::list_commands()).unwrap();
+        list.text.lines().filter_map(|line| line.split_once(' ').and_then(|(pid, command)| Some((pid.parse().ok()?, command.to_lowercase())))).collect()
+    }
+
     fn git_bash_hold_pids(runner_pid: u32) -> (Option<u32>, Option<u32>) {
-        let Some(list) = loka_shared::platform::process::list_commands_with_parent_blocking(false) else {
-            return (None, None);
+        let shells: Vec<(u32, String)> = running_commands().into_iter().filter(|(_, command)| command.contains("bash.exe")).collect();
+        let below = |parent: u32, text: &str| {
+            shells.iter().find(|(pid, command)| command.contains(text) && loka_shared::platform::process::parent_pid(*pid) == Some(parent)).map(|(pid, _)| *pid)
         };
-        let rows: Vec<(u32, u32, String)> = list
-            .text
-            .lines()
-            .filter_map(|line| {
-                let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
-                let (parent, cmd) = rest.trim_start().split_once(char::is_whitespace)?;
-                Some((pid.parse().ok()?, parent.parse().ok()?, cmd.to_lowercase()))
-            })
-            .collect();
-        let starter = rows
-            .iter()
-            .find(|(_, parent, cmd)| *parent == runner_pid && cmd.contains("bash.exe") && cmd.contains("read _"))
-            .map(|(pid, _, _)| *pid);
-        let inner = starter.and_then(|parent_pid| {
-            rows.iter()
-                .find(|(_, parent, cmd)| *parent == parent_pid && cmd.contains("bash.exe"))
-                .map(|(pid, _, _)| *pid)
-        });
-        (starter, inner)
+        let starter = below(runner_pid, "read _");
+        (starter, starter.and_then(|pid| below(pid, "")))
     }
 
     fn wait_for_no_git_msys_processes(bash: &Path) -> Vec<String> {
@@ -795,19 +784,12 @@ mod windows {
         let until = Instant::now() + Duration::from_secs(45);
         let mut busy = Vec::new();
         while Instant::now() < until {
-            let Some(list) = loka_shared::platform::process::list_commands_with_parent_blocking(false) else {
-                return Vec::new();
-            };
-            busy = list
-                .text
-                .lines()
-                .filter(|line| {
-                    let lower = line.to_lowercase();
-                    usr_bin.as_deref().is_some_and(|dir| lower.contains(dir))
-                        || lower.contains("bash.exe")
-                        || lower.contains("sleep.exe")
+            busy = running_commands()
+                .into_iter()
+                .map(|(_, command)| command)
+                .filter(|command| {
+                    usr_bin.as_deref().is_some_and(|dir| command.contains(dir)) || command.contains("bash.exe") || command.contains("sleep.exe")
                 })
-                .map(str::to_string)
                 .collect();
             if busy.is_empty() {
                 return busy;

@@ -199,35 +199,13 @@ fn rows() -> Option<Vec<Row>> {
     Some(rows_with_handles()?.into_iter().map(|(row, _)| row).collect())
 }
 
-fn age(started_at: u64, now: u64) -> String {
-    let seconds = now.saturating_sub(started_at) / TICKS_PER_SECOND;
-    let (days, hours, minutes, seconds) = (seconds / 86_400, seconds / 3600 % 24, seconds / 60 % 60, seconds % 60);
-    match (days, hours) {
-        (0, 0) => format!("{minutes:02}:{seconds:02}"),
-        (0, _) => format!("{hours:02}:{minutes:02}:{seconds:02}"),
-        _ => format!("{days}-{hours:02}:{minutes:02}:{seconds:02}"),
-    }
-}
-
 fn now_ticks() -> Option<u64> {
     let since_1970 = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
     Some(SECONDS_FROM_1601_TO_1970 * TICKS_PER_SECOND + (since_1970.as_nanos() / 100) as u64)
 }
 
-fn listed(rows: &[Row], line: impl Fn(&Row) -> Option<String>) -> ProcessList {
-    ProcessList { complete: true, text: rows.iter().filter_map(line).map(|line| line + "\n").collect() }
-}
-
 fn with_command(rows: &[Row]) -> ProcessList {
-    listed(rows, |row| Some(format!("{} {}", row.pid, row.command)))
-}
-
-fn with_parent(rows: &[Row]) -> ProcessList {
-    listed(rows, |row| Some(format!("{} {} {}", row.pid, row.parent, row.command)))
-}
-
-fn with_age(rows: &[Row], now: u64) -> ProcessList {
-    listed(rows, |row| Some(format!("{} {} {} {}", row.pid, row.parent, age(row.started_at?, now), row.command)))
+    ProcessList { complete: true, text: rows.iter().map(|row| format!("{} {}\n", row.pid, row.command)).collect() }
 }
 
 async fn rows_in_background() -> Option<Vec<Row>> {
@@ -236,11 +214,6 @@ async fn rows_in_background() -> Option<Vec<Row>> {
 
 pub async fn list_commands() -> Option<ProcessList> {
     Some(with_command(&rows_in_background().await?))
-}
-
-pub async fn list_commands_with_age() -> Option<ProcessList> {
-    let rows = rows_in_background().await?;
-    Some(with_age(&rows, now_ticks()?))
 }
 
 fn select_recent_descendants(
@@ -337,14 +310,6 @@ pub async fn recent_descendants(root: &ProcessRoot, within: Duration, skip: &[&s
     .unwrap_or_default()
 }
 
-pub async fn list_commands_with_parent() -> Option<ProcessList> {
-    Some(with_parent(&rows_in_background().await?))
-}
-
-pub fn list_commands_with_parent_blocking(_with_env: bool) -> Option<ProcessList> {
-    Some(with_parent(&rows()?))
-}
-
 fn folded(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).map(|c| if c == '/' { '\\' } else { c }).collect()
 }
@@ -427,7 +392,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn each_listing_has_its_own_columns_in_the_order_the_parsers_expect() {
+    async fn a_listing_has_one_row_with_the_pid_and_the_command() {
         let child = helper(&[r"C:\quests\loka-q-abc"]);
         let (pid, me) = (child.0.id(), std::process::id());
         let command = format!("\"{}\" --exact {HELPER} --ignored C:\\quests\\loka-q-abc", std::env::current_exe().unwrap().display());
@@ -435,36 +400,23 @@ mod tests {
         assert!(commands.complete);
         assert_eq!(rows_of(&commands, pid), [format!("{pid} {command}")]);
         assert_eq!(rows_of(&commands, me).len(), 1);
-        for with_env in [false, true] {
-            assert_eq!(rows_of(&list_commands_with_parent_blocking(with_env).unwrap(), pid), [format!("{pid} {me} {command}")]);
-        }
-        assert_eq!(rows_of(&list_commands_with_parent().await.unwrap(), pid), [format!("{pid} {me} {command}")]);
-        let aged = list_commands_with_age().await.unwrap();
-        let [row] = rows_of(&aged, pid)[..] else { panic!("one row") };
-        let seconds: u64 = row.strip_prefix(&format!("{pid} {me} 00:")).unwrap().strip_suffix(&format!(" {command}")).unwrap().parse().unwrap();
-        assert!(seconds < 30, "{row}");
     }
 
     #[tokio::test]
     async fn line_breaks_in_a_command_line_never_make_a_second_row() {
         let child = helper(&["first\r\n4242 1 00:01 second\u{85}\tthird\u{1b}"]);
         let pid = child.0.id();
-        for list in [
-            list_commands().await.unwrap(),
-            list_commands_with_parent().await.unwrap(),
-            list_commands_with_age().await.unwrap(),
-        ] {
-            let [row] = rows_of(&list, pid)[..] else { panic!("one row") };
-            assert!(row.contains("first  4242 1 00:01 second  third "), "{row}");
-            assert!(!list.text.lines().any(|line| line.starts_with("4242 1 00:01 second")));
-        }
+        let list = list_commands().await.unwrap();
+        let [row] = rows_of(&list, pid)[..] else { panic!("one row") };
+        assert!(row.contains("first  4242 1 00:01 second  third "), "{row}");
+        assert!(!list.text.lines().any(|line| line.starts_with("4242 1 00:01 second")));
     }
 
     #[test]
     fn a_long_command_line_is_read_completely() {
         let long = "x".repeat(20_000);
         let child = helper(&[&long, "end"]);
-        let list = list_commands_with_parent_blocking(false).unwrap();
+        let list = with_command(&rows().unwrap());
         let [row] = rows_of(&list, child.0.id())[..] else { panic!("one row") };
         assert!(row.ends_with(&format!(" {long} end")));
     }
@@ -477,7 +429,7 @@ mod tests {
             eprintln!("skipped: this user may open every process");
             return;
         }
-        assert!(rows_of(&list_commands_with_parent_blocking(false).unwrap(), child.0.id()).is_empty());
+        assert!(rows_of(&with_command(&rows().unwrap()), child.0.id()).is_empty());
     }
 
     #[test]
@@ -733,23 +685,6 @@ mod tests {
     }
 
     #[test]
-    fn ages_are_written_the_way_ps_writes_them() {
-        for (seconds, text) in [
-            (0, "00:00"),
-            (59, "00:59"),
-            (61, "01:01"),
-            (3_599, "59:59"),
-            (3_600, "01:00:00"),
-            (86_399, "23:59:59"),
-            (86_400, "1-00:00:00"),
-            (12 * 86_400 + 3_723, "12-01:02:03"),
-        ] {
-            assert_eq!(age(1_000, 1_000 + seconds * TICKS_PER_SECOND), text);
-        }
-        assert_eq!(age(2_000, 1_000), "00:00", "a clock that went back");
-    }
-
-    #[test]
     fn the_age_clock_and_process_start_times_count_from_the_same_moment() {
         let before = now_ticks().unwrap();
         let child = helper(&[]);
@@ -793,7 +728,7 @@ mod tests {
         forms.push(std::fs::canonicalize(&dir).unwrap().display().to_string());
         let running: Vec<Helper> = forms.iter().map(|form| helper(&[form])).collect();
         let neighbour = helper(&[&format!("{}cd", dir.display())]);
-        let list = list_commands_with_parent_blocking(false).unwrap();
+        let list = with_command(&rows().unwrap());
         let known = |pid: u32| {
             let [row] = rows_of(&list, pid)[..] else { panic!("one row") };
             forms.iter().any(|form| mentions(row, form))

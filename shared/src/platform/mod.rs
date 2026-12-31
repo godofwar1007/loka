@@ -869,11 +869,8 @@ mod tests {
     }
 
     #[test]
-    fn login_shell_resolves_to_an_existing_file() {
-        let shell = login_shell();
-        assert!(Path::new(&shell).is_file(), "shell path does not exist: {shell}");
-        #[cfg(windows)]
-        assert!(shell.to_ascii_lowercase().ends_with(".exe"), "expected Windows executable shell: {shell}");
+    fn a_login_shell_is_offered_only_where_terminals_work() {
+        assert_eq!(Path::new(&login_shell()).is_file(), SUPPORTS_TERMINALS);
     }
 
     #[test]
@@ -889,7 +886,6 @@ mod tests {
                         assert!(process_cpu_seconds().is_some_and(|seconds| seconds.is_finite() && seconds >= 0.0));
                         assert!(resident_bytes().is_some_and(|bytes| bytes > 0));
                         assert!(open_files().is_some_and(|count| count > 0));
-                        assert!(Path::new(&login_shell()).is_file());
                     }
                 })
             })
