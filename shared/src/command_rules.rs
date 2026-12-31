@@ -1240,20 +1240,25 @@ mod tests {
         assert!(check(&p, "echo 'unterminated").is_err());
     }
 
+    #[cfg(unix)]
     const RM_GUARD_ID: &str = "3b6f0b58eafcaa938799d673809ee882";
 
+    #[cfg(unix)]
     fn test_home() -> String {
         std::env::var("HOME").expect("HOME set in test environment").trim_end_matches('/').to_string()
     }
 
+    #[cfg(unix)]
     fn test_rm_guard_dir() -> String {
         format!("{}/.claude/rm-guard/{RM_GUARD_ID}", test_home())
     }
 
+    #[cfg(unix)]
     fn rm_guard_step(dir: &str) -> String {
         r#"{ { \builtin test -x DIR/rm && PATH="/bin:${PATH-}" DIR/rm -f >/dev/null && \builtin test -x /bin/sh && \builtin export PATH=DIR"${PATH:+:$PATH}" && \builtin shopt -s checkhash; } 2>/dev/null || :; }"#.replace("DIR", dir)
     }
 
+    #[cfg(unix)]
     fn claude_2_1_355_wrapper(dir: &str, payload: &str) -> String {
         format!(
             "source /Users/me/.claude/shell-snapshots/snapshot-zsh-1.sh 2>/dev/null || true && export TMPDIR=/tmp/loka-q-1/claude-501 && export GIT_CONFIG_PARAMETERS=\"${{GIT_CONFIG_PARAMETERS:+${{GIT_CONFIG_PARAMETERS}} }}'credential.http://127.0.0.1:49479.helper='\" && if [ -O /tmp/loka-q-1/ca.pem ] && [ -r /tmp/loka-q-1/ca.pem ]; then [ -n \"${{GIT_SSL_CAINFO+x}}${{GIT_CONFIG_SYSTEM+x}}\" ] || [ ! -O /tmp/loka-q-1/git.gitconfig ] || export GIT_CONFIG_SYSTEM=/tmp/loka-q-1/git.gitconfig; :; fi && \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL 2>/dev/null || true && \\builtin setopt NO_BG_NICE 2>/dev/null || true && {{ \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; }} >/dev/null 2>&1 || true && {} && eval '{payload}' < /dev/null && pwd -P >| /var/folders/x/claude-ab-cwd",
@@ -1261,6 +1266,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     #[test]
     fn claude_code_scaffolding_still_runs() {
         let p = policy(&["git status"], &[]);
@@ -1288,6 +1294,7 @@ mod tests {
         assert!(check_shell_args(&Policy::default(), &["script.sh".into()]).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn rm_guard_exemption_rejects_tampered_and_smuggled_invocations() {
         let allow_git = policy(&["git status"], &[]);
@@ -1440,6 +1447,7 @@ mod tests {
         assert!(commands(&format!("{step} && docker ps")).is_err(), "ask_to_run command parsing must reject rm-guard prefix");
     }
 
+    #[cfg(unix)]
     #[test]
     fn granted_commands_handles_claude_2_1_355_wrappers() {
         let docker_grant = vec![vec!["docker".to_string(), "ps".to_string()]];

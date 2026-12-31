@@ -938,13 +938,16 @@ mod tests {
         assert_eq!(claude_payload("eval 'docker ps' && eval 'id'"), None);
     }
 
+    #[cfg(unix)]
     const RM_GUARD_ID: &str = "3b6f0b58eafcaa938799d673809ee882";
 
+    #[cfg(unix)]
     fn test_rm_guard_dir() -> String {
         let home = std::env::var("HOME").expect("HOME set in test environment");
         format!("{}/.claude/rm-guard/{RM_GUARD_ID}", home.trim_end_matches('/'))
     }
 
+    #[cfg(unix)]
     fn claude_wrapper(payload: &str) -> String {
         format!(
             "source /Users/s/.claude/shell-snapshots/snapshot-zsh-1.sh 2>/dev/null || true && export TMPDIR=/tmp/loka-q-1/claude-501 && export GIT_CONFIG_PARAMETERS=\"${{GIT_CONFIG_PARAMETERS:+${{GIT_CONFIG_PARAMETERS}} }}'credential.http://127.0.0.1:49479.helper='\" && if [ -O /tmp/loka-q-1/ca.pem ] && [ -r /tmp/loka-q-1/ca.pem ]; then [ -n \"${{GIT_SSL_CAINFO+x}}${{GIT_CONFIG_SYSTEM+x}}\" ] || [ ! -O /tmp/loka-q-1/git.gitconfig ] || export GIT_CONFIG_SYSTEM=/tmp/loka-q-1/git.gitconfig; :; fi && \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL 2>/dev/null || true && \\builtin setopt NO_BG_NICE 2>/dev/null || true && {{ \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; }} >/dev/null 2>&1 || true && {} && eval '{payload}' < /dev/null && pwd -P >| /tmp/loka-q-1/claude-501/cwd-8544",
@@ -952,10 +955,12 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn rm_guard_step(dir: &str) -> String {
         r#"{ { \builtin test -x DIR/rm && PATH="/bin:${PATH-}" DIR/rm -f >/dev/null && \builtin test -x /bin/sh && \builtin export PATH=DIR"${PATH:+:$PATH}" && \builtin shopt -s checkhash; } 2>/dev/null || :; }"#.replace("DIR", dir)
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_the_exact_rm_guard_step_is_part_of_the_wrapper() {
         let rm_guard_dir = test_rm_guard_dir();
@@ -999,6 +1004,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_unreadable_wrapper_is_named_and_other_commands_are_asked_to_be_plain() {
         let grant = JobGrant { id: Uuid::new_v4(), words: words("docker ps"), once: false };
@@ -1020,6 +1026,7 @@ mod tests {
         assert_eq!(match_plan(&[rm_grant], &ls_wrapped, ls_plan.as_ref(), true), Err(Reply::Local));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_current_claude_wrapper_is_unwrapped_and_never_run() {
         assert_eq!(claude_payload(&claude_wrapper("docker compose up -d")).as_deref(), Some("docker compose up -d"));
