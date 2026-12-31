@@ -493,8 +493,9 @@ pub(crate) enum PrivateTempOwner {
     Invalid,
 }
 
-fn parent_is_real_dir(dir: &Path) -> bool {
+pub(crate) fn is_verified_folder(dir: &Path) -> bool {
     dir.parent().is_none_or(|parent| parent.as_os_str().is_empty() || loka_shared::platform::is_real_dir(parent))
+        && loka_shared::platform::is_own_folder(dir)
 }
 
 fn owner_matches(existing: &Path, expected: &Path) -> bool {
@@ -511,9 +512,7 @@ fn owner_matches(existing: &Path, expected: &Path) -> bool {
 }
 
 pub(crate) fn inspect_private_temp_owner(dir: &Path) -> PrivateTempOwner {
-    if loka_shared::platform::STRICT_ROOT_VERIFICATION
-        && (!parent_is_real_dir(dir) || !loka_shared::platform::is_own_folder(dir))
-    {
+    if loka_shared::platform::STRICT_ROOT_VERIFICATION && !is_verified_folder(dir) {
         return PrivateTempOwner::Invalid;
     }
     let marker = dir.join(PRIVATE_TEMP_OWNER);
@@ -522,7 +521,7 @@ pub(crate) fn inspect_private_temp_owner(dir: &Path) -> PrivateTempOwner {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return PrivateTempOwner::Missing,
         Err(_) => return PrivateTempOwner::Invalid,
     };
-    if loka_shared::platform::STRICT_ROOT_VERIFICATION && (!meta.is_file() || meta.file_type().is_symlink()) {
+    if loka_shared::platform::STRICT_ROOT_VERIFICATION && !meta.is_file() {
         return PrivateTempOwner::Invalid;
     }
     let Ok(text) = std::fs::read_to_string(&marker) else {
@@ -579,9 +578,7 @@ fn verify_existing_temp_owner(dir: &Path, id: uuid::Uuid, root: &Path) -> std::i
 }
 
 pub(crate) fn mark_private_temp_owner(dir: &Path, id: uuid::Uuid, root: &Path) -> std::io::Result<()> {
-    if loka_shared::platform::STRICT_ROOT_VERIFICATION
-        && (!parent_is_real_dir(dir) || !loka_shared::platform::is_own_folder(dir))
-    {
+    if loka_shared::platform::STRICT_ROOT_VERIFICATION && !is_verified_folder(dir) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "refusing to mark an unverified or linked temp folder",

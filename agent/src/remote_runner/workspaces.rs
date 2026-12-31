@@ -15,7 +15,7 @@ use crate::runner_transport::RunnerTransport;
 use crate::quest_storage::{self, Active, Layout, QuestFolder, QuestFolders, TARGET_FREE_BYTES};
 pub(super) use crate::quest_storage::{dir_size, in_use, process_listing};
 use crate::quest_storage::{quest_running, remove_verified_temp_dir};
-use loka_shared::platform::{STRICT_ROOT_VERIFICATION, is_own_folder, is_real_dir};
+use loka_shared::platform::{STRICT_ROOT_VERIFICATION, is_own_folder};
 use loka_shared::platform::process::CLEANS_UP_WITHOUT_PROCESS_LIST;
 use loka_shared::run_recording::{disk_space, free_bytes, no_room_message, run_floor, LOW_DISK_BYTES};
 
@@ -177,15 +177,11 @@ async fn clear_idle_scratch(root: &Path, listing: String, enough: impl FnMut(u64
 fn own_session_temps(root: &Path) -> Vec<(Uuid, PathBuf)> {
     crate::cli::private_temp_homes()
         .into_iter()
-        .filter(|home| !STRICT_ROOT_VERIFICATION || is_real_dir(home))
         .filter_map(|home| std::fs::read_dir(home).ok())
         .flat_map(|entries| entries.flatten())
         .filter(|entry| entry.file_name().to_string_lossy().starts_with(crate::cli::SESSION_TEMP_PREFIX))
         .filter_map(|entry| {
             let path = entry.path();
-            if STRICT_ROOT_VERIFICATION && !is_own_folder(&path) {
-                return None;
-            }
             let (id, owner) = crate::cli::private_temp_owner(&path)?;
             loka_shared::platform::is_same_folder(&owner, root).then_some((id, path))
         })
@@ -312,9 +308,6 @@ pub(super) async fn remove_entries(entries: Vec<Entry>, mode: Sweep, free: f64) 
 pub(super) async fn remove_quest_temp(owner: &Path, id: Uuid) -> Option<u64> {
     let mut freed = None;
     for home in crate::cli::private_temp_homes() {
-        if STRICT_ROOT_VERIFICATION && !is_real_dir(&home) {
-            continue;
-        }
         let dir = home.join(crate::cli::quest_temp_name(id));
         if let Some(bytes) = remove_verified_temp_dir(dir, id, owner).await {
             *freed.get_or_insert(0) += bytes;
