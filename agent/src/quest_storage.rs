@@ -584,7 +584,7 @@ pub(crate) async fn remove_verified_temp_dir(dir: PathBuf, expected_id: Uuid, ex
     remove_temp_dir_checked(dir, Some((expected_id, expected_owner)), || async {}).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) async fn remove_verified_temp_dir_with<F, Fut>(
     dir: PathBuf,
     expected_id: Uuid,
@@ -598,7 +598,7 @@ where
     remove_temp_dir_checked(dir, Some((expected_id, expected_owner)), before_delete).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) async fn remove_temp_dir(dir: PathBuf) -> Option<u64> {
     remove_temp_dir_checked(dir, None, || async {}).await
 }

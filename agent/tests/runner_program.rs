@@ -1,7 +1,7 @@
 use loka_shared::platform::ipc::{connect_within, SyncIpcStream};
-use loka_shared::platform::process::{identify_processes, is_process_alive};
+use loka_shared::platform::process::is_process_alive;
 #[cfg(unix)]
-use loka_shared::platform::process::terminate_checked_blocking;
+use loka_shared::platform::process::{identify_processes, terminate_checked_blocking};
 #[cfg(windows)]
 use loka_shared::platform::process::ProcessTreeGuard;
 use loka_shared::platform::HOME_VAR;
@@ -155,7 +155,7 @@ impl Runner {
         #[cfg(windows)]
         {
             let deadline = Instant::now() + Duration::from_secs(5);
-            while matches!(self.child.try_wait().unwrap(), None) && Instant::now() < deadline {
+            while self.child.try_wait().unwrap().is_none() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
             assert!(
@@ -371,6 +371,7 @@ impl Api {
         self.asked.finished.lock().unwrap().iter().find(|(finished, _)| finished == lease).map(|(_, result)| result.clone())
     }
 
+    #[cfg(windows)]
     fn give(&self, job: Value) -> String {
         let lease = job["lease_id"].as_str().unwrap().to_string();
         self.asked.jobs.lock().unwrap().push(job);
