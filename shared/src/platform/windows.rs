@@ -93,6 +93,7 @@ pub const SHORT_SOCKET_PATHS: bool = false;
 pub const STRICT_ROOT_VERIFICATION: bool = true;
 pub const SUPPORTS_TERMINALS: bool = false;
 pub const SUPPORTS_SCHEDULES: bool = false;
+pub const SUPPORTS_T3_SERVERS: bool = false;
 pub const SUPPORTS_CHAT_SHELL: bool = false;
 pub const SUPPORTS_COMMAND_LINE_REAP: bool = false;
 pub const SHELLS_OFF_TEXT: &str = "Terminals do not work on Windows yet.";

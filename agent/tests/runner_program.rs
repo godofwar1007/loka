@@ -275,6 +275,7 @@ struct Api {
 struct Asked {
     jobs: Mutex<Vec<Value>>,
     polls: Mutex<Vec<Value>>,
+    t3_calls: AtomicBool,
     clear_caches: AtomicBool,
     new_rules: AtomicBool,
     cancel_lease: Mutex<Option<String>>,
@@ -298,6 +299,9 @@ impl Asked {
     }
 
     fn answer(&self, path: &str, body: &Value) -> Value {
+        if path.contains("/t3/") {
+            self.t3_calls.store(true, Ordering::SeqCst);
+        }
         if path.ends_with("/poll") {
             self.polls.lock().unwrap().push(body.clone());
             let mut jobs = self.jobs.lock().unwrap();
@@ -557,6 +561,19 @@ fn runner_heartbeat_reports_honest_capabilities_and_terminal_demand() {
     assert_eq!(kinds.contains(&"script"), expected, "{poll}");
     assert_eq!(kinds.contains(&"check"), expected, "{poll}");
     runner.stops_cleanly();
+}
+
+#[test]
+fn t3_code_servers_are_only_asked_for_where_their_secrets_stay_private() {
+    let (api, place) = (Api::new(), Place::new());
+    let mut runner = place.runner(&api.address);
+    let polls = || api.asked.polls.lock().unwrap().len();
+    assert!(wait_for(|| polls() > 2), "{}", runner.text());
+    if cfg!(unix) {
+        assert!(wait_for(|| api.asked.t3_calls.load(Ordering::SeqCst)), "{}", runner.text());
+    }
+    runner.stops_cleanly();
+    assert_eq!(api.asked.t3_calls.load(Ordering::SeqCst), cfg!(unix), "{}", runner.text());
 }
 
 struct Leftover(u32);

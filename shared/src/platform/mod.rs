@@ -23,6 +23,7 @@ pub use os::{
     SUPPORTS_CHAT_SHELL,
     SUPPORTS_COMMAND_LINE_REAP,
     SUPPORTS_SCHEDULES,
+    SUPPORTS_T3_SERVERS,
     SUPPORTS_TERMINALS,
     GitBashWatcher,
     account_shell,

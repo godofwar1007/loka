@@ -1073,7 +1073,7 @@ async fn runner_loop(
     let nudge = Arc::new(Notify::new());
     let listener = tokio::spawn(wake_stream(api.clone(), wake.clone(), nudge.clone()));
     let _listener = AbortOnDrop(listener);
-    let t3_bridge = api.http_api().cloned().and_then(|http| {
+    let t3_bridge = api.http_api().cloned().filter(|_| loka_shared::platform::SUPPORTS_T3_SERVERS).and_then(|http| {
         let bridge_api = Arc::new(crate::runner_transport::HttpBridgeApi::new(http));
         let secret_store = Arc::new(loka_agent::t3::auth::KeychainSecretStore::new(
             root.join("t3-secrets"),
