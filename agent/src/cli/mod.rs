@@ -1509,13 +1509,7 @@ const RUN_FILE_PREFIXES: [&str; 8] = [
 ];
 
 pub fn sweep_stale_run_files(older_than: std::time::Duration) -> usize {
-    let temp = std::env::temp_dir();
-    let private = loka_shared::platform::private_files_dir(temp.clone()).ok().filter(|private| *private != temp);
-    std::iter::once(temp).chain(private).map(|dir| sweep_stale_run_files_in(&dir, older_than)).sum()
-}
-
-fn sweep_stale_run_files_in(dir: &Path, older_than: std::time::Duration) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = loka_shared::platform::private_files_dir(std::env::temp_dir()).and_then(std::fs::read_dir) else {
         return 0;
     };
     let mut removed = 0;
@@ -2800,7 +2794,8 @@ mod environment_tests {
     fn leftover_secret_files_are_swept_where_they_are_written() {
         let dir = super::secret_temp_dir().unwrap();
         let (left, other) = (dir.join(format!("loka-claude-mcp-{}.json", uuid::Uuid::new_v4())), dir.join(format!("kept-{}.json", uuid::Uuid::new_v4())));
-        for file in [&left, &other] {
+        let in_shared_temp = std::env::temp_dir().join(format!("loka-omp-{}", uuid::Uuid::new_v4()));
+        for file in [&left, &other, &in_shared_temp] {
             std::fs::write(file, "{}").unwrap();
             let old = std::time::SystemTime::now() - std::time::Duration::from_secs(300 * 24 * 3600);
             std::fs::File::options().write(true).open(file).unwrap().set_modified(old).unwrap();
@@ -2809,6 +2804,7 @@ mod environment_tests {
         let (swept, kept) = (!left.exists(), other.exists());
         std::fs::remove_file(&other).unwrap();
         assert!(swept && kept, "swept {swept}, kept {kept}");
+        assert_eq!(std::fs::remove_file(&in_shared_temp).is_ok(), cfg!(windows), "on Windows only the private folder is swept");
         assert_eq!(dir != std::env::temp_dir(), cfg!(windows), "{}", dir.display());
     }
 
