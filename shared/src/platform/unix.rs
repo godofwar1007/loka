@@ -26,8 +26,7 @@ pub fn check_home() -> std::io::Result<()> {
 pub const SHORT_SOCKET_PATHS: bool = true;
 pub const STRICT_ROOT_VERIFICATION: bool = false;
 pub const SUPPORTS_TERMINALS: bool = true;
-pub const SUPPORTS_SCRIPT_SCHEDULES: bool = true;
-pub const SUPPORTS_CONDITIONAL_SCHEDULES: bool = true;
+pub const SUPPORTS_SCHEDULES: bool = true;
 pub const SUPPORTS_CHAT_SHELL: bool = true;
 pub const SUPPORTS_COMMAND_LINE_REAP: bool = true;
 pub const SHELLS_OFF_TEXT: &str = "Terminals from other devices are off on this Mac. Turn them on in the Loka app on it, under Devices.";

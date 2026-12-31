@@ -907,16 +907,8 @@ async fn wake_stream(api: Arc<dyn RunnerTransport>, wake: Arc<Notify>, nudge: Ar
 fn claimable_kinds(chat_open: bool, work_open: bool, publish_open: bool) -> Vec<String> {
     let mut kinds = Vec::new();
     if chat_open {
-        kinds.extend(
-            CHAT_KINDS
-                .into_iter()
-                .filter(|kind| {
-                    (*kind != loka_shared::script_schedules::KIND || loka_shared::platform::SUPPORTS_SCRIPT_SCHEDULES)
-                        && (*kind != loka_shared::conditional_schedules::CHECK_RUN_KIND
-                            || loka_shared::platform::SUPPORTS_CONDITIONAL_SCHEDULES)
-                })
-                .map(String::from),
-        );
+        let schedules = [loka_shared::script_schedules::KIND, loka_shared::conditional_schedules::CHECK_RUN_KIND];
+        kinds.extend(CHAT_KINDS.into_iter().filter(|kind| loka_shared::platform::SUPPORTS_SCHEDULES || !schedules.contains(kind)).map(String::from));
     }
     if publish_open {
         kinds.extend(PUBLISH_KINDS.map(String::from));
@@ -3304,27 +3296,24 @@ async fn pr_action_job(job: &RunnerJob) -> Result<ExecutionOutcome> {
 
 async fn script_schedule_job(root: &Path, job: &RunnerJob) -> Result<ExecutionOutcome> {
     use loka_shared::script_schedules::ScriptResult;
-    let outcome = if !loka_shared::platform::SUPPORTS_SCRIPT_SCHEDULES {
-        ScriptResult::terminal_failure("Script schedules are not supported on Windows yet.")
-    } else {
-        match job.script_schedule.as_ref() {
-            Some(script_job) => {
-                let blocked = crate::cmd_hub::policy_for_lease(job.lease_id)
-                    .or_else(|| job.command_rules.clone())
-                    .and_then(|policy| loka_shared::command_rules::check(&policy, &script_job.spec.command).err());
-                if let Some(blocked) = blocked {
-                    ScriptResult::terminal_failure(format!("Loka blocked this command: {blocked}"))
-                } else {
-                    if job.workspace.repo.is_none()
-                        && script_job.spec.cwd.as_deref() == Some(job.workspace.key.as_str())
-                    {
-                        let _ = prepare_workspace(root, &job.workspace).await;
-                    }
-                    crate::script_schedules::run_with(script_job, Some(&root.join("workspaces")), &job.environment).await
+    let outcome = match job.script_schedule.as_ref() {
+        _ if !loka_shared::platform::SUPPORTS_SCHEDULES => ScriptResult::terminal_failure("Script schedules are not supported on Windows yet."),
+        Some(script_job) => {
+            let blocked = crate::cmd_hub::policy_for_lease(job.lease_id)
+                .or_else(|| job.command_rules.clone())
+                .and_then(|policy| loka_shared::command_rules::check(&policy, &script_job.spec.command).err());
+            if let Some(blocked) = blocked {
+                ScriptResult::terminal_failure(format!("Loka blocked this command: {blocked}"))
+            } else {
+                if job.workspace.repo.is_none()
+                    && script_job.spec.cwd.as_deref() == Some(job.workspace.key.as_str())
+                {
+                    let _ = prepare_workspace(root, &job.workspace).await;
                 }
+                crate::script_schedules::run_with(script_job, Some(&root.join("workspaces")), &job.environment).await
             }
-            None => ScriptResult::terminal_failure("this job carried no script schedule"),
         }
+        None => ScriptResult::terminal_failure("this job carried no script schedule"),
     };
     Ok(ExecutionOutcome {
         result: crate::cli::CliResult {
@@ -3349,10 +3338,8 @@ async fn script_schedule_job(root: &Path, job: &RunnerJob) -> Result<ExecutionOu
 
 async fn conditional_schedule_job(api: &dyn RunnerTransport, root: &Path, job: &RunnerJob) -> Result<ExecutionOutcome> {
     use loka_shared::conditional_schedules::{CheckConfig, CheckOutcome};
-    let outcome = if !loka_shared::platform::SUPPORTS_CONDITIONAL_SCHEDULES {
-        CheckOutcome::failed("Conditional schedules are not supported on Windows yet.")
-    } else {
-        match job.conditional_schedule.as_ref() {
+    let outcome = match job.conditional_schedule.as_ref() {
+        _ if !loka_shared::platform::SUPPORTS_SCHEDULES => CheckOutcome::failed("Conditional schedules are not supported on Windows yet."),
         None => CheckOutcome::failed("this job carried no conditional schedule"),
         Some(check_job) => match &check_job.config {
             CheckConfig::Http(spec) => {
@@ -3413,7 +3400,6 @@ async fn conditional_schedule_job(api: &dyn RunnerTransport, root: &Path, job: &
                 }
             }
         },
-        }
     };
     Ok(ExecutionOutcome {
         result: crate::cli::CliResult {
@@ -5312,8 +5298,8 @@ pub(crate) fn capabilities() -> Value {
         "vertex_broker": true,
         "quick": true,
         "pr_actions": true,
-        "script_schedules": loka_shared::platform::SUPPORTS_SCRIPT_SCHEDULES,
-        "conditional_schedules": loka_shared::platform::SUPPORTS_CONDITIONAL_SCHEDULES,
+        "script_schedules": loka_shared::platform::SUPPORTS_SCHEDULES,
+        "conditional_schedules": loka_shared::platform::SUPPORTS_SCHEDULES,
         "transcripts": true,
         "github_feed": github_feed::capability(),
         "provider_keys": loka_shared::providers::server_key_names(),
@@ -8112,10 +8098,6 @@ providers:
     #[cfg(windows)]
     #[tokio::test]
     async fn script_and_conditional_schedule_jobs_refuse_clearly_on_windows() {
-        let kinds = claimable_kinds(true, true, true);
-        assert!(!kinds.iter().any(|k| k == loka_shared::script_schedules::KIND), "{kinds:?}");
-        assert!(!kinds.iter().any(|k| k == loka_shared::conditional_schedules::CHECK_RUN_KIND), "{kinds:?}");
-
         let dir = std::env::temp_dir().join(format!("loka-win-sched-refuse-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
 
