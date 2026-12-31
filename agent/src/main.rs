@@ -164,7 +164,6 @@ async fn serve() -> anyhow::Result<()> {
     let sig_shutdown = shutdown.clone();
     let sig_notify = shutdown_notify.clone();
     tokio::spawn(async move {
-        #[cfg(unix)]
         let ctrl_c = tokio::signal::ctrl_c();
         #[cfg(unix)]
         {
@@ -178,9 +177,8 @@ async fn serve() -> anyhow::Result<()> {
         }
         #[cfg(not(unix))]
         {
-            let mut signals = loka_shared::platform::StopSignals::listen().expect("failed to register the stop handler");
-            let signal = signals.recv().await;
-            info!(signal, "Asked to stop");
+            ctrl_c.await.ok();
+            info!("Received SIGINT");
         }
         sig_shutdown.store(true, Ordering::SeqCst);
         sig_notify.notify_waiters();
