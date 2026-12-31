@@ -6,13 +6,6 @@ export type ChangelogEntry = {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
-    date: "2026-12-30",
-    title: "Windows Claude task errors",
-    items: [
-      "Claude tasks started in a new process on Windows now retain their original exit error when a helper keeps an output pipe open.",
-    ],
-  },
-  {
     date: "2026-12-23",
     title: "Allowed commands run again on Claude Code 2.1.355",
     items: [
