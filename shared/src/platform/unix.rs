@@ -244,6 +244,12 @@ pub fn lean_claude_deny_rule(working_dir: &Path) -> std::io::Result<Option<Strin
     Ok(working_dir.is_absolute().then(|| format!("Read(/{}/**)", working_dir.display())))
 }
 
+pub fn shell_command(script: &str) -> Option<tokio::process::Command> {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command.arg("-c").arg(script);
+    Some(command)
+}
+
 #[derive(Default)]
 pub struct GitBashWatcher;
 

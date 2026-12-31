@@ -215,6 +215,14 @@ pub(crate) fn spawn_in_job(cmd: &mut tokio::process::Command) -> std::io::Result
     runner.spawn_tokio_nested(quest_job.as_ref(), cmd)
 }
 
+pub(crate) fn spawn_hidden_in_job(
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<(tokio::process::Child, ProcessTreeGuard)> {
+    let quest = CURRENT_QUEST.try_with(|quest| *quest).ok().flatten();
+    let (runner, quest_job) = runner_and_quest_jobs(quest)?;
+    runner.spawn_hidden_tree_guard_tokio(quest_job.as_ref(), cmd)
+}
+
 pub(crate) fn spawn_runner_tree_guard(
     cmd: &mut tokio::process::Command,
 ) -> std::io::Result<(tokio::process::Child, ProcessTreeGuard)> {

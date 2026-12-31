@@ -3327,7 +3327,7 @@ async fn execute_job_inner(
         _ => (None, None, None, None),
     };
     let verify_result = match verify_command_for_job(job) {
-        Some(cmd) => Some(run_verify_command(job, &workspace, cmd, &secrets).await),
+        Some(cmd) => Some(run_verify_command(job, &workspace, cmd, VERIFY_COMMAND_TIMEOUT, &secrets).await),
         None => None,
     };
     Ok(ExecutionOutcome {
@@ -3840,6 +3840,7 @@ async fn run_verify_command(
     job: &RunnerJob,
     workspace: &Path,
     command: &str,
+    limit: Duration,
     secrets: &crate::cli::Redactor,
 ) -> loka_shared::runners::VerifyResult {
     if cli::Approval::parse(job.approval.as_deref()) == cli::Approval::ReadOnly {
@@ -3858,10 +3859,14 @@ async fn run_verify_command(
             };
         }
     }
-    let mut cmd = tokio::process::Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(command)
-        .current_dir(workspace)
+    let Some(mut cmd) = loka_shared::platform::shell_command(command) else {
+        return loka_shared::runners::VerifyResult {
+            passed: false,
+            exit_code: None,
+            output: "verify_command needs Git Bash, which was not found on this computer. Install Git for Windows, then run the quest again.".into(),
+        };
+    };
+    cmd.current_dir(workspace)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -3905,7 +3910,7 @@ async fn run_verify_command(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let (mut child, tree_guard) = match loka_shared::platform::process::ProcessTreeGuard::spawn_tokio(&mut cmd) {
+    let (mut child, tree_guard) = match crate::quest_storage::spawn_hidden_in_job(&mut cmd) {
         Ok(spawned) => spawned,
         Err(err) => {
             return loka_shared::runners::VerifyResult {
@@ -3929,7 +3934,7 @@ async fn run_verify_command(
             None => Vec::new(),
         }
     });
-    let wait_res = tokio::time::timeout(VERIFY_COMMAND_TIMEOUT, child.wait()).await;
+    let wait_res = tokio::time::timeout(limit, child.wait()).await;
     let (passed, exit_code, timed_out_msg) = match wait_res {
         Ok(Ok(status)) => (status.success(), status.code(), None),
         Ok(Err(err)) => (false, None, Some(format!("verify_command wait failed: {err}"))),
@@ -3940,7 +3945,7 @@ async fn run_verify_command(
             (
                 false,
                 None,
-                Some(format!("verify_command timed out after {}s", VERIFY_COMMAND_TIMEOUT.as_secs())),
+                Some(format!("verify_command timed out after {}s", limit.as_secs())),
             )
         }
     };
@@ -7735,7 +7740,7 @@ providers:
 
         let mut ro_job = quest_job("task");
         ro_job.approval = Some("read_only".into());
-        let ro_res = run_verify_command(&ro_job, &dir, "echo hi", &secrets).await;
+        let ro_res = run_verify_command(&ro_job, &dir, "echo hi", VERIFY_COMMAND_TIMEOUT, &secrets).await;
         assert!(!ro_res.passed);
         assert!(ro_res.output.contains("read-only"));
 
@@ -7744,10 +7749,83 @@ providers:
             deny: vec![vec!["rm".into()]],
             ..Default::default()
         });
-        let blocked_res = run_verify_command(&ruled_job, &dir, "rm -rf /tmp/nonexistent", &secrets).await;
+        let blocked_res = run_verify_command(&ruled_job, &dir, "rm -rf /tmp/nonexistent", VERIFY_COMMAND_TIMEOUT, &secrets).await;
         assert!(!blocked_res.passed);
         assert!(blocked_res.output.contains("blocked by command rules"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn verify_command_runs_in_the_quest_folder_and_reports_what_the_shell_said() {
+        let quest = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("loka verify {}", Uuid::new_v4().simple()));
+        let dir = root.join("tasks").join(quest.to_string()).join("world");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("here.txt"), "in the quest folder").unwrap();
+        let secrets = crate::cli::Redactor::new(Vec::<String>::new());
+        let mut job = quest_job("task");
+        job.environment.insert("CARGO_TARGET_DIR".into(), "the agent's own".into());
+        let run = |command: &'static str| run_verify_command(&job, &dir, command, VERIFY_COMMAND_TIMEOUT, &secrets);
+
+        let passed = run(r#"cat here.txt && printf '<%s>' "two  spaces" 'a\"b' "$(echo '*.txt')" "${CARGO_TARGET_DIR-no key}""#).await;
+        assert_eq!((passed.passed, passed.exit_code), (true, Some(0)), "{passed:?}");
+        assert_eq!(passed.output, r#"in the quest folder<two  spaces><a\"b><*.txt><no key>"#);
+
+        let without_a_space = run(r"printf${IFS}'<%s>'${IFS}'a\b*'").await;
+        assert_eq!((without_a_space.passed, without_a_space.output.as_str()), (true, r"<a\b*>"), "{without_a_space:?}");
+
+        let failed = run("echo out; echo wrong >&2; exit 3").await;
+        assert_eq!((failed.passed, failed.exit_code), (false, Some(3)), "{failed:?}");
+        assert_eq!(failed.output, "out\nwrong");
+
+        for broken in ["false", "a-program-nobody-has", "if then"] {
+            let result = run(broken).await;
+            assert!(!result.passed && result.exit_code.is_some_and(|code| code != 0), "{broken}: {result:?}");
+        }
+        let _ = std::fs::remove_dir_all(crate::cli::private_temp_root().join(crate::cli::quest_temp_name(quest)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_verify_command_over_its_time_limit_fails_and_everything_it_started_ends() {
+        let quest = Uuid::new_v4();
+        let dir = std::env::temp_dir().join(format!("loka-verify-limit-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secrets = crate::cli::Redactor::new(Vec::<String>::new());
+        let job = quest_job("task");
+        let own_pid = if cfg!(windows) { "cat /proc/$$/winpid" } else { "echo $$" };
+        let command = format!("sh -c '{own_pid} > child; sleep 60; true' & {own_pid} > shell; echo started; wait");
+        let limit = Duration::from_secs(10);
+        let pid = |name: &str| std::fs::read_to_string(dir.join(name)).ok().and_then(|text| text.trim().parse::<u32>().ok());
+        let watch = async {
+            let until = Instant::now() + limit;
+            loop {
+                if let (Some(shell), Some(child)) = (pid("shell"), pid("child")) {
+                    #[cfg(windows)]
+                    for pid in [shell, child] {
+                        assert!(crate::quest_storage::quest_job_contains_pid(quest, pid), "{pid} is outside the quest's job");
+                        assert!(crate::quest_storage::runner_job_contains_pid(pid), "{pid} is outside the runner's job");
+                    }
+                    return [shell, child];
+                }
+                assert!(Instant::now() < until, "the command never started");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let started = Instant::now();
+        let (result, pids) = crate::quest_storage::scope_job(Some(quest), async {
+            tokio::join!(run_verify_command(&job, &dir, &command, limit, &secrets), watch)
+        })
+        .await;
+        assert_eq!((result.passed, result.exit_code), (false, None), "{result:?}");
+        assert_eq!(result.output, "started\nverify_command timed out after 10s");
+        assert!(started.elapsed() < limit + Duration::from_secs(8), "{:?}", started.elapsed());
+        let until = Instant::now() + Duration::from_secs(5);
+        while pids.iter().any(|pid| loka_shared::platform::process::is_process_alive(*pid)) && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(pids.iter().all(|pid| !loka_shared::platform::process::is_process_alive(*pid)), "{pids:?} still run");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

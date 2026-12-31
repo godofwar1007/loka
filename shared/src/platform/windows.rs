@@ -1009,6 +1009,14 @@ fn find_git_bash() -> Option<PathBuf> {
     )
 }
 
+const GIT_BASH_RUN_SCRIPT: &str = r#"script=$LOKA_SCRIPT; unset LOKA_SCRIPT; eval -- "$script""#;
+
+pub fn shell_command(script: &str) -> Option<tokio::process::Command> {
+    let mut command = tokio::process::Command::new(find_git_bash()?);
+    command.args(["-c", GIT_BASH_RUN_SCRIPT]).env("LOKA_SCRIPT", script);
+    Some(command)
+}
+
 fn git_bash_work_dir() -> PathBuf {
     windows_system_dir()
         .and_then(|dir| dir.parent().map(Path::to_path_buf))

@@ -433,6 +433,14 @@ impl ProcessJob {
         ProcessTreeGuard::spawn_tokio(cmd)
     }
 
+    pub fn spawn_hidden_tree_guard_tokio(
+        &self,
+        _child_job: Option<&Self>,
+        cmd: &mut tokio::process::Command,
+    ) -> std::io::Result<(tokio::process::Child, ProcessTreeGuard)> {
+        ProcessTreeGuard::spawn_tokio(cmd)
+    }
+
     pub fn contains_pid(&self, _pid: u32) -> bool {
         false
     }

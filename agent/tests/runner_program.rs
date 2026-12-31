@@ -657,6 +657,60 @@ mod windows {
         }
     }
 
+    fn verify_results(runner: &Runner, api: &Api, id: uuid::Uuid, commands: &[&str]) -> Vec<Value> {
+        let leases: Vec<String> = commands
+            .iter()
+            .map(|command| {
+                let mut job = quest(id, None, "sleep_ms: 1\n");
+                job["verify_command"] = json!(command);
+                api.give(job)
+            })
+            .collect();
+        leases.iter().map(|lease| api.wait(lease, runner)["verify_result"].clone()).collect()
+    }
+
+    #[test]
+    fn a_verify_command_runs_in_git_bash_without_a_window_and_never_passes_without_it() {
+        assert!(bash().is_some(), "this test needs Git Bash");
+        let (api, place) = a_place_with_the_fake_cli();
+        let id = uuid::Uuid::new_v4();
+        let runner = cli_runner(&place, &api, id, &[]);
+        let script = place.0.join("window.ps1");
+        std::fs::write(
+            &script,
+            r#"$ErrorActionPreference = 'Stop'
+Add-Type -Namespace W -Name K -MemberDefinition '[DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow(); [DllImport("kernel32.dll")] public static extern uint GetConsoleProcessList(uint[] ids, uint size);'
+if ([W.K]::GetConsoleWindow() -ne [IntPtr]::Zero) { exit 7 }
+$ids = New-Object 'uint32[]' 256
+if ([W.K]::GetConsoleProcessList($ids, 256) -eq 0) { exit 8 }
+if ($ids -contains RUNNER) { exit 9 }
+'no window'
+"#
+            .replace("RUNNER", &runner.child.id().to_string()),
+        )
+        .unwrap();
+        let window = format!("powershell -NoProfile -ExecutionPolicy Bypass -File '{}'", script.display());
+        let results = verify_results(&runner, &api, id, &["uname -s | grep -E 'MINGW|MSYS'", "exit 4", &window]);
+        assert_eq!((&results[0]["passed"], &results[0]["exit_code"]), (&json!(true), &json!(0)), "{results:?}\n{}", runner.text());
+        assert_eq!((&results[1]["passed"], &results[1]["exit_code"]), (&json!(false), &json!(4)), "{results:?}");
+        assert!(results[2]["passed"] == true && results[2]["output"].as_str().is_some_and(|text| text.contains("no window")), "the command got a window or the console of the runner: {results:?}");
+        drop(runner);
+
+        let id = uuid::Uuid::new_v4();
+        let runner = place.runner_with(&api.address, id, |command| {
+            with_the_fake_cli(&place, command);
+            let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+            command
+                .env("PATH", std::env::join_paths([place.0.join("bin"), system]).unwrap())
+                .env("ProgramFiles", place.0.join("no programs"))
+                .env("ProgramW6432", place.0.join("no programs"))
+                .env_remove("CLAUDE_CODE_GIT_BASH_PATH");
+        });
+        let without = verify_results(&runner, &api, id, &["true"]).remove(0);
+        assert_eq!(without["passed"], false, "{without}");
+        assert!(without["output"].as_str().is_some_and(|text| text.contains("needs Git Bash")), "{without}\n{}", runner.text());
+    }
+
     #[test]
     fn leftovers_are_cleaned_up_when_the_runner_folder_is_written_in_another_case() {
         nothing_is_left_behind(|place| place.root().to_str().unwrap().to_uppercase().into());

@@ -59,6 +59,7 @@ pub use os::{
     raise_open_files,
     resident_bytes,
     same_env_name,
+    shell_command,
     shell_path,
     write_git_hook,
     write_private_file,

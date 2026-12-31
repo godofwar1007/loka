@@ -658,8 +658,9 @@ fn assign_jobs_and_resume(proc_handle: HANDLE, jobs: &[&JobHandle]) -> std::io::
 fn spawn_into_jobs(
     cmd: &mut tokio::process::Command,
     jobs: &[&JobHandle],
+    extra_flags: u32,
 ) -> std::io::Result<tokio::process::Child> {
-    let mut child = spawn_suspended(cmd)?;
+    let mut child = spawn_suspended(cmd, extra_flags)?;
     let proc_handle = child
         .raw_handle()
         .ok_or_else(|| std::io::Error::other("spawned child has no raw handle"))? as HANDLE;
@@ -706,8 +707,8 @@ impl ProcessJob {
         cmd: &mut tokio::process::Command,
     ) -> std::io::Result<tokio::process::Child> {
         match child_job {
-            Some(child) => spawn_into_jobs(cmd, &[&self.job, &child.job]),
-            None => spawn_into_jobs(cmd, &[&self.job]),
+            Some(child) => spawn_into_jobs(cmd, &[&self.job, &child.job], 0),
+            None => spawn_into_jobs(cmd, &[&self.job], 0),
         }
     }
 
@@ -716,7 +717,20 @@ impl ProcessJob {
         cmd: &mut tokio::process::Command,
     ) -> std::io::Result<(tokio::process::Child, ProcessTreeGuard)> {
         let guard_job = create_kill_on_close_job()?;
-        let child = spawn_into_jobs(cmd, &[&self.job, &guard_job])?;
+        let child = spawn_into_jobs(cmd, &[&self.job, &guard_job], 0)?;
+        Ok((child, ProcessTreeGuard { job: guard_job }))
+    }
+
+    pub fn spawn_hidden_tree_guard_tokio(
+        &self,
+        child_job: Option<&Self>,
+        cmd: &mut tokio::process::Command,
+    ) -> std::io::Result<(tokio::process::Child, ProcessTreeGuard)> {
+        let guard_job = create_kill_on_close_job()?;
+        let mut jobs: Vec<&JobHandle> = vec![&self.job];
+        jobs.extend(child_job.map(|child| &*child.job));
+        jobs.push(&guard_job);
+        let child = spawn_into_jobs(cmd, &jobs, CREATE_NO_WINDOW)?;
         Ok((child, ProcessTreeGuard { job: guard_job }))
     }
 
@@ -731,8 +745,8 @@ impl ProcessJob {
     }
 }
 
-fn spawn_suspended(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
-    cmd.creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP).spawn()
+fn spawn_suspended(cmd: &mut tokio::process::Command, extra_flags: u32) -> std::io::Result<tokio::process::Child> {
+    cmd.creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | extra_flags).spawn()
 }
 
 fn spawn_suspended_std_with_flags(
@@ -751,7 +765,7 @@ fn spawn_suspended_std(cmd: &mut std::process::Command) -> std::io::Result<std::
 
 impl ProcessTreeGuard {
     pub fn spawn_tokio(cmd: &mut tokio::process::Command) -> std::io::Result<(tokio::process::Child, Self)> {
-        let mut child = spawn_suspended(cmd)?;
+        let mut child = spawn_suspended(cmd, 0)?;
         let proc_handle = child
             .raw_handle()
             .ok_or_else(|| std::io::Error::other("spawned child has no raw handle"))? as HANDLE;
@@ -1328,7 +1342,7 @@ mod tests {
     async fn children_do_nothing_until_they_are_in_the_job() {
         let quick = || quiet("cmd.exe", &["/C", "exit", "7"]);
         let mut std_child = spawn_suspended_std(&mut quick()).unwrap();
-        let mut child = spawn_suspended(&mut quick().into()).unwrap();
+        let mut child = spawn_suspended(&mut quick().into(), 0).unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
         let waited = (child.try_wait().unwrap(), std_child.try_wait().unwrap());
         let _guards = (
@@ -1523,7 +1537,7 @@ mod tests {
         let marker = dir.join("ran.txt");
         let mut cmd: tokio::process::Command = quiet("cmd.exe", &["/d", "/c", &format!("echo ran > \"{}\"", marker.display())]).into();
         let bad = JobHandle(INVALID_HANDLE_VALUE);
-        let err = spawn_into_jobs(&mut cmd, &[&bad]).expect_err("invalid job must refuse start");
+        let err = spawn_into_jobs(&mut cmd, &[&bad], 0).expect_err("invalid job must refuse start");
         assert!(err.to_string().contains("Windows job"), "unexpected error: {err}");
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!marker.exists(), "suspended process ran despite failed job assignment");
