@@ -6,7 +6,11 @@ mod unix;
 mod windows;
 
 #[cfg(unix)]
-pub use unix::{
+use unix as os;
+#[cfg(windows)]
+use windows as os;
+
+pub use os::{
     CLAUDE_NOT_FOUND,
     CLAUDE_PREFLIGHT_HINT,
     CODEX_INTERRUPT_KEEP,
@@ -60,61 +64,7 @@ pub use unix::{
     write_private_file,
 };
 #[cfg(windows)]
-pub use windows::{StopSignals, is_same_file};
-#[cfg(windows)]
-pub use windows::{
-    CLAUDE_NOT_FOUND,
-    CLAUDE_PREFLIGHT_HINT,
-    CODEX_INTERRUPT_KEEP,
-    HOME_VAR,
-    HOST_ENV,
-    RESERVED_ENV,
-    SHELLS_OFF_TEXT,
-    SHORT_SOCKET_PATHS,
-    STRICT_ROOT_VERIFICATION,
-    SUPPORTS_CHAT_SHELL,
-    SUPPORTS_COMMAND_LINE_REAP,
-    SUPPORTS_CONDITIONAL_SCHEDULES,
-    SUPPORTS_SCRIPT_SCHEDULES,
-    SUPPORTS_TERMINALS,
-    GitBashWatcher,
-    account_shell,
-    check_home,
-    child_home,
-    claude_rule_path,
-    create_dir_with_private_acl,
-    disk_bytes,
-    disk_space,
-    env_name_starts_with,
-    exec,
-    git_credentials_dir,
-    hide_process_memory,
-    home_dir,
-    host_name,
-    is_own_folder,
-    is_private_owner_file,
-    is_real_dir,
-    is_same_folder,
-    lean_claude_allow_rule,
-    lean_claude_deny_rule,
-    login_shell,
-    normal_path,
-    no_git_hooks,
-    npm_script_in,
-    own_file_name,
-    open_files,
-    own_env,
-    path_aliases,
-    private_files_dir,
-    process_cpu_seconds,
-    program_in,
-    raise_open_files,
-    resident_bytes,
-    same_env_name,
-    shell_path,
-    write_git_hook,
-    write_private_file,
-};
+pub use windows::StopSignals;
 
 #[cfg(test)]
 mod tests {
@@ -821,9 +771,9 @@ mod tests {
         std::fs::write(&file, "text").unwrap();
         std::fs::hard_link(&file, &link).unwrap();
         std::fs::copy(&file, &copy).unwrap();
-        assert!(is_same_file(&file, &link).unwrap());
-        assert!(!is_same_file(&file, &copy).unwrap());
-        assert!(is_same_file(&file, &base.join("missing")).is_err());
+        assert!(windows::is_same_file(&file, &link).unwrap());
+        assert!(!windows::is_same_file(&file, &copy).unwrap());
+        assert!(windows::is_same_file(&file, &base.join("missing")).is_err());
         std::fs::remove_dir_all(&base).unwrap();
     }
 

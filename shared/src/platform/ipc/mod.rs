@@ -4,15 +4,11 @@ mod unix;
 mod windows;
 
 #[cfg(unix)]
-pub use unix::{
-    connect_within,
-    is_same_user,
-    IpcListener,
-    IpcStream,
-    SyncIpcStream,
-};
+use unix as os;
 #[cfg(windows)]
-pub use windows::{
+use windows as os;
+
+pub use os::{
     connect_within,
     is_same_user,
     IpcListener,

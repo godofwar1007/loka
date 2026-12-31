@@ -93,29 +93,13 @@ use unix::{identify_child, process_start as process_start_to_stop};
 #[cfg(windows)]
 use windows::{identify_child, process_start_to_stop};
 #[cfg(unix)]
-pub use unix::{
-    CLEANS_UP_WITHOUT_PROCESS_LIST,
-    ProcessJob,
-    ProcessTreeGuard,
-    is_console_interrupt_exit,
-    is_process_alive,
-    isolate_console_group,
-    list_commands,
-    list_commands_with_parent,
-    list_commands_with_parent_blocking,
-    mentions,
-    parent_pid_checked,
-    physical_memory_bytes,
-    port_listeners,
-    process_exe_checked,
-    process_parents,
-    process_start,
-    recent_descendants,
-    terminate_checked,
-    terminate_checked_blocking,
-};
+use unix as os;
 #[cfg(windows)]
-pub use windows::{
+use windows as os;
+
+#[cfg(windows)]
+pub use windows::process_trees;
+pub use os::{
     CLEANS_UP_WITHOUT_PROCESS_LIST,
     ProcessJob,
     ProcessTreeGuard,
@@ -132,7 +116,6 @@ pub use windows::{
     process_exe_checked,
     process_parents,
     process_start,
-    process_trees,
     recent_descendants,
     terminate_checked,
     terminate_checked_blocking,
