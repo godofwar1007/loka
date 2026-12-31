@@ -201,6 +201,10 @@ pub fn private_files_dir(shared: PathBuf) -> std::io::Result<PathBuf> {
     Ok(shared)
 }
 
+pub fn write_git_hook(_hook: &Path, _script: &str) -> Option<std::io::Result<()>> {
+    None
+}
+
 pub fn git_credentials_dir() -> std::io::Result<PathBuf> {
     Ok(PathBuf::from("/tmp"))
 }

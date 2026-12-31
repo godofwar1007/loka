@@ -56,6 +56,7 @@ pub use unix::{
     resident_bytes,
     same_env_name,
     shell_path,
+    write_git_hook,
     write_private_file,
 };
 #[cfg(windows)]
@@ -111,6 +112,7 @@ pub use windows::{
     resident_bytes,
     same_env_name,
     shell_path,
+    write_git_hook,
     write_private_file,
 };
 

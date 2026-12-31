@@ -270,13 +270,26 @@ pub async fn ensure_commit_hygiene(repo_path: &Path) -> Result<()> {
     )
     .await?;
     let hooks_dir = Path::new(common_dir.trim()).join("loka-hooks");
+    install_commit_msg_hook(&hooks_dir).await?;
+    run_git(
+        repo_path,
+        &["config", "core.hooksPath", &hooks_dir.to_string_lossy()],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn install_commit_msg_hook(hooks_dir: &Path) -> Result<()> {
+    if let Some(written) = loka_shared::platform::write_git_hook(&hooks_dir.join("commit-msg"), COMMIT_MSG_HOOK) {
+        return written.with_context(|| format!("failed to install the commit-msg hook in {}", hooks_dir.display()));
+    }
     let output = job_command("sh")
         .args([
             "-c",
             r#"mkdir -p "$1" && printf %s "$2" > "$1/.commit-msg.$$" && chmod 0755 "$1/.commit-msg.$$" && mv -f "$1/.commit-msg.$$" "$1/commit-msg""#,
             "sh",
         ])
-        .arg(&hooks_dir)
+        .arg(hooks_dir)
         .arg(COMMIT_MSG_HOOK)
         .output()
         .await?;
@@ -287,11 +300,6 @@ pub async fn ensure_commit_hygiene(repo_path: &Path) -> Result<()> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    run_git(
-        repo_path,
-        &["config", "core.hooksPath", &hooks_dir.to_string_lossy()],
-    )
-    .await?;
     Ok(())
 }
 
@@ -4106,6 +4114,76 @@ mod tests {
         let hooks_path = Command::new("git").current_dir(&repo.0).args(["config", "--get", "core.hooksPath"]).output().await?;
         let hooks_path = String::from_utf8_lossy(&hooks_path.stdout).trim().to_string();
         assert!(hooks_path.ends_with("loka-hooks"), "{hooks_path}");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_commit_hook_works_for_a_runner_that_finds_git_but_no_sh() -> Result<()> {
+        const NAME: &str = "git::workspace::tests::the_commit_hook_works_for_a_runner_that_finds_git_but_no_sh";
+        const REPO: &str = "TEST_COMMIT_HOOK_REPO";
+        const TRAILER: &str = "Co-Authored-By: Claude <noreply@anthropic.com>";
+        if let Some(repo) = std::env::var_os(REPO) {
+            let sh = Command::new("sh").args(["-c", "exit 0"]).status().await;
+            assert!(sh.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound), "sh is on the PATH, so this test proves nothing");
+            for _ in 0..2 {
+                ensure_commit_hygiene(Path::new(&repo)).await?;
+            }
+            return Ok(());
+        }
+
+        let place = TestRepo(temp_path("loka commit hook"));
+        let (repo, worktree, temp) = (place.0.join("my repo"), place.0.join("my worktree"), place.0.join("quest temp"));
+        std::fs::create_dir_all(&temp)?;
+        clone_template_dir(&template_repos().1, &repo).await?;
+        run_git(&repo, &["worktree", "add", "-b", "quest", &worktree.to_string_lossy()]).await?;
+
+        let exec_path = run_git_checked_output(&repo, &["--exec-path"]).await?;
+        let installed_git = Path::new(exec_path.trim())
+            .ancestors()
+            .find(|dir| dir.join(r"cmd\git.exe").is_file() && dir.join(r"bin\bash.exe").is_file())
+            .expect("Git for Windows");
+        let bash = installed_git.join(r"bin\bash.exe");
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let path = std::env::join_paths([&installed_git.join("cmd"), &system])?;
+        let message = format!("feat: subject\n\nWhy it changed.\n\n{TRAILER}");
+        let in_bash = format!("git commit --allow-empty -m \"$(cat <<'EOF'\n{message}\nEOF\n)\"");
+        let commit = |dir: &Path, by_bash: bool| {
+            let mut command = Command::new(if by_bash { bash.as_path() } else { Path::new("git") });
+            if by_bash {
+                command.args(["-c", &in_bash]);
+            } else {
+                command.args(["commit", "--allow-empty", "-m", &message]);
+            }
+            command.current_dir(dir).env("PATH", &path).envs(["TMPDIR", "TMP", "TEMP"].map(|name| (name, &temp)));
+            command
+        };
+        let last_message = |dir: PathBuf| async move { run_git_checked_output(&dir, &["log", "-1", "--format=%B"]).await };
+
+        let output = commit(&repo, true).output().await?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(last_message(repo.clone()).await?.contains(TRAILER), "without the hook the line stays");
+
+        let installed = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", NAME, "--nocapture"])
+            .env(REPO, &repo)
+            .env("PATH", &path)
+            .output()?;
+        assert!(installed.status.success(), "{}\n{}", String::from_utf8_lossy(&installed.stdout), String::from_utf8_lossy(&installed.stderr));
+        let hooks = repo.join(".git").join("loka-hooks");
+        assert_eq!(std::fs::read(hooks.join("commit-msg"))?, COMMIT_MSG_HOOK.as_bytes());
+        assert_eq!(std::fs::read_dir(&hooks)?.count(), 1, "no temporary file is left");
+
+        for dir in [&repo, &worktree] {
+            for by_bash in [true, false] {
+                let output = commit(dir, by_bash).output().await?;
+                let errors = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success(), "{errors}");
+                let kept = last_message(dir.clone()).await?;
+                assert_eq!(kept.trim(), "feat: subject\n\nWhy it changed.", "in {}, by bash: {by_bash}: {errors}", dir.display());
+            }
+        }
+        assert_eq!(std::fs::read_dir(&temp)?.count(), 0, "the hook cleans up its own file");
         Ok(())
     }
 

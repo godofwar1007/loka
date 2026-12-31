@@ -787,6 +787,10 @@ pub(super) fn no_git_hooks_in(temp: PathBuf) -> String {
     empty().ok().flatten().unwrap_or_else(|| NEVER_A_FOLDER.into())
 }
 
+pub fn write_git_hook(hook: &Path, script: &str) -> Option<std::io::Result<()>> {
+    Some(write_private_file(hook, script.as_bytes()))
+}
+
 pub fn git_credentials_dir() -> std::io::Result<PathBuf> {
     private_files_dir(std::env::temp_dir())
 }
