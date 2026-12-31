@@ -50,8 +50,6 @@ mod imp {
         let log_file = PathBuf::from(args.next().expect("log"));
         let err_file = PathBuf::from(args.next().expect("err"));
         let delay_ms: u64 = args.next().expect("delay_ms").to_str().unwrap().parse().unwrap();
-        let gap_ms: u64 = args.next().and_then(|value| value.to_str()?.parse().ok()).unwrap_or(40);
-        let exit_wait_ms: u64 = args.next().and_then(|value| value.to_str()?.parse().ok()).unwrap_or(30_000);
 
         let mut child = OwnedChild(
             Command::new(&runner_exe)
@@ -90,14 +88,14 @@ mod imp {
                     std::process::exit(7);
                 }
                 if index + 1 < events.len() {
-                    std::thread::sleep(Duration::from_millis(gap_ms));
+                    std::thread::sleep(Duration::from_millis(40));
                 }
             }
         }
-        match child.wait_bounded(Duration::from_millis(exit_wait_ms)) {
+        match child.wait_bounded(Duration::from_secs(30)) {
             Some(status) => std::process::exit(status.code().unwrap_or(1)),
             None => {
-                eprintln!("timed out waiting for child exit after {}ms", exit_wait_ms);
+                eprintln!("timed out waiting for the runner to end");
                 child.kill_and_reap();
                 std::process::exit(9);
             }

@@ -159,13 +159,6 @@ fn main() {
             emit(r#"{"type":"result","subtype":"success","is_error":false,"result":"after-interrupt","session_id":"ses_steer","num_turns":2}"#);
             for _ in lines {}
         }
-        "cancel" => {
-            for _ in lines {}
-        }
-        "exit_error" => {
-            eprintln!("controlled fake claude error");
-            std::process::exit(2);
-        }
         _ => {
             emit(r#"{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"ses_steer","num_turns":1}"#);
             for _ in lines {}

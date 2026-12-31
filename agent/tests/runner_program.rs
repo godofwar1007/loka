@@ -16,23 +16,6 @@ use std::time::{Duration, Instant};
 const PATIENCE: Duration = Duration::from_secs(60);
 static RUNNER_ACCESS: RwLock<()> = RwLock::new(());
 
-fn an_api_without_work() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            std::thread::spawn(move || {
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                let _ = stream.read(&mut [0; 16 * 1024]);
-                let body = r#"{"status":"online","retry":false}"#;
-                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-            });
-        }
-    });
-    address
-}
-
 struct Place(PathBuf, #[allow(dead_code)] Option<RwLockReadGuard<'static, ()>>);
 
 impl Place {
@@ -88,10 +71,6 @@ impl Place {
     }
 
     fn runner_with(&self, api: &str, id: uuid::Uuid, change: impl FnOnce(&mut Command)) -> Runner {
-        self.spawn_runner(api, id, change)
-    }
-
-    fn spawn_runner(&self, api: &str, id: uuid::Uuid, change: impl FnOnce(&mut Command)) -> Runner {
         let mut command = self.agent(&["runner"]);
         command
             .env("WORLD_RUNNER_URL", api)
@@ -162,6 +141,11 @@ impl Runner {
         }
     }
 
+    fn stops_cleanly(&mut self) {
+        assert_eq!(self.ask("stop").unwrap()["state"], "running");
+        assert!(self.ends().success(), "{}", self.text());
+    }
+
     fn kill_and_reap(&mut self) {
         self.child.kill().unwrap();
         #[cfg(unix)]
@@ -226,7 +210,7 @@ fn ask_worker(socket: &Path, op: &str) -> Option<Value> {
 
 #[test]
 fn a_running_worker_answers_status_and_ends_after_a_stop_or_a_drain() {
-    let api = an_api_without_work();
+    let api = Api::new().address;
     for op in ["stop", "drain"] {
         let place = Place::new();
         let mut runner = place.runner(&api);
@@ -242,7 +226,7 @@ fn a_running_worker_answers_status_and_ends_after_a_stop_or_a_drain() {
 
 #[test]
 fn a_killed_worker_counts_as_not_running_and_the_next_one_starts() {
-    let api = an_api_without_work();
+    let api = Api::new().address;
     let place = Place::new();
     let mut killed = place.runner(&api);
     killed.kill_and_reap();
@@ -256,7 +240,7 @@ fn a_killed_worker_counts_as_not_running_and_the_next_one_starts() {
 
 #[test]
 fn a_program_outside_every_run_gets_no_tools_from_a_real_runner() {
-    let api = an_api_without_work();
+    let api = Api::new().address;
     let place = Place::new();
     let runner = place.runner(&api);
     let socket = place.root().join("leases").join(format!("mcp-{}.sock", runner.child.id()));
@@ -386,6 +370,17 @@ impl Api {
     fn result_of(&self, lease: &str) -> Option<Value> {
         self.asked.finished.lock().unwrap().iter().find(|(finished, _)| finished == lease).map(|(_, result)| result.clone())
     }
+
+    fn give(&self, job: Value) -> String {
+        let lease = job["lease_id"].as_str().unwrap().to_string();
+        self.asked.jobs.lock().unwrap().push(job);
+        lease
+    }
+
+    fn wait(&self, lease: &str, runner: &Runner) -> Value {
+        assert!(wait_for(|| self.result_of(lease).is_some()), "the run did not end\n{}", runner.text());
+        self.result_of(lease).unwrap()
+    }
 }
 
 fn serve(mut stream: std::net::TcpStream, asked: &Asked) -> std::io::Result<()> {
@@ -442,6 +437,20 @@ fn bash() -> Option<PathBuf> {
     folder.ancestors().map(|above| above.join("bin").join("bash.exe")).find(|bash| bash.is_file() && bash.with_file_name("git.exe").is_file())
 }
 
+fn bash_and_node() -> Option<PathBuf> {
+    let bash = bash().filter(|_| Command::new("node").arg("--version").output().is_ok());
+    if bash.is_none() {
+        eprintln!("skipped: node or Git Bash is not installed");
+    }
+    bash
+}
+
+fn a_place_with_the_fake_cli() -> (Api, Place) {
+    let (api, place) = (Api::new(), Place::new());
+    fake_opencode(&place.0.join("bin"));
+    (api, place)
+}
+
 fn a_repo(place: &Place) -> PathBuf {
     let repo = place.0.join("repo");
     std::fs::create_dir(&repo).unwrap();
@@ -457,7 +466,7 @@ fn a_repo(place: &Place) -> PathBuf {
 
 fn with_the_fake_cli(place: &Place, command: &mut Command) {
     let paths = std::env::join_paths(std::iter::once(place.0.join("bin")).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
-    command.env("PATH", paths).env("WORLD_ENABLE_OPENCODE", "1").env("LOKA_PRIVATE_TEMP_ROOT", place.0.join("temp"));
+    command.env("PATH", paths).env("WORLD_ENABLE_OPENCODE", "1").env("LOKA_PRIVATE_TEMP_ROOT", place.0.join("temp")).env("WORLD_TASK_SANDBOX", "off");
 }
 
 fn quest(runner: uuid::Uuid, repo: Option<&str>, prompt: &str) -> Value {
@@ -473,12 +482,8 @@ fn quest(runner: uuid::Uuid, repo: Option<&str>, prompt: &str) -> Value {
 }
 
 fn nothing_is_left_behind(root: impl Fn(&Place) -> PathBuf) {
-    let Some(bash) = bash().filter(|_| Command::new("node").arg("--version").output().is_ok()) else {
-        eprintln!("skipped: node or Git Bash is not installed");
-        return;
-    };
-    let (api, place) = (Api::new(), Place::new());
-    fake_opencode(&place.0.join("bin"));
+    let Some(bash) = bash_and_node() else { return };
+    let (api, place) = a_place_with_the_fake_cli();
     let repo = a_repo(&place);
     let id = uuid::Uuid::new_v4();
     let server = "require('fs').writeFileSync('server.pid', String(process.pid)); setTimeout(() => {}, 120000)";
@@ -492,14 +497,12 @@ fn nothing_is_left_behind(root: impl Fn(&Place) -> PathBuf) {
         with_the_fake_cli(&place, command);
         command
             .env("WORLD_RUNNER_ROOT", root(&place))
-            .env("WORLD_RUNNER_REPOSITORIES", json!({ "test/world": repo }).to_string())
-            .env("WORLD_TASK_SANDBOX", "off");
+            .env("WORLD_RUNNER_REPOSITORIES", json!({ "test/world": repo }).to_string());
     });
     let mut left = Vec::new();
     for (quest, temp) in quests.iter().zip(&temps) {
         let lease = quest["lease_id"].as_str().unwrap();
-        assert!(wait_for(|| api.result_of(lease).is_some()), "{:?}\n{}", api.asked.finished.lock().unwrap(), runner.text());
-        let result = api.result_of(lease).unwrap();
+        let result = api.wait(lease, &runner);
         assert_eq!((result["output"].as_str(), result["exit_code"].as_i64()), (Some("the shell ended with 0"), Some(0)), "{result}\n{}", runner.text());
         let server: u32 = std::fs::read_to_string(temp.join("server.pid")).unwrap().parse().unwrap();
         left.push(Leftover(server));
@@ -552,8 +555,7 @@ fn runner_heartbeat_reports_honest_capabilities_and_terminal_demand() {
     let kinds: Vec<&str> = poll["kinds"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert_eq!(kinds.contains(&"script"), expected, "{poll}");
     assert_eq!(kinds.contains(&"check"), expected, "{poll}");
-    assert_eq!(runner.ask("stop").unwrap()["state"], "running");
-    assert!(runner.ends().success(), "{}", runner.text());
+    runner.stops_cleanly();
 }
 
 struct Leftover(u32);
@@ -581,44 +583,30 @@ mod windows {
             eprintln!("skipped: Git Bash is not installed");
             return;
         };
-        let (api, place) = (Api::new(), Place::new());
-        fake_opencode(&place.0.join("bin"));
+        let (api, place) = a_place_with_the_fake_cli();
         let id = uuid::Uuid::new_v4();
         let script = r#"cat /proc/$$/winpid > "{temp}/pid"; sleep 50; true"#;
         let job = quest(id, None, &format!("bash: {}\nscript: {script}\n", bash.display()));
-        let (lease, started) = (job["lease_id"].as_str().unwrap(), place.quest_temp(job["task_id"].as_str().unwrap()).join("pid"));
-        api.asked.jobs.lock().unwrap().push(job.clone());
-        let runner = place.runner_with(&api.address, id, |command| {
-            with_the_fake_cli(&place, command);
-            command.env("WORLD_TASK_SANDBOX", "off");
-        });
-        let shell = || std::fs::read_to_string(&started).ok()?.trim().parse::<u32>().ok();
-        assert!(wait_for(|| shell().is_some()), "{}", runner.text());
-        let shell = Leftover(shell().unwrap());
-        let shell_id = identify_processes([shell.0]);
+        let started = place.quest_temp(job["task_id"].as_str().unwrap()).join("pid");
+        let lease = api.give(job);
+        let runner = cli_runner(&place, &api, id, &[]);
+        let shell = wait_pid(&started, &runner);
         api.asked.new_rules.store(true, Ordering::SeqCst);
-        assert!(wait_for(|| api.result_of(lease).is_some()), "{}", runner.text());
-        let result = api.result_of(lease).unwrap();
+        let result = api.wait(&lease, &runner);
         assert!(result["error"].as_str().is_some_and(|error| error.contains("stopped when rules were added")), "{result}");
-        if shell.runs() {
-            let started_at = Instant::now();
-            while shell.runs() && started_at.elapsed() < Duration::from_secs(2) {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            let same_process = shell_id.first().is_some_and(|id| id.still_matches());
-            panic!(
-                "the shell of the stopped run still ran right after the report (lived_ms={}, still_running={}, same_process={same_process})\n{}",
-                started_at.elapsed().as_millis(),
-                shell.runs(),
-                runner.text()
-            );
-        }
+        assert!(!shell.runs(), "the shell of the stopped run still ran right after the report\n{}", runner.text());
+    }
+
+    fn cli_runner(place: &Place, api: &Api, id: uuid::Uuid, env: &[(&str, &str)]) -> Runner {
+        place.runner_with(&api.address, id, |command| {
+            with_the_fake_cli(place, command);
+            command.envs(env.iter().copied());
+        })
     }
 
     #[test]
     fn no_cli_works_without_a_sandbox_unless_the_owner_switched_it_off() {
-        let (api, place) = (Api::new(), Place::new());
-        fake_opencode(&place.0.join("bin"));
+        let (api, place) = a_place_with_the_fake_cli();
         for mode in [None, Some("auto"), Some("strict")] {
             let id = uuid::Uuid::new_v4();
             let mut jobs: Vec<Value> = ["claude", "codex", "cursor", "omp", "opencode"]
@@ -635,14 +623,14 @@ mod windows {
             api.asked.jobs.lock().unwrap().extend(jobs.clone());
             let runner = place.runner_with(&api.address, id, |command| {
                 with_the_fake_cli(&place, command);
-                if let Some(mode) = mode {
-                    command.env("WORLD_TASK_SANDBOX", mode);
-                }
+                match mode {
+                    Some(mode) => command.env("WORLD_TASK_SANDBOX", mode),
+                    None => command.env_remove("WORLD_TASK_SANDBOX"),
+                };
             });
             for job in &jobs {
                 let lease = job["lease_id"].as_str().unwrap();
-                assert!(wait_for(|| api.result_of(lease).is_some()), "{job}\n{}", runner.text());
-                let error = api.result_of(lease).unwrap()["error"].as_str().unwrap_or_default().to_string();
+                let error = api.wait(lease, &runner)["error"].as_str().unwrap_or_default().to_string();
                 let refused = error.contains("no sandbox on Windows") && error.contains("WORLD_TASK_SANDBOX=off");
                 assert_eq!(refused, job["lean"] == false, "{mode:?} {}: {error}", job["cli"]);
                 let folder = place.root().join("workspaces").join(job["workspace"]["key"].as_str().unwrap());
@@ -658,7 +646,7 @@ mod windows {
 
     #[test]
     fn only_this_user_and_the_system_may_open_the_folder_with_the_pipes() {
-        let api = an_api_without_work();
+        let api = Api::new().address;
         let place = Place::new();
         let _runner = place.runner(&api);
         for folder in ["leases", "workers"] {
@@ -674,22 +662,6 @@ mod windows {
     }
 
     #[test]
-    fn ctrl_break_stops_the_runner_the_way_a_stop_request_does() {
-        let api = an_api_without_work();
-        let place = Place::new();
-        let mut runner = place.runner(&api);
-        let script = format!(
-            "$kernel = Add-Type -PassThru -Name Kernel -Namespace Loka -MemberDefinition '[DllImport(\"kernel32.dll\", SetLastError = true)] public static extern bool GenerateConsoleCtrlEvent(uint kind, uint group);'; if (-not $kernel::GenerateConsoleCtrlEvent(1, {})) {{ exit 7 }}",
-            runner.child.id()
-        );
-        let sent = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().unwrap();
-        assert!(sent.status.success(), "{}", String::from_utf8_lossy(&sent.stderr));
-        assert!(runner.ends().success(), "{}", runner.text());
-        assert!(runner.text().contains("Ctrl+Break"), "{}", runner.text());
-        assert!(!runner.socket.exists());
-    }
-
-    #[test]
     fn nothing_starts_without_a_home_folder() {
         let place = Place::new();
         for args in [&["runner"][..], &["mcp"], &["mcp", "runner"], &["mcp-launch", "{}"]] {
@@ -700,66 +672,27 @@ mod windows {
         assert!(!place.root().exists());
     }
 
-    fn fake_ctrl_c_host(folder: &Path) -> PathBuf {
-        compile_test_program("ctrl_c_host.rs", &folder.join("ctrl_c_host.exe"))
+    fn ctrl_programs() -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("loka-ctrl-{}", uuid::Uuid::new_v4().simple()));
+        compile_test_program("ctrl_c_host.rs", &folder.join("ctrl_c_host.exe"));
+        fake_opencode(&folder);
+        folder
     }
 
     #[test]
     fn repeated_ctrl_c_and_ctrl_break_still_stop_cleanly_in_hidden_console() {
-        let bin_dir = std::env::temp_dir().join(format!("loka-ctrl-twice-bin-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
-        let host = fake_ctrl_c_host(&bin_dir);
-        fake_opencode(&bin_dir);
+        let programs = ctrl_programs();
         for events in ["0,0", "1,1", "0,0,0,0,0", "1,1,1,1,1", "0,1,0,1,0"] {
-            let (api, place) = (Api::new(), Place::new());
-            std::fs::create_dir_all(place.0.join("bin")).unwrap();
-            std::fs::copy(bin_dir.join("opencode.exe"), place.0.join("bin").join("opencode.exe")).unwrap();
-            let id = uuid::Uuid::new_v4();
-            let marker = place.0.join("pids");
-            let job = quest(id, None, &format!("hold_child: {}\n", marker.display()));
-            let lease = job["lease_id"].as_str().unwrap().to_string();
-            api.asked.jobs.lock().unwrap().push(job);
-            let log_file = place.0.join("log");
-            let err_file = place.0.join("errors");
-            let mut cmd = place.command(&host);
-            with_the_fake_cli(&place, &mut cmd);
-            cmd.args([
-                Path::new(env!("CARGO_BIN_EXE_loka-agent")).as_os_str(),
-                marker.as_os_str(),
-                std::ffi::OsStr::new(events),
-                log_file.as_os_str(),
-                err_file.as_os_str(),
-                std::ffi::OsStr::new("50"),
-                std::ffi::OsStr::new("40"),
-            ])
-            .env("WORLD_RUNNER_URL", &api.address)
-            .env("WORLD_RUNNER_ID", id.to_string())
-            .env("WORLD_RUNNER_TOKEN", "test-token")
-            .env("WORLD_RUNNER_ROOT", place.root())
-            .env("WORLD_TASK_SANDBOX", "off")
-            .env("WORLD_RUNNER_DRAIN_SECS", "1")
-            .stdin(Stdio::null());
-            let host_err = place.0.join("host_err");
-            let (status, host_stderr, _host_guard) = run_bounded_host(&mut cmd, &host_err, Duration::from_secs(90))
-                .unwrap_or_else(|msg| panic!("events={events} {msg}"));
-            let pids_text = std::fs::read_to_string(&marker).unwrap_or_default();
-            let spawned: Vec<Leftover> = pids_text.split_whitespace().filter_map(|p| p.parse::<u32>().ok()).map(Leftover).collect();
-            let logs = format!(
-                "{}\n{}\n{}",
-                std::fs::read_to_string(&log_file).unwrap_or_default(),
-                std::fs::read_to_string(&err_file).unwrap_or_default(),
-                host_stderr
-            );
-            assert!(status.success(), "events={events} status={status:?}\n{logs}");
+            let round = run_ctrl_event_round(&programs, events, "1", "50", "hold_child: {marker}\n");
+            let (result, logs) = (&round.result, &round.logs);
+            assert!(round.status.success(), "events={events} status={:?}\n{logs}", round.status);
             assert!(logs.contains("ignoring repeated stop signal"), "events={events} missing repeated signal log\n{logs}");
-            let result = api.result_of(&lease).unwrap_or_else(|| panic!("events={events} no completion reported\n{logs}"));
             assert_eq!(result["error"].as_str(), Some(loka_shared::runners::RUNNER_INTERRUPTED_ERROR), "events={events} result={result}\n{logs}");
             assert_eq!(result["retryable"].as_bool(), Some(true), "events={events} result={result}\n{logs}");
-            assert_eq!(spawned.len(), 2, "events={events} pids={pids_text:?}\n{logs}");
-            for child in &spawned {
-                assert!(!child.runs(), "events={events} leaked pid {}\n{logs}", child.0);
-            }
+            assert_eq!(round.programs.len(), 2, "events={events}\n{logs}");
+            assert!(!round.programs.iter().any(Leftover::runs), "events={events} left a program running\n{logs}");
         }
-        let _ = std::fs::remove_dir_all(&bin_dir);
+        let _ = std::fs::remove_dir_all(&programs);
     }
 
     fn running_commands() -> Vec<(u32, String)> {
@@ -858,8 +791,7 @@ mod windows {
             with_the_fake_cli(&place, command);
             command
                 .env("CLAUDE_CODE_GIT_BASH_PATH", &bash)
-                .env("WORLD_RUNNER_TOKEN", "secret-a2-token-value")
-                .env("WORLD_TASK_SANDBOX", "off");
+                .env("WORLD_RUNNER_TOKEN", "secret-a2-token-value");
         });
         let runner_pid = runner.child.id();
         let mut hold = (None, None);
@@ -874,11 +806,8 @@ mod windows {
         let (starter_pid, inner_pid) = (hold.0.unwrap(), hold.1.unwrap());
 
         let q1 = quest(id, None, &format!("bash: {}\nscript: cygpath -w /tmp > \"{{temp}}/seen_tmp\" && touch /tmp/loka-a2-1\n", bash.display()));
-        let q1_lease = q1["lease_id"].as_str().unwrap().to_string();
         let q1_temp = place.quest_temp(q1["task_id"].as_str().unwrap());
-        api.asked.jobs.lock().unwrap().push(q1);
-        assert!(wait_for(|| api.result_of(&q1_lease).is_some()), "{}", runner.text());
-        let r1 = api.result_of(&q1_lease).unwrap();
+        let r1 = api.wait(&api.give(q1), &runner);
         assert_eq!(r1["exit_code"].as_i64(), Some(0), "{r1}\n{}", runner.text());
         let seen1 = std::fs::read_to_string(q1_temp.join("seen_tmp")).unwrap();
         let seen1 = loka_shared::platform::normal_path(std::fs::canonicalize(seen1.trim()).unwrap());
@@ -900,19 +829,15 @@ mod windows {
         std::fs::remove_dir_all(&q1_temp).unwrap();
 
         let q2 = quest(id, None, &format!("bash: {}\nscript: cygpath -w /tmp > \"{{temp}}/seen_tmp\" && echo ok > /tmp/loka-a2-2 && cat /tmp/loka-a2-2 > \"{{temp}}/read_back\"\n", bash.display()));
-        let q2_lease = q2["lease_id"].as_str().unwrap().to_string();
         let q2_temp = place.quest_temp(q2["task_id"].as_str().unwrap());
-        api.asked.jobs.lock().unwrap().push(q2);
-        assert!(wait_for(|| api.result_of(&q2_lease).is_some()), "{}", runner.text());
-        let r2 = api.result_of(&q2_lease).unwrap();
+        let r2 = api.wait(&api.give(q2), &runner);
         assert_eq!(r2["exit_code"].as_i64(), Some(0), "{r2}\n{}", runner.text());
         let seen2 = std::fs::read_to_string(q2_temp.join("seen_tmp")).unwrap();
         let seen2 = loka_shared::platform::normal_path(std::fs::canonicalize(seen2.trim()).unwrap());
         assert_eq!(seen2, normal_temp, "quest 2 /tmp must still be runner temp after quest 1 temp removal");
         assert_eq!(std::fs::read_to_string(q2_temp.join("read_back")).unwrap().trim(), "ok");
 
-        assert_eq!(runner.ask("stop").unwrap()["state"], "running");
-        assert!(runner.ends().success(), "{}", runner.text());
+        runner.stops_cleanly();
         assert!(wait_for(|| !is_process_alive(starter_pid) && !is_process_alive(inner_pid)), "Git Bash survived clean runner stop");
 
         let mut killed = place.runner_with(&api.address, uuid::Uuid::new_v4(), |command| {
@@ -935,7 +860,7 @@ mod windows {
 
     #[test]
     fn runner_starts_with_a_warning_when_git_bash_is_missing() {
-        let api = an_api_without_work();
+        let api = Api::new().address;
         let place = Place::new();
         let empty = place.0.join("empty-programs");
         std::fs::create_dir_all(&empty).unwrap();
@@ -949,8 +874,7 @@ mod windows {
         assert_eq!(runner.ask("status").unwrap()["state"], "running");
         assert_eq!(git_bash_hold_pids(runner.child.id()), (None, None));
         assert!(runner.text().contains("Git Bash was not found"), "{}", runner.text());
-        assert_eq!(runner.ask("stop").unwrap()["state"], "running");
-        assert!(runner.ends().success(), "{}", runner.text());
+        runner.stops_cleanly();
     }
 
     fn assert_interrupted_completion(result: &Value, expected_session: &str, context: &str) {
@@ -968,31 +892,32 @@ mod windows {
         assert_eq!(cp.cli_session_id.as_deref(), Some(expected_session), "{context}: {cp:?}");
     }
 
-    fn run_ctrl_event_round(
-        host_bin: &Path,
-        fake_bin_dir: &Path,
-        event: u32,
-        drain_secs: &str,
-        delay_ms: &str,
-        prompt_body: &str,
-    ) -> (ExitStatus, Value, Option<u32>, String, ProcessTreeGuard) {
-        let (api, place) = (Api::new(), Place::new());
+    fn a_place_sharing(programs: &Path) -> (Api, Place) {
+        let place = Place::new();
         std::fs::create_dir_all(place.0.join("bin")).unwrap();
-        std::fs::copy(fake_bin_dir.join("opencode.exe"), place.0.join("bin").join("opencode.exe")).unwrap();
-        let marker = place.0.join("cli.pid");
+        std::fs::copy(programs.join("opencode.exe"), place.0.join("bin").join("opencode.exe")).unwrap();
+        (Api::new(), place)
+    }
+
+    struct CtrlRound {
+        status: ExitStatus,
+        result: Value,
+        programs: Vec<Leftover>,
+        logs: String,
+        _guard: ProcessTreeGuard,
+    }
+
+    fn run_ctrl_event_round(programs: &Path, events: &str, drain_secs: &str, delay_ms: &str, prompt: &str) -> CtrlRound {
+        let (api, place) = a_place_sharing(programs);
+        let (marker, log_file, err_file) = (place.0.join("pids"), place.0.join("log"), place.0.join("errors"));
         let id = uuid::Uuid::new_v4();
-        let prompt = format!("marker: {}\n{prompt_body}", marker.display());
-        let job = quest(id, None, &prompt);
-        let lease = job["lease_id"].as_str().unwrap().to_string();
-        api.asked.jobs.lock().unwrap().push(job);
-        let log_file = place.0.join("log");
-        let err_file = place.0.join("errors");
-        let mut command = place.command(host_bin);
+        let lease = api.give(quest(id, None, &prompt.replace("{marker}", marker.to_str().unwrap())));
+        let mut command = place.command(programs.join("ctrl_c_host.exe"));
         with_the_fake_cli(&place, &mut command);
         command
             .arg(env!("CARGO_BIN_EXE_loka-agent"))
             .arg(&marker)
-            .arg(event.to_string())
+            .arg(events)
             .arg(&log_file)
             .arg(&err_file)
             .arg(delay_ms)
@@ -1000,199 +925,112 @@ mod windows {
             .env("WORLD_RUNNER_ID", id.to_string())
             .env("WORLD_RUNNER_TOKEN", "test-token")
             .env("WORLD_RUNNER_ROOT", place.root())
-            .env("WORLD_RUNNER_DRAIN_SECS", drain_secs)
-            .env("WORLD_TASK_SANDBOX", "off")
-            .stdin(Stdio::null());
-        let host_err = place.0.join("host_err");
-        let (status, host_stderr, host_guard) = run_bounded_host(&mut command, &host_err, Duration::from_secs(90))
-            .unwrap_or_else(|msg| panic!("ctrl event {event}: {msg}"));
-        let logs = format!(
-            "{}\n{}\n{}",
-            std::fs::read_to_string(&log_file).unwrap_or_default(),
-            std::fs::read_to_string(&err_file).unwrap_or_default(),
-            host_stderr
-        );
-        assert!(wait_for(|| api.result_of(&lease).is_some()), "no completion after ctrl event {event} (host status={status:?}):\n{logs}");
-        let result = api.result_of(&lease).unwrap();
-        let cli_pid = std::fs::read_to_string(&marker).ok().and_then(|s| s.trim().parse::<u32>().ok());
-        (status, result, cli_pid, logs, host_guard)
+            .env("WORLD_RUNNER_DRAIN_SECS", drain_secs);
+        let (status, host_errors, _guard) = run_bounded_host(&mut command, &place.0.join("host_err"), Duration::from_secs(90));
+        let text = |file: &Path| std::fs::read_to_string(file).unwrap_or_default();
+        let logs = format!("{}\n{}\n{host_errors}", text(&log_file), text(&err_file));
+        assert!(wait_for(|| api.result_of(&lease).is_some()), "no completion after {events} (host status={status:?}):\n{logs}");
+        let programs = read_pids(&marker).into_iter().map(Leftover).collect();
+        CtrlRound { status, result: api.result_of(&lease).unwrap(), programs, logs, _guard }
     }
 
     #[test]
-    fn ctrl_c_mid_run_reports_interrupted_with_checkpoint_ten_times() {
-        let dir = std::env::temp_dir().join(format!("loka-ctrlc-host-{}", uuid::Uuid::new_v4().simple()));
-        let host = fake_ctrl_c_host(&dir);
-        fake_opencode(&dir);
-        for round in 0..10 {
-            let (status, result, cli_pid, logs, _host_guard) =
-                run_ctrl_event_round(&host, &dir, 0, "1", "150", "sleep_ms: 60000\nsession: ses_ctrl_c\n");
-            assert!(status.success(), "ctrl+c round {round} failed ({status:?}):\n{logs}");
-            assert_interrupted_completion(&result, "ses_ctrl_c", &format!("ctrl+c round {round}\n{logs}"));
-            let pid = cli_pid.expect("fake cli recorded pid");
-            assert!(wait_for(|| !is_process_alive(pid)), "ctrl+c round {round}: fake cli {pid} still alive");
+    fn ctrl_c_or_ctrl_break_mid_run_reports_interrupted_with_checkpoint_ten_times() {
+        let programs = ctrl_programs();
+        for (event, name) in [("0", "Ctrl+C"), ("1", "Ctrl+Break")] {
+            for round in 0..10 {
+                let context = format!("{name} round {round}");
+                let ended = run_ctrl_event_round(&programs, event, "1", "150", "marker: {marker}\nsleep_ms: 60000\nsession: ses_ctrl\n");
+                assert!(ended.status.success() && ended.logs.contains(name), "{context} ({:?}):\n{}", ended.status, ended.logs);
+                assert_interrupted_completion(&ended.result, "ses_ctrl", &format!("{context}\n{}", ended.logs));
+                assert_eq!(ended.programs.len(), 1, "{context}");
+                assert!(wait_for(|| !ended.programs[0].runs()), "{context}: the fake cli still runs");
+            }
         }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn ctrl_break_mid_run_reports_interrupted_with_checkpoint_ten_times() {
-        let dir = std::env::temp_dir().join(format!("loka-ctrlb-host-{}", uuid::Uuid::new_v4().simple()));
-        let host = fake_ctrl_c_host(&dir);
-        fake_opencode(&dir);
-        for round in 0..10 {
-            let (status, result, cli_pid, logs, _host_guard) =
-                run_ctrl_event_round(&host, &dir, 1, "1", "150", "sleep_ms: 60000\nsession: ses_ctrl_break\n");
-            assert!(status.success(), "ctrl+break round {round} failed ({status:?}):\n{logs}");
-            assert_interrupted_completion(&result, "ses_ctrl_break", &format!("ctrl+break round {round}\n{logs}"));
-            let pid = cli_pid.expect("fake cli recorded pid");
-            assert!(wait_for(|| !is_process_alive(pid)), "ctrl+break round {round}: fake cli {pid} still alive");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&programs);
     }
 
     #[test]
     fn control_pipe_stop_mid_run_reports_interrupted_with_checkpoint_twenty_times() {
-        let shared_bin = std::env::temp_dir().join(format!("loka-stop-bin-{}", uuid::Uuid::new_v4().simple()));
-        fake_opencode(&shared_bin);
+        let programs = ctrl_programs();
         for round in 0..20 {
-            let (api, place) = (Api::new(), Place::new());
-            std::fs::create_dir_all(place.0.join("bin")).unwrap();
-            std::fs::copy(shared_bin.join("opencode.exe"), place.0.join("bin").join("opencode.exe")).unwrap();
-            let repo = a_repo(&place);
-            let marker = place.0.join("cli.pid");
+            let (api, place) = a_place_sharing(&programs);
+            let repositories = json!({ "test/world": a_repo(&place) }).to_string();
             let id = uuid::Uuid::new_v4();
-            let prompt = format!("marker: {}\nsleep_ms: 60000\nsession: ses_stop\n", marker.display());
-            let job = quest(id, Some("test/world"), &prompt);
-            let lease = job["lease_id"].as_str().unwrap().to_string();
-            api.asked.jobs.lock().unwrap().push(job);
-            let mut runner = place.runner_with(&api.address, id, |command| {
-                with_the_fake_cli(&place, command);
-                command
-                    .env("WORLD_RUNNER_REPOSITORIES", json!({ "test/world": repo }).to_string())
-                    .env("WORLD_RUNNER_DRAIN_SECS", "0")
-                    .env("WORLD_TASK_SANDBOX", "off");
-            });
-            assert!(
-                wait_for(|| std::fs::read_to_string(&marker).is_ok_and(|s| !s.trim().is_empty())),
-                "stop round {round}: fake cli did not start:\n{}",
-                runner.text()
-            );
+            let marker = place.0.join("cli.pid");
+            let lease = api.give(quest(id, Some("test/world"), &format!("marker: {}\nsleep_ms: 60000\nsession: ses_stop\n", marker.display())));
+            let mut runner = cli_runner(&place, &api, id, &[("WORLD_RUNNER_REPOSITORIES", &repositories), ("WORLD_RUNNER_DRAIN_SECS", "0")]);
+            let cli = wait_pid(&marker, &runner);
             std::thread::sleep(Duration::from_millis(150));
-            let cli_pid: u32 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
-            assert_eq!(runner.ask("stop").unwrap()["state"], "running");
-            assert!(runner.ends().success(), "stop round {round}:\n{}", runner.text());
-            assert!(wait_for(|| api.result_of(&lease).is_some()), "stop round {round}:\n{}", runner.text());
-            let result = api.result_of(&lease).unwrap();
+            runner.stops_cleanly();
+            let result = api.wait(&lease, &runner);
             assert_interrupted_completion(&result, "ses_stop", &format!("stop round {round}\n{}", runner.text()));
-            assert!(wait_for(|| !is_process_alive(cli_pid)), "stop round {round}: fake cli {cli_pid} still alive");
+            assert!(wait_for(|| !cli.runs()), "stop round {round}: the fake cli still runs");
         }
-        let _ = std::fs::remove_dir_all(&shared_bin);
+        let _ = std::fs::remove_dir_all(&programs);
     }
 
     #[test]
     fn good_end_and_real_failure_during_shutdown_keep_their_own_outcome() {
-        let dir = std::env::temp_dir().join(format!("loka-shutdown-outcomes-{}", uuid::Uuid::new_v4().simple()));
-        let host = fake_ctrl_c_host(&dir);
-        fake_opencode(&dir);
-        for (event, session) in [(0, "ses_good"), (1, "ses_good_break")] {
-            let prompt = if event == 1 {
-                format!("sleep_ms: 600\nignore_ctrl: 1\nsession: {session}\noutput: finished cleanly\n")
-            } else {
-                format!("sleep_ms: 600\nsession: {session}\noutput: finished cleanly\n")
-            };
-            let (status, result, cli_pid, logs, host_guard) = run_ctrl_event_round(
-                &host,
-                &dir,
-                event,
-                "5",
-                "50",
-                &prompt,
-            );
-            assert!(status.success(), "good end during ctrl event {event} failed ({status:?}):\n{logs}");
-            assert_eq!(result["exit_code"].as_i64(), Some(0), "good end lost during ctrl event {event}: {result}\n{logs}");
-            assert!(result["error"].is_null(), "good end got error on event {event}: {result}\n{logs}");
-            assert_eq!(result["output"].as_str(), Some("finished cleanly"), "{result}\n{logs}");
-            if let Some(pid) = cli_pid {
-                assert!(wait_for(|| !is_process_alive(pid)), "good end fake cli {pid} still alive");
-            }
-            drop(host_guard);
+        let programs = ctrl_programs();
+        for (event, extra) in [("0", ""), ("1", "ignore_ctrl: 1\n")] {
+            let prompt = format!("marker: {{marker}}\nsleep_ms: 600\n{extra}session: ses_good\noutput: finished cleanly\n");
+            let round = run_ctrl_event_round(&programs, event, "5", "50", &prompt);
+            let (result, logs) = (&round.result, &round.logs);
+            assert!(round.status.success(), "ctrl event {event} ({:?}):\n{logs}", round.status);
+            assert_eq!((result["exit_code"].as_i64(), result["output"].as_str()), (Some(0), Some("finished cleanly")), "ctrl event {event}: {result}\n{logs}");
+            assert!(result["error"].is_null(), "ctrl event {event}: {result}\n{logs}");
+            assert!(wait_for(|| !round.programs.iter().any(Leftover::runs)), "ctrl event {event}: the fake cli still runs");
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&programs);
 
-        let (api, place) = (Api::new(), Place::new());
-        fake_opencode(&place.0.join("bin"));
-        let marker = place.0.join("cli.pid");
+        let (api, place) = a_place_with_the_fake_cli();
         let id = uuid::Uuid::new_v4();
-        let prompt = format!(
-            "marker: {}\nsleep_ms: 500\nsession: ses_real_err\nstderr: usage limit reached\nexit_code: 1\n",
-            marker.display()
-        );
-        let job = quest(id, None, &prompt);
-        let lease = job["lease_id"].as_str().unwrap().to_string();
-        api.asked.jobs.lock().unwrap().push(job);
-        let mut runner = place.runner_with(&api.address, id, |command| {
-            with_the_fake_cli(&place, command);
-            command
-                .env("WORLD_RUNNER_DRAIN_SECS", "5")
-                .env("WORLD_TASK_SANDBOX", "off");
-        });
-        assert!(
-            wait_for(|| std::fs::read_to_string(&marker).is_ok_and(|s| !s.trim().is_empty())),
-            "fake cli did not start:\n{}",
-            runner.text()
-        );
-        assert_eq!(runner.ask("stop").unwrap()["state"], "running");
-        assert!(runner.ends().success(), "{}", runner.text());
-        assert!(wait_for(|| api.result_of(&lease).is_some()), "{}", runner.text());
-        let result = api.result_of(&lease).unwrap();
-        let error = result["error"].as_str().unwrap_or_default();
-        assert!(error.contains("usage limit reached"), "real failure was overwritten: {result}");
-        assert_ne!(error, loka_shared::runners::RUNNER_INTERRUPTED_ERROR, "{result}");
-    }
-
-    fn quest_with(
-        runner: uuid::Uuid,
-        task_id: uuid::Uuid,
-        kind: &str,
-        repo: Option<&str>,
-        timeout_secs: u64,
-        prompt: &str,
-    ) -> Value {
-        let new = uuid::Uuid::new_v4;
-        json!({
-            "lease_id": new(), "run_id": new(), "session_id": new(), "agent_id": new(), "runner_id": runner, "task_id": task_id,
-            "kind": kind, "cli": "opencode", "model": "fake/model", "prompt": prompt, "system_prompt": null,
-            "workspace": { "key": format!("tasks/{task_id}/world"), "repo": repo, "branch": repo.map(|_| "loka/test"), "base_branch": repo.map(|_| "main"), "create": false },
-            "cli_session_id": null, "resume": false, "fork": false, "lean": false, "max_turns": 0, "timeout_secs": timeout_secs,
-            "effort": null, "fast": false, "mcp_token": "t", "publish": null, "omp_models": null,
-        })
+        let marker = place.0.join("cli.pid");
+        let lease = api.give(quest(id, None, &format!("marker: {}\nsleep_ms: 500\nsession: ses_real_err\nstderr: usage limit reached\nexit_code: 1\n", marker.display())));
+        let mut runner = cli_runner(&place, &api, id, &[("WORLD_RUNNER_DRAIN_SECS", "5")]);
+        wait_pid(&marker, &runner);
+        runner.stops_cleanly();
+        let result = api.wait(&lease, &runner);
+        assert!(result["error"].as_str().is_some_and(|error| error.contains("usage limit reached")), "real failure was overwritten: {result}");
     }
 
     fn chat_turn(runner: uuid::Uuid, prompt: &str) -> Value {
-        let new = uuid::Uuid::new_v4;
-        let agent = new();
-        json!({
-            "lease_id": new(), "run_id": new(), "session_id": new(), "agent_id": agent, "runner_id": runner, "task_id": null,
-            "kind": "turn", "cli": "opencode", "model": "fake/model", "prompt": prompt, "system_prompt": null,
-            "workspace": { "key": format!("agents/{agent}"), "repo": null, "branch": null, "base_branch": null, "create": false },
-            "cli_session_id": null, "resume": false, "fork": false, "lean": true, "max_turns": 0, "timeout_secs": 60,
-            "effort": null, "fast": false, "mcp_token": "t", "publish": null, "omp_models": null,
-        })
+        let mut job = quest(runner, None, prompt);
+        job["kind"] = json!("turn");
+        job["task_id"] = Value::Null;
+        job["lean"] = json!(true);
+        job["workspace"]["key"] = json!(format!("agents/{}", job["agent_id"].as_str().unwrap()));
+        job
     }
 
-    fn read_pid_file(path: &Path) -> Option<u32> {
-        std::fs::read_to_string(path).ok()?.trim().parse::<u32>().ok().filter(|&pid| pid > 0)
+    fn posix(path: &Path) -> String {
+        path.display().to_string().replace('\\', "/")
     }
 
-    fn wait_pid_with(path: &Path, context: impl FnOnce() -> String) -> Leftover {
-        if !wait_for(|| read_pid_file(path).is_some()) {
-            panic!("pid file {} never populated:\n{}", path.display(), context());
+    fn a_node_server(pid_file: &Path) -> String {
+        let pid_file = posix(pid_file);
+        format!(
+            r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{pid_file}" > server.js; node server.js "{{temp}}" </dev/null >/dev/null 2>&1 & while [ ! -s "{pid_file}" ]; do sleep 0.05; done"#
+        )
+    }
+
+    fn read_pids(path: &Path) -> Vec<u32> {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        text.split_whitespace().filter_map(|pid| pid.parse().ok()).filter(|&pid| pid > 0).collect()
+    }
+
+    fn wait_pids<const N: usize>(path: &Path, context: impl FnOnce() -> String) -> [Leftover; N] {
+        if !wait_for(|| read_pids(path).len() == N) {
+            panic!("{} never held {N} pids:\n{}", path.display(), context());
         }
-        Leftover(read_pid_file(path).unwrap())
+        let pids = read_pids(path);
+        std::array::from_fn(|at| Leftover(pids[at]))
     }
 
-    fn wait_pid(path: &Path, context: &str) -> Leftover {
-        wait_pid_with(path, || context.to_string())
+    fn wait_pid(path: &Path, runner: &Runner) -> Leftover {
+        let [pid] = wait_pids(path, || runner.text());
+        pid
     }
 
     fn process_handle_count(pid: u32) -> Option<u32> {
@@ -1212,440 +1050,150 @@ mod windows {
     }
 
     #[test]
-    fn quest_job_kills_node_server_in_quest_folder_with_and_without_repo() {
-        let Some(bash) = bash().filter(|_| Command::new("node").arg("--version").output().is_ok()) else {
-            eprintln!("skipped: node or Git Bash is not installed");
-            return;
-        };
-        let (api, place) = (Api::new(), Place::new());
-        fake_opencode(&place.0.join("bin"));
-        let repo = a_repo(&place);
-        let id = uuid::Uuid::new_v4();
-        let runner = place.runner_with(&api.address, id, |command| {
-            with_the_fake_cli(&place, command);
-            command
-                .env("WORLD_RUNNER_REPOSITORIES", json!({ "test/world": repo }).to_string())
-                .env("WORLD_TASK_SANDBOX", "off");
-        });
-        for (label, repo_name) in [("without-repo", None), ("with-repo", Some("test/world"))] {
-            let task_id = uuid::Uuid::new_v4();
-            let pid_file = place.0.join(format!("{label}.pid"));
-            let release = place.0.join(format!("{label}.go"));
-            let pid_posix = pid_file.display().to_string().replace('\\', "/");
-            let server_code = format!(
-                "require('fs').writeFileSync('{pid_posix}', String(process.pid)); setInterval(() => {{}}, 1000);"
-            );
-            let script = format!(
-                r#"printf '%s\n' "{server_code}" > server.js; node server.js </dev/null >/dev/null 2>&1 & while [ ! -s '{pid_posix}' ]; do sleep 0.05; done"#
-            );
-            let prompt = format!(
-                "bash: {}\nwait_file: {}\nscript: {script}\n",
-                bash.display(),
-                release.display()
-            );
-            let job = quest_with(id, task_id, "task", repo_name, 60, &prompt);
-            let lease = job["lease_id"].as_str().unwrap().to_string();
-            api.asked.jobs.lock().unwrap().push(job);
-            let server = wait_pid(&pid_file, &runner.text());
-            assert!(server.runs(), "{label}: server must be alive during quest");
-            std::fs::write(&release, "go").unwrap();
-            assert!(wait_for(|| api.result_of(&lease).is_some()), "{label}:\n{}", runner.text());
-            assert!(
-                wait_for(|| !server.runs()),
-                "{label}: node server.js {} survived quest end:\n{}",
-                server.0,
-                runner.text()
-            );
-        }
-    }
-
-    #[test]
     fn quest_job_kills_cmd_start_powershell_nohup_and_exited_middle_chain() {
-        let Some(bash) = bash().filter(|_| Command::new("node").arg("--version").output().is_ok()) else {
-            eprintln!("skipped: node or Git Bash is not installed");
-            return;
-        };
-        let (api, place) = (Api::new(), Place::new());
-        fake_opencode(&place.0.join("bin"));
+        let Some(bash) = bash_and_node() else { return };
+        let (api, place) = a_place_with_the_fake_cli();
         let id = uuid::Uuid::new_v4();
-        let task_id = uuid::Uuid::new_v4();
-        let release = place.0.join("patterns.go");
-        let pid_files: Vec<PathBuf> = (1..=4).map(|i| place.0.join(format!("p{i}.pid"))).collect();
-        let pid_posix: Vec<String> = pid_files.iter().map(|p| p.display().to_string().replace('\\', "/")).collect();
+        let release = place.0.join("go");
         let script = format!(
             concat!(
-                r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{p1}" > s1.js; "#,
-                r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{p2}" > s2.js; "#,
-                r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{p3}" > s3.js; "#,
-                r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{p4}" > s4.js; "#,
+                r#"for i in 1 2 3 4; do printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{folder}/p$i.pid" > s$i.js; done; "#,
                 r#"MSYS_NO_PATHCONV=1 cmd.exe /d /c "start /B node s1.js" </dev/null >/dev/null 2>&1; "#,
                 r#"powershell.exe -NoProfile -Command "Start-Process -WindowStyle Hidden node -ArgumentList 's2.js'" </dev/null >/dev/null 2>&1; "#,
                 r#"nohup node s3.js </dev/null >/dev/null 2>&1 & "#,
                 r#"node -e "require('child_process').spawn(process.execPath, ['s4.js'], {{detached: true, stdio: 'ignore'}}).unref()" </dev/null >/dev/null 2>&1; "#,
-                r#"for f in "{p1}" "{p2}" "{p3}" "{p4}"; do while [ ! -s "$f" ]; do sleep 0.05; done; done"#
+                r#"for i in 1 2 3 4; do while [ ! -s "{folder}/p$i.pid" ]; do sleep 0.05; done; done"#
             ),
-            p1 = pid_posix[0],
-            p2 = pid_posix[1],
-            p3 = pid_posix[2],
-            p4 = pid_posix[3],
+            folder = posix(&place.0),
         );
-        let prompt = format!(
-            "bash: {}\nwait_file: {}\nscript: {script}\n",
-            bash.display(),
-            release.display()
-        );
-        let job = quest_with(id, task_id, "task", None, 60, &prompt);
-        let lease = job["lease_id"].as_str().unwrap().to_string();
-        api.asked.jobs.lock().unwrap().push(job);
-        let runner = place.runner_with(&api.address, id, |command| {
-            with_the_fake_cli(&place, command);
-            command.env("WORLD_TASK_SANDBOX", "off");
-        });
-        let servers: Vec<Leftover> = pid_files.iter().map(|p| wait_pid(p, &runner.text())).collect();
-        for (i, server) in servers.iter().enumerate() {
-            assert!(server.runs(), "pattern {} pid {} not alive during quest", i + 1, server.0);
-        }
+        let lease = api.give(quest(id, None, &format!("bash: {}\nwait_file: {}\nscript: {script}\n", bash.display(), release.display())));
+        let runner = cli_runner(&place, &api, id, &[]);
+        let servers: Vec<Leftover> = (1..=4).map(|i| wait_pid(&place.0.join(format!("p{i}.pid")), &runner)).collect();
+        assert!(servers.iter().all(Leftover::runs), "every server runs during the quest");
         std::fs::write(&release, "go").unwrap();
-        assert!(wait_for(|| api.result_of(&lease).is_some()), "{}", runner.text());
+        api.wait(&lease, &runner);
         for (i, server) in servers.iter().enumerate() {
-            assert!(
-                wait_for(|| !server.runs()),
-                "pattern {} pid {} survived quest end:\n{}",
-                i + 1,
-                server.0,
-                runner.text()
-            );
+            assert!(wait_for(|| !server.runs()), "pattern {} survived the end of the quest:\n{}", i + 1, runner.text());
         }
     }
 
     #[test]
     fn two_runs_of_one_quest_keep_server_alive_until_last_run_ends() {
-        let Some(bash) = bash().filter(|_| Command::new("node").arg("--version").output().is_ok()) else {
-            eprintln!("skipped: node or Git Bash is not installed");
-            return;
-        };
-        let (api, place) = (Api::new(), Place::new());
-        fake_opencode(&place.0.join("bin"));
+        let Some(bash) = bash_and_node() else { return };
+        let (api, place) = a_place_with_the_fake_cli();
         let id = uuid::Uuid::new_v4();
-        let task_id = uuid::Uuid::new_v4();
-        let server_pid_file = place.0.join("shared_server.pid");
-        let shell1_done = place.0.join("shell1.done");
-        let cli1_pid_file = place.0.join("cli1.pid");
-        let cli2_pid_file = place.0.join("cli2.pid");
-        let never_release = place.0.join("never.go");
-        let release2 = place.0.join("run2.go");
-        let server_posix = server_pid_file.display().to_string().replace('\\', "/");
-        let script1 = format!(
-            r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{server_posix}" > server.js; node server.js </dev/null >/dev/null 2>&1 & while [ ! -s "{server_posix}" ]; do sleep 0.05; done"#
-        );
-        let prompt1 = format!(
-            "bash: {}\nmarker: {}\nafter_shell: {}\nwait_file: {}\nscript: {script1}\n",
-            bash.display(),
-            cli1_pid_file.display(),
-            shell1_done.display(),
-            never_release.display()
-        );
-        let prompt2 = format!(
-            "bash: {}\nmarker: {}\nwait_file: {}\nscript: true\n",
-            bash.display(),
-            cli2_pid_file.display(),
-            release2.display()
-        );
-        let run1 = quest_with(id, task_id, "task", None, 60, &prompt1);
-        let run2 = quest_with(id, task_id, "review", None, 60, &prompt2);
-        let lease1 = run1["lease_id"].as_str().unwrap().to_string();
-        let lease2 = run2["lease_id"].as_str().unwrap().to_string();
-        api.asked.jobs.lock().unwrap().extend([run1, run2]);
-        let runner = place.runner_with(&api.address, id, |command| {
-            with_the_fake_cli(&place, command);
-            command
-                .env("WORLD_RUN_CONCURRENCY", "4")
-                .env("WORLD_TASK_SANDBOX", "off");
-        });
-        let diag = || {
+        let file = |name: &str| place.0.join(name);
+        let prompt = |run: &str, script: &str| {
             format!(
-                "lease1={:?}\nlease2={:?}\n{}",
-                api.result_of(&lease1),
-                api.result_of(&lease2),
-                runner.text()
+                "bash: {}\nmarker: {}\nafter_shell: {}\nwait_file: {}\nscript: {script}\n",
+                bash.display(),
+                file(&format!("{run}.pid")).display(),
+                file(&format!("{run}.done")).display(),
+                file(&format!("{run}.go")).display()
             )
         };
-        let server = wait_pid_with(&server_pid_file, diag);
-        let cli1 = wait_pid_with(&cli1_pid_file, diag);
-        let cli2 = wait_pid_with(&cli2_pid_file, diag);
-        assert!(wait_for(|| shell1_done.exists()), "run 1 shell did not exit:\n{}", runner.text());
-        assert!(api.result_of(&lease1).is_none(), "run 1 ended before cancellation:\n{}", runner.text());
-        assert!(api.result_of(&lease2).is_none(), "run 2 ended before release:\n{}", runner.text());
+        let run1 = quest(id, None, &prompt("run1", &a_node_server(&file("server.pid"))));
+        let mut run2 = quest(id, None, &prompt("run2", "true"));
+        (run2["task_id"], run2["workspace"], run2["kind"]) = (run1["task_id"].clone(), run1["workspace"].clone(), json!("review"));
+        let (lease1, lease2) = (api.give(run1), api.give(run2));
+        let runner = cli_runner(&place, &api, id, &[("WORLD_RUN_CONCURRENCY", "4")]);
+        let [server, cli1, cli2] = ["server.pid", "run1.pid", "run2.pid"].map(|name| wait_pid(&file(name), &runner));
+        assert!(wait_for(|| file("run1.done").exists()), "run 1 shell did not exit:\n{}", runner.text());
+        assert!(api.result_of(&lease1).is_none() && api.result_of(&lease2).is_none(), "a run ended too early:\n{}", runner.text());
         *api.asked.cancel_lease.lock().unwrap() = Some(lease1.clone());
-        assert!(wait_for(|| api.result_of(&lease1).is_some()), "run 1 did not stop after cancel:\n{}", runner.text());
-        let r1 = api.result_of(&lease1).unwrap();
-        assert_eq!(
-            r1["error"].as_str(),
-            Some("runner lease was cancelled or revoked"),
-            "run 1 did not end from cancellation: {r1}\n{}",
-            runner.text()
-        );
-        assert_eq!(r1["exit_code"].as_i64(), Some(1), "cancelled run 1 exit code: {r1}\n{}", runner.text());
-        assert!(wait_for(|| !cli1.runs()), "stopped run 1 cli {} still alive", cli1.0);
+        let first = api.wait(&lease1, &runner);
+        assert_eq!((first["error"].as_str(), first["exit_code"].as_i64()), (Some("runner lease was cancelled or revoked"), Some(1)), "{first}\n{}", runner.text());
+        assert!(wait_for(|| !cli1.runs()), "the stopped run still runs");
         std::thread::sleep(Duration::from_millis(300));
         assert!(api.result_of(&lease2).is_none(), "run 2 ended when run 1 was cancelled:\n{}", runner.text());
-        assert!(cli2.runs(), "run 2 cli {} died when run 1 stopped", cli2.0);
-        assert!(server.runs(), "quest server {} died while run 2 was still active", server.0);
-        std::fs::write(&release2, "go").unwrap();
-        assert!(wait_for(|| api.result_of(&lease2).is_some()), "run 2 did not finish:\n{}", runner.text());
-        let r2 = api.result_of(&lease2).unwrap();
-        assert_eq!(r2["exit_code"].as_i64(), Some(0), "run 2 did not finish cleanly: {r2}\n{}", runner.text());
-        assert!(r2["error"].is_null(), "run 2 reported an error: {r2}\n{}", runner.text());
-        assert!(wait_for(|| !server.runs()), "quest server {} survived after last run ended:\n{}", server.0, runner.text());
+        assert!(cli2.runs() && server.runs(), "run 2 or the server died with run 1");
+        std::fs::write(file("run2.go"), "go").unwrap();
+        let second = api.wait(&lease2, &runner);
+        assert!(second["exit_code"] == 0 && second["error"].is_null(), "{second}\n{}", runner.text());
+        assert!(wait_for(|| !server.runs()), "the server survived the last run:\n{}", runner.text());
     }
 
     #[test]
     fn timed_out_quest_run_stops_cli_and_reports_timeout() {
-        let (api, place) = (Api::new(), Place::new());
-        fake_opencode(&place.0.join("bin"));
+        let (api, place) = a_place_with_the_fake_cli();
         let id = uuid::Uuid::new_v4();
-        let task_id = uuid::Uuid::new_v4();
-        let cli_pid_file = place.0.join("timeout_cli.pid");
-        let prompt = format!("sleep_ms: 90000\nmarker: {}\n", cli_pid_file.display());
-        let run = quest_with(id, task_id, "task", None, 120, &prompt);
-        let lease = run["lease_id"].as_str().unwrap().to_string();
-        api.asked.jobs.lock().unwrap().push(run);
-        let runner = place.runner_with(&api.address, id, |command| {
-            with_the_fake_cli(&place, command);
-            command.env("WORLD_TASK_SANDBOX", "off");
-        });
-        let cli = wait_pid_with(&cli_pid_file, || {
-            format!("result={:?}\n{}", api.result_of(&lease), runner.text())
-        });
-        assert!(cli.runs(), "timeout cli {} exited before timeout override", cli.0);
-        assert!(
-            api.result_of(&lease).is_none(),
-            "run finished before timeout override: {:?}\n{}",
-            api.result_of(&lease),
-            runner.text()
-        );
+        let marker = place.0.join("cli.pid");
+        let mut run = quest(id, None, &format!("sleep_ms: 90000\nmarker: {}\n", marker.display()));
+        run["timeout_secs"] = json!(120);
+        let lease = api.give(run);
+        let runner = cli_runner(&place, &api, id, &[]);
+        let cli = wait_pid(&marker, &runner);
+        assert!(cli.runs() && api.result_of(&lease).is_none(), "the run ended before its time limit changed:\n{}", runner.text());
         *api.asked.timeout_override.lock().unwrap() = Some((lease.clone(), 1));
-        assert!(
-            wait_for(|| api.result_of(&lease).is_some()),
-            "run did not time out (timeout_delivered={}):\n{}",
-            api.asked.timeout_delivered.load(Ordering::SeqCst),
-            runner.text()
-        );
-        assert!(
-            api.asked.timeout_delivered.load(Ordering::SeqCst),
-            "shortened timeout heartbeat was never delivered:\n{}",
-            runner.text()
-        );
-        let result = api.result_of(&lease).unwrap();
-        assert_eq!(
-            result["error"].as_str(),
-            Some("runner job timed out"),
-            "run did not report timeout: {result}\n{}",
-            runner.text()
-        );
-        assert_eq!(result["exit_code"].as_i64(), Some(1), "timed-out run exit code: {result}\n{}", runner.text());
-        assert!(wait_for(|| !cli.runs()), "timed-out cli {} still alive", cli.0);
+        let result = api.wait(&lease, &runner);
+        assert!(api.asked.timeout_delivered.load(Ordering::SeqCst), "the shorter limit never arrived:\n{}", runner.text());
+        assert_eq!((result["error"].as_str(), result["exit_code"].as_i64()), (Some("runner job timed out"), Some(1)), "{result}\n{}", runner.text());
+        assert!(wait_for(|| !cli.runs()), "the timed out cli still runs");
     }
 
     #[test]
     fn two_concurrent_quests_do_not_affect_each_other() {
-        let Some(bash) = bash().filter(|_| Command::new("node").arg("--version").output().is_ok()) else {
-            eprintln!("skipped: node or Git Bash is not installed");
-            return;
-        };
-        let (api, place) = (Api::new(), Place::new());
-        fake_opencode(&place.0.join("bin"));
+        let Some(bash) = bash_and_node() else { return };
+        let (api, place) = a_place_with_the_fake_cli();
         let id = uuid::Uuid::new_v4();
-        let (q1, q2) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-        let (p1, p2) = (place.0.join("q1.pid"), place.0.join("q2.pid"));
-        let (go1, go2) = (place.0.join("q1.go"), place.0.join("q2.go"));
-        let make_prompt = |pid_file: &Path, release: &Path| {
-            let posix = pid_file.display().to_string().replace('\\', "/");
-            let script = format!(
-                r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{posix}" > server.js; node server.js </dev/null >/dev/null 2>&1 & while [ ! -s "{posix}" ]; do sleep 0.05; done"#
-            );
-            format!("bash: {}\nwait_file: {}\nscript: {script}\n", bash.display(), release.display())
-        };
-        let job1 = quest_with(id, q1, "task", None, 60, &make_prompt(&p1, &go1));
-        let job2 = quest_with(id, q2, "task", None, 60, &make_prompt(&p2, &go2));
-        let lease1 = job1["lease_id"].as_str().unwrap().to_string();
-        let lease2 = job2["lease_id"].as_str().unwrap().to_string();
-        api.asked.jobs.lock().unwrap().extend([job1, job2]);
-        let runner = place.runner_with(&api.address, id, |command| {
-            with_the_fake_cli(&place, command);
-            command
-                .env("WORLD_RUN_CONCURRENCY", "4")
-                .env("WORLD_TASK_SANDBOX", "off");
+        let file = |name: String| place.0.join(name);
+        let leases = ["q1", "q2"].map(|name| {
+            let server = a_node_server(&file(format!("{name}.pid")));
+            api.give(quest(id, None, &format!("bash: {}\nwait_file: {}\nscript: {server}\n", bash.display(), file(format!("{name}.go")).display())))
         });
-        let s1 = wait_pid(&p1, &runner.text());
-        let s2 = wait_pid(&p2, &runner.text());
-        assert!(s1.runs() && s2.runs());
-        std::fs::write(&go1, "go").unwrap();
-        assert!(wait_for(|| api.result_of(&lease1).is_some()), "{}", runner.text());
-        assert!(wait_for(|| !s1.runs()), "quest 1 server {} survived", s1.0);
+        let runner = cli_runner(&place, &api, id, &[("WORLD_RUN_CONCURRENCY", "4")]);
+        let [first, second] = ["q1", "q2"].map(|name| wait_pid(&file(format!("{name}.pid")), &runner));
+        assert!(first.runs() && second.runs());
+        std::fs::write(file("q1.go".into()), "go").unwrap();
+        api.wait(&leases[0], &runner);
+        assert!(wait_for(|| !first.runs()), "the server of quest 1 survived");
         std::thread::sleep(Duration::from_millis(300));
-        assert!(s2.runs(), "quest 2 server {} was killed by quest 1 ending", s2.0);
-        std::fs::write(&go2, "go").unwrap();
-        assert!(wait_for(|| api.result_of(&lease2).is_some()), "{}", runner.text());
-        assert!(wait_for(|| !s2.runs()), "quest 2 server {} survived", s2.0);
+        assert!(second.runs(), "the end of quest 1 killed the server of quest 2");
+        std::fs::write(file("q2.go".into()), "go").unwrap();
+        api.wait(&leases[1], &runner);
+        assert!(wait_for(|| !second.runs()), "the server of quest 2 survived");
     }
 
     #[test]
     fn hard_killed_runner_leaves_no_quest_or_chat_processes_after_five_seconds() {
-        let Some(bash) = bash().filter(|_| Command::new("node").arg("--version").output().is_ok()) else {
-            eprintln!("skipped: node or Git Bash is not installed");
-            return;
-        };
-        let (api, place) = (Api::new(), Place::new());
-        fake_opencode(&place.0.join("bin"));
+        let Some(bash) = bash_and_node() else { return };
+        let (api, place) = a_place_with_the_fake_cli();
         let id = uuid::Uuid::new_v4();
-        let q_cli = place.0.join("q_cli.pid");
-        let q_srv = place.0.join("q_srv.pid");
-        let c_cli = place.0.join("c_cli.pid");
-        let c_srv = place.0.join("c_srv.pid");
-        let never = place.0.join("never.go");
-        let make_prompt = |cli_marker: &Path, srv_marker: &Path| {
-            let posix = srv_marker.display().to_string().replace('\\', "/");
-            let script = format!(
-                r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{posix}" > server.js; node server.js </dev/null >/dev/null 2>&1 & while [ ! -s "{posix}" ]; do sleep 0.05; done"#
-            );
-            format!(
-                "bash: {}\nmarker: {}\nwait_file: {}\nscript: {script}\n",
-                bash.display(),
-                cli_marker.display(),
-                never.display()
-            )
+        let file = |name: String| place.0.join(name);
+        let prompt = |name: &str| {
+            let (cli, server) = (file(format!("{name}_cli.pid")), a_node_server(&file(format!("{name}_server.pid"))));
+            format!("bash: {}\nmarker: {}\nwait_file: {}\nscript: {server}\n", bash.display(), cli.display(), file("never.go".into()).display())
         };
-        let quest_job = quest_with(id, uuid::Uuid::new_v4(), "task", None, 60, &make_prompt(&q_cli, &q_srv));
-        let chat_job = chat_turn(id, &make_prompt(&c_cli, &c_srv));
-        api.asked.jobs.lock().unwrap().extend([quest_job, chat_job]);
-        let mut runner = place.runner_with(&api.address, id, |command| {
-            with_the_fake_cli(&place, command);
-            command
-                .env("WORLD_RUN_CONCURRENCY", "4")
-                .env("WORLD_INBOX_CONCURRENCY", "4")
-                .env("WORLD_WARM_SESSIONS", "0")
-                .env("WORLD_TASK_SANDBOX", "off");
-        });
-        let tracked = [
-            wait_pid(&q_cli, &runner.text()),
-            wait_pid(&q_srv, &runner.text()),
-            wait_pid(&c_cli, &runner.text()),
-            wait_pid(&c_srv, &runner.text()),
-        ];
-        assert!(tracked.iter().all(Leftover::runs));
+        api.give(quest(id, None, &prompt("quest")));
+        api.give(chat_turn(id, &prompt("chat")));
+        let mut runner = cli_runner(&place, &api, id, &[("WORLD_RUN_CONCURRENCY", "4"), ("WORLD_INBOX_CONCURRENCY", "4"), ("WORLD_WARM_SESSIONS", "0")]);
+        let left = ["quest_cli", "quest_server", "chat_cli", "chat_server"].map(|name| wait_pid(&file(format!("{name}.pid")), &runner));
+        assert!(left.iter().all(Leftover::runs));
         runner.kill_and_reap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while tracked.iter().any(Leftover::runs) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let survivors: Vec<u32> = tracked.iter().filter(|p| p.runs()).map(|p| p.0).collect();
-        assert!(survivors.is_empty(), "processes survived hard runner kill after 5s: {survivors:?}");
+        assert!(wait_within(Duration::from_secs(5), || !left.iter().any(Leftover::runs)), "programs survived the killed runner");
     }
 
     #[test]
     fn fifty_sequential_quests_do_not_grow_runner_handle_count() {
-        let (api, place) = (Api::new(), Place::new());
-        fake_opencode(&place.0.join("bin"));
+        let (api, place) = a_place_with_the_fake_cli();
         let id = uuid::Uuid::new_v4();
-        let runner = place.runner_with(&api.address, id, |command| {
-            with_the_fake_cli(&place, command);
-            command
-                .env("WORLD_RUN_CONCURRENCY", "1")
-                .env("WORLD_TASK_SANDBOX", "off");
-        });
-        let run_one = |index: usize| {
-            let job = quest_with(id, uuid::Uuid::new_v4(), "task", None, 60, "sleep_ms: 1\noutput: ok\n");
-            let lease = job["lease_id"].as_str().unwrap().to_string();
-            api.asked.jobs.lock().unwrap().push(job);
-            assert!(wait_for(|| api.result_of(&lease).is_some()), "quest {index} did not complete:\n{}", runner.text());
+        let runner = cli_runner(&place, &api, id, &[("WORLD_RUN_CONCURRENCY", "1")]);
+        let run = |times: usize| {
+            for _ in 0..times {
+                api.wait(&api.give(quest(id, None, "sleep_ms: 1\noutput: ok\n")), &runner);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            process_handle_count(runner.child.id()).unwrap()
         };
-        for i in 0..5 {
-            run_one(i);
-        }
-        let before = process_handle_count(runner.child.id()).expect("runner handle count before");
-        for i in 0..50 {
-            run_one(i + 5);
-        }
-        std::thread::sleep(Duration::from_millis(200));
-        let after = process_handle_count(runner.child.id()).expect("runner handle count after");
-        assert!(
-            after <= before + 25,
-            "runner handle count grew across 50 quests: before={before}, after={after}"
-        );
-    }
-
-    #[test]
-    fn unrelated_user_process_in_same_quest_folder_is_never_touched() {
-        let Some(bash) = bash().filter(|_| Command::new("node").arg("--version").output().is_ok()) else {
-            eprintln!("skipped: node or Git Bash is not installed");
-            return;
-        };
-        let (api, place) = (Api::new(), Place::new());
-        fake_opencode(&place.0.join("bin"));
-        let id = uuid::Uuid::new_v4();
-        let task_id = uuid::Uuid::new_v4();
-        let workspace = place.root().join("workspaces").join("tasks").join(task_id.to_string()).join("world");
-        std::fs::create_dir_all(&workspace).unwrap();
-        let user_pid_file = place.0.join("user.pid");
-        let quest_pid_file = place.0.join("quest.pid");
-        let release = place.0.join("user_test.go");
-        std::fs::write(
-            workspace.join("server.js"),
-            "require('fs').writeFileSync(process.env.PID_OUT, String(process.pid)); setInterval(() => {}, 1000);\n",
-        )
-        .unwrap();
-        let mut user_cmd = Command::new("node");
-        user_cmd
-            .arg("server.js")
-            .current_dir(&workspace)
-            .env("PID_OUT", &user_pid_file)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let user_child = OwnedChild(user_cmd.spawn().unwrap());
-        let user_server = wait_pid(&user_pid_file, "user server failed to start");
-        assert!(user_server.runs());
-
-        let quest_pid_posix = quest_pid_file.display().to_string().replace('\\', "/");
-        let script = format!(
-            r#"PID_OUT="{quest_pid_posix}" node server.js </dev/null >/dev/null 2>&1 & while [ ! -s "{quest_pid_posix}" ]; do sleep 0.05; done"#
-        );
-        let prompt = format!(
-            "bash: {}\nwait_file: {}\nscript: {script}\n",
-            bash.display(),
-            release.display()
-        );
-        let job = quest_with(id, task_id, "task", None, 60, &prompt);
-        let lease = job["lease_id"].as_str().unwrap().to_string();
-        api.asked.jobs.lock().unwrap().push(job);
-        let mut runner = place.runner_with(&api.address, id, |command| {
-            with_the_fake_cli(&place, command);
-            command.env("WORLD_TASK_SANDBOX", "off");
-        });
-        let quest_server = wait_pid(&quest_pid_file, &runner.text());
-        assert!(quest_server.runs());
-        std::fs::write(&release, "go").unwrap();
-        assert!(wait_for(|| api.result_of(&lease).is_some()), "{}", runner.text());
-        assert!(wait_for(|| !quest_server.runs()), "quest server {} survived", quest_server.0);
-        assert!(user_server.runs(), "user process {} was touched by quest end", user_server.0);
-        runner.kill_and_reap();
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(user_server.runs(), "user process {} was touched by runner kill", user_server.0);
-        drop(user_child);
+        let (before, after) = (run(5), run(50));
+        assert!(after <= before + 25, "the runner keeps handles of ended quests: before={before}, after={after}");
     }
 
     #[test]
     fn shared_mcp_server_survives_quest_end_and_stops_when_runner_is_killed() {
-        let Some(bash) = bash() else {
-            panic!("Git Bash is not installed");
-        };
-        assert!(Command::new("node").arg("--version").output().is_ok(), "node is not installed");
-        let (api, place) = (Api::new(), Place::new());
-        fake_opencode(&place.0.join("bin"));
+        let bash = bash_and_node().expect("this test needs Git Bash and node");
+        let (api, place) = a_place_with_the_fake_cli();
         let id = uuid::Uuid::new_v4();
-        let task_id = uuid::Uuid::new_v4();
-
         let mcp_pid_file = place.0.join("shared_mcp.pid");
         let quest_srv_pid_file = place.0.join("quest_srv.pid");
         let reply_file = place.0.join("mcp_reply.txt");
@@ -1704,14 +1252,8 @@ mod windows {
         )
         .unwrap();
 
-        let quest_srv_posix = quest_srv_pid_file.display().to_string().replace('\\', "/");
-        let call_shim_posix = call_shim_js.display().to_string().replace('\\', "/");
-        let reply_posix = reply_file.display().to_string().replace('\\', "/");
-        let script = format!(
-            r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{quest_srv_posix}" > server.js; node server.js </dev/null >/dev/null 2>&1 & while [ ! -s "{quest_srv_posix}" ]; do sleep 0.05; done; node "{call_shim_posix}" "{reply_posix}""#
-        );
-        let prompt = format!("bash: {}\nscript: {script}\n", bash.display());
-        let mut job = quest_with(id, task_id, "task", None, 60, &prompt);
+        let script = format!(r#"{}; node "{}" "{}""#, a_node_server(&quest_srv_pid_file), posix(&call_shim_js), posix(&reply_file));
+        let mut job = quest(id, None, &format!("bash: {}\nscript: {script}\n", bash.display()));
         job["mcp_servers"] = json!({
             "shared_tool": {
                 "command": "node",
@@ -1722,18 +1264,11 @@ mod windows {
                 }
             }
         });
-        let lease = job["lease_id"].as_str().unwrap().to_string();
-        api.asked.jobs.lock().unwrap().push(job);
-
-        let mut runner = place.runner_with(&api.address, id, |command| {
-            with_the_fake_cli(&place, command);
-            command.env("WORLD_TASK_SANDBOX", "off");
-        });
-
-        let quest_srv = wait_pid(&quest_srv_pid_file, &runner.text());
-        let mcp_srv = wait_pid(&mcp_pid_file, &runner.text());
-        assert!(wait_for(|| api.result_of(&lease).is_some()), "quest did not complete:\n{}", runner.text());
-        let result = api.result_of(&lease).unwrap();
+        let lease = api.give(job);
+        let mut runner = cli_runner(&place, &api, id, &[]);
+        let quest_srv = wait_pid(&quest_srv_pid_file, &runner);
+        let mcp_srv = wait_pid(&mcp_pid_file, &runner);
+        let result = api.wait(&lease, &runner);
         assert_eq!(result["exit_code"].as_i64(), Some(0), "quest failed: {result}\n{}", runner.text());
         let reply = std::fs::read_to_string(&reply_file).expect("shim reply written");
         assert!(reply.contains("ping"), "shared MCP server did not answer tools/list: {reply}");
@@ -1743,318 +1278,69 @@ mod windows {
         assert!(mcp_srv.runs(), "shared MCP server {} died when quest ended:\n{}", mcp_srv.0, runner.text());
 
         runner.kill_and_reap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while mcp_srv.runs() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        wait_within(Duration::from_secs(5), || !mcp_srv.runs());
         assert!(!mcp_srv.runs(), "shared MCP server {} survived hard runner kill after 5s", mcp_srv.0);
     }
 
-    struct OwnedChild(Child);
-
-    impl OwnedChild {
-        fn stop(&mut self) {
-            let _ = self.0.kill();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while matches!(self.0.try_wait(), Ok(None)) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-    }
-
-    impl Drop for OwnedChild {
-        fn drop(&mut self) {
-            if matches!(self.0.try_wait(), Ok(None)) {
-                self.stop();
-            }
-        }
-    }
-
-    fn run_bounded_host(
-        command: &mut Command,
-        err_path: &Path,
-        limit: Duration,
-    ) -> Result<(ExitStatus, String, ProcessTreeGuard), String> {
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(err_path).map_err(|e| format!("create host stderr: {e}"))?);
-        let (mut child, guard) = ProcessTreeGuard::spawn_std_hidden(command).map_err(|e| format!("spawn host: {e}"))?;
-        let deadline = Instant::now() + limit;
-        let status = loop {
-            if let Some(status) = child.try_wait().map_err(|e| format!("try_wait host: {e}"))? {
-                break Some(status);
-            }
-            if Instant::now() >= deadline {
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        };
+    fn run_bounded_host(command: &mut Command, err_path: &Path, limit: Duration) -> (ExitStatus, String, ProcessTreeGuard) {
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(std::fs::File::create(err_path).unwrap());
+        let (mut child, guard) = ProcessTreeGuard::spawn_std_hidden(command).unwrap();
+        let ended = wait_every(limit, Duration::from_millis(25), || child.try_wait().unwrap().is_some());
         let stderr = std::fs::read_to_string(err_path).unwrap_or_default();
-        match status {
-            Some(status) => Ok((status, stderr, guard)),
-            None => {
-                guard.terminate_force();
-                let reap = Instant::now() + Duration::from_secs(5);
-                while matches!(child.try_wait(), Ok(None)) && Instant::now() < reap {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                drop(guard);
-                Err(format!("host timed out after {}ms:\n{stderr}", limit.as_millis()))
-            }
+        if !ended {
+            guard.terminate_force();
+            panic!("the host did not end within {limit:?}:\n{stderr}");
         }
+        (child.try_wait().unwrap().unwrap(), stderr, guard)
     }
 
     #[test]
-    fn bounded_host_guard_exposes_leaked_child_until_teardown() {
-        let dir = std::env::temp_dir().join(format!("loka-leak-probe-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let host_src = dir.join("leaker.rs");
-        let host_bin = dir.join("leaker.exe");
-        std::fs::write(
-            &host_src,
-            r#"use std::process::{Command, Stdio};
-fn main() {
-    let marker = std::env::args_os().nth(1).expect("marker path");
-    let child = Command::new("cmd.exe")
-        .args(["/d", "/c", "ping -n 60 127.0.0.1 >nul"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn child");
-    std::fs::write(marker, child.id().to_string()).expect("write pid");
-}
-"#,
-        )
-        .unwrap();
-        let built = Command::new("rustc").arg("-o").arg(&host_bin).arg(&host_src).output().unwrap();
-        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-
-        let marker1 = dir.join("leaked1.pid");
-        let err1 = dir.join("err1");
-        let mut cmd1 = Command::new(&host_bin);
-        cmd1.arg(&marker1);
-        let (status, stderr, host_guard) = run_bounded_host(&mut cmd1, &err1, Duration::from_secs(15)).unwrap();
-        assert!(status.success(), "{stderr}");
-        let leaked1 = read_pid_file(&marker1).expect("leaker wrote child pid");
-        assert!(is_process_alive(leaked1), "observer must see leaked child {leaked1} before teardown");
-        std::thread::sleep(Duration::from_millis(150));
-        assert!(is_process_alive(leaked1), "leaked child {leaked1} died prematurely before guard drop");
-        drop(host_guard);
-        assert!(wait_for(|| !is_process_alive(leaked1)), "leaked child {leaked1} survived teardown");
-
-        let marker2 = dir.join("leaked2.pid");
-        let err2 = dir.join("err2");
-        let host_bin2 = host_bin.clone();
-        let marker2_inner = marker2.clone();
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let mut cmd2 = Command::new(&host_bin2);
-            cmd2.arg(&marker2_inner);
-            let (status2, stderr2, _host_guard2) = run_bounded_host(&mut cmd2, &err2, Duration::from_secs(15)).unwrap();
-            assert!(status2.success(), "{stderr2}");
-            let leaked2 = read_pid_file(&marker2_inner).expect("second leaker wrote child pid");
-            assert!(is_process_alive(leaked2), "second leaked child {leaked2} must be visible before unwind");
-            panic!("simulated liveness assertion failure");
-        }));
-        assert!(panicked.is_err());
-        let leaked2 = read_pid_file(&marker2).expect("second leaked pid recorded");
-        assert!(wait_for(|| !is_process_alive(leaked2)), "leaked child {leaked2} survived unwinding teardown");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn leftover_watcher_drop_never_kills_replacement_process() {
-        let mut cmd = Command::new("cmd.exe");
-        cmd.args(["/d", "/c", "ping -n 60 127.0.0.1 >nul"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let (mut replacement, _guard) = ProcessTreeGuard::spawn_std_hidden(&mut cmd).unwrap();
-        let pid = replacement.id();
-        let watcher = Leftover(pid);
-        assert!(watcher.runs());
-        drop(watcher);
-        std::thread::sleep(Duration::from_millis(150));
-        assert!(replacement.try_wait().unwrap().is_none(), "dropping Leftover must never kill replacement pid {pid}");
-    }
-
-    #[test]
-    fn guard_cleans_up_tree_on_assertion_failure_without_touching_bystander() {
-        let dir = std::env::temp_dir().join(format!("loka-b4-panic-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let child_pid_file = dir.join("child.pid");
-        let mut bystander_cmd = Command::new("cmd.exe");
-        bystander_cmd
-            .args(["/d", "/c", "ping -n 60 127.0.0.1 >nul"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let (mut bystander, _bystander_guard) = ProcessTreeGuard::spawn_std_hidden(&mut bystander_cmd).unwrap();
-
-        let pid_out = child_pid_file.clone();
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let mut cmd = Command::new("node");
-            cmd.args([
-                "-e",
-                "const fs=require('fs'),cp=require('child_process'); const c=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'}); fs.writeFileSync(process.argv[1],String(c.pid)); setInterval(()=>{},1000);",
-                pid_out.to_str().unwrap(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-            let (_parent, _guard) = ProcessTreeGuard::spawn_std_hidden(&mut cmd).unwrap();
-            assert!(wait_for(|| read_pid_file(&pid_out).is_some()), "grandchild did not write pid");
-            panic!("simulated assertion failure");
-        }));
-        assert!(panicked.is_err());
-        let grandchild = read_pid_file(&child_pid_file).expect("grandchild pid recorded");
-        assert!(wait_for(|| !is_process_alive(grandchild)), "grandchild {grandchild} survived panic guard drop");
-        assert!(bystander.try_wait().unwrap().is_none(), "bystander was touched by panic cleanup");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn ctrl_c_host_and_parent_wait_both_bound_stuck_helpers() {
-        let dir = std::env::temp_dir().join(format!("loka-m1-stuck-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let host = fake_ctrl_c_host(&dir);
-        let stuck_src = dir.join("stuck.rs");
-        let stuck_bin = dir.join("stuck.exe");
-        std::fs::write(
-            &stuck_src,
-            r#"extern "system" {
-    fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
-}
-extern "system" fn ignore(_event: u32) -> i32 { 1 }
-fn main() {
-    unsafe { SetConsoleCtrlHandler(Some(ignore), 1); }
-    if let Ok(marker) = std::env::var("STUCK_MARKER") {
-        let _ = std::fs::write(marker, std::process::id().to_string());
-    }
-    std::thread::sleep(std::time::Duration::from_secs(60));
-}
-"#,
-        )
-        .unwrap();
-        let built = Command::new("rustc").arg("-o").arg(&stuck_bin).arg(&stuck_src).output().unwrap();
-        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-
-        let marker = dir.join("marker.pid");
-        let log_file = dir.join("log");
-        let err_file = dir.join("err");
-        let host_err = dir.join("host_err");
-        let mut cmd = Command::new(&host);
-        cmd.args([
-            stuck_bin.as_os_str(),
-            marker.as_os_str(),
-            std::ffi::OsStr::new("0"),
-            log_file.as_os_str(),
-            err_file.as_os_str(),
-            std::ffi::OsStr::new("50"),
-            std::ffi::OsStr::new("40"),
-            std::ffi::OsStr::new("400"),
-        ])
-        .env("STUCK_MARKER", &marker);
-        let started = Instant::now();
-        let (status, stderr, host_guard) = run_bounded_host(&mut cmd, &host_err, Duration::from_secs(15)).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(10), "ctrl_c_host waited too long: {:?}", started.elapsed());
-        assert_eq!(status.code(), Some(9), "expected timeout exit 9, got {status:?}:\n{stderr}");
-        let stuck_pid = read_pid_file(&marker).expect("stuck helper recorded pid");
-        assert!(wait_for(|| !is_process_alive(stuck_pid)), "stuck helper {stuck_pid} survived host timeout");
-        drop(host_guard);
-
-        let host_err2 = dir.join("host_err2");
-        let mut stuck_host = Command::new(&stuck_bin);
-        let marker2 = dir.join("marker2.pid");
-        stuck_host.env("STUCK_MARKER", &marker2);
-        let started2 = Instant::now();
-        let Err(err) = run_bounded_host(&mut stuck_host, &host_err2, Duration::from_millis(400)) else {
-            panic!("expected stuck host timeout");
-        };
-        assert!(started2.elapsed() < Duration::from_secs(5), "parent wait took too long: {:?}", started2.elapsed());
-        assert!(err.contains("timed out"), "{err}");
-        if let Some(pid2) = read_pid_file(&marker2) {
-            assert!(wait_for(|| !is_process_alive(pid2)), "stuck host {pid2} survived parent timeout");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn outside_bystander_with_identical_temp_arg_survives_quest_end_removal_and_restart() {
-        let Some(bash) = bash() else {
-            panic!("Git Bash is not installed");
-        };
-        assert!(Command::new("node").arg("--version").output().is_ok(), "node is not installed");
-        let (api, place) = (Api::new(), Place::new());
-        fake_opencode(&place.0.join("bin"));
+    fn a_program_of_the_user_in_the_quest_folder_with_the_same_argument_is_never_touched() {
+        let bash = bash_and_node().expect("this test needs Git Bash and node");
+        let (api, place) = a_place_with_the_fake_cli();
         let id = uuid::Uuid::new_v4();
-        let task_id = uuid::Uuid::new_v4();
-        let quest_temp = place.quest_temp(&task_id.to_string());
-
-        let bystander_pid_file = place.0.join("bystander.pid");
-        let quest_pid_file = place.0.join("quest.pid");
-        let release = place.0.join("go");
+        let (user_pid, quest_pid, release) = (place.0.join("user.pid"), place.0.join("quest.pid"), place.0.join("go"));
+        let script = a_node_server(&quest_pid);
+        let job = quest(id, None, &format!("bash: {}\nwait_file: {}\nscript: {script}\n", bash.display(), release.display()));
+        let quest_temp = place.quest_temp(job["task_id"].as_str().unwrap());
+        let workspace = place.root().join("workspaces").join(job["workspace"]["key"].as_str().unwrap());
+        std::fs::create_dir_all(&workspace).unwrap();
 
         let mut launcher = Command::new("node");
         launcher
             .args([
                 "-e",
                 "const fs=require('fs'),cp=require('child_process'); const c=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)',process.argv[2]],{detached:true,stdio:'ignore'}); fs.writeFileSync(process.argv[1],String(c.pid)); c.unref();",
-                bystander_pid_file.to_str().unwrap(),
+                user_pid.to_str().unwrap(),
                 quest_temp.to_str().unwrap(),
             ])
+            .current_dir(&workspace)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let (mut launcher_child, _bystander_guard) = ProcessTreeGuard::spawn_std_hidden(&mut launcher).unwrap();
-        let bystander = wait_pid(&bystander_pid_file, "outside bystander did not start");
-        let reap = Instant::now() + Duration::from_secs(5);
-        while matches!(launcher_child.try_wait(), Ok(None)) && Instant::now() < reap {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(bystander.runs(), "orphaned outside bystander must be alive");
+        let (mut launcher, _user_guard) = ProcessTreeGuard::spawn_std_hidden(&mut launcher).unwrap();
+        let [user] = wait_pids(&user_pid, || "the program of the user did not start".into());
+        assert!(wait_for(|| launcher.try_wait().unwrap().is_some()) && user.runs(), "the program of the user is an orphan and runs");
 
-        let quest_pid_posix = quest_pid_file.display().to_string().replace('\\', "/");
-        let quest_temp_posix = quest_temp.display().to_string().replace('\\', "/");
-        let script = format!(
-            r#"printf "require('fs').writeFileSync('%s', String(process.pid)); setInterval(() => {{}}, 1000);\n" "{quest_pid_posix}" > server.js; node server.js "{quest_temp_posix}" </dev/null >/dev/null 2>&1 & while [ ! -s "{quest_pid_posix}" ]; do sleep 0.05; done"#
-        );
-        let prompt = format!(
-            "bash: {}\nwait_file: {}\nscript: {script}\n",
-            bash.display(),
-            release.display()
-        );
-        let job = quest_with(id, task_id, "task", None, 60, &prompt);
-        let lease = job["lease_id"].as_str().unwrap().to_string();
-        api.asked.jobs.lock().unwrap().push(job);
-
-        let mut runner = place.runner_with(&api.address, id, |command| {
-            with_the_fake_cli(&place, command);
-            command.env("WORLD_TASK_SANDBOX", "off");
-        });
-        let quest_child = wait_pid(&quest_pid_file, &format!("result={:?}\n{}", api.result_of(&lease), runner.text()));
-        assert!(quest_child.runs());
+        let lease = api.give(job);
+        let mut runner = cli_runner(&place, &api, id, &[]);
+        let server = wait_pid(&quest_pid, &runner);
+        assert!(server.runs());
         std::fs::write(&release, "go").unwrap();
-        assert!(wait_for(|| api.result_of(&lease).is_some()), "{}", runner.text());
-        assert!(wait_for(|| !quest_child.runs()), "quest child {} survived quest end", quest_child.0);
+        api.wait(&lease, &runner);
+        assert!(wait_for(|| !server.runs()), "the server of the quest survived");
         std::thread::sleep(Duration::from_millis(400));
-        assert!(bystander.runs(), "outside bystander {} was killed on quest end", bystander.0);
-
+        assert!(user.runs(), "stopped at the end of the quest");
         api.asked.clear_caches.store(true, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(500));
-        assert!(bystander.runs(), "outside bystander {} was killed during cache cleanup", bystander.0);
-
-        assert_eq!(runner.ask("stop").unwrap()["state"], "running");
-        assert!(runner.ends().success(), "{}", runner.text());
-        let mut restarted = place.runner_with(&api.address, id, |command| {
-            with_the_fake_cli(&place, command);
-            command.env("WORLD_TASK_SANDBOX", "off");
-        });
+        assert!(user.runs(), "stopped by the cache cleanup");
+        runner.stops_cleanly();
+        let mut restarted = cli_runner(&place, &api, id, &[]);
         std::thread::sleep(Duration::from_millis(400));
-        assert!(bystander.runs(), "outside bystander {} was killed on runner restart", bystander.0);
-        assert_eq!(restarted.ask("stop").unwrap()["state"], "running");
-        assert!(restarted.ends().success(), "{}", restarted.text());
+        assert!(user.runs(), "stopped by the restart");
+        restarted.kill_and_reap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(user.runs(), "stopped with the killed runner");
     }
 
     fn fake_claude(folder: &Path) {
@@ -2120,8 +1406,9 @@ fn main() {
         assert!(!env.contains_key("ANTHROPIC_API_KEY") && !env.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
     }
 
-    fn claude_quest(runner: uuid::Uuid, prompt: &str) -> Value {
-        let mut job = quest(runner, None, prompt);
+    fn claude_quest(runner: uuid::Uuid, mode: &str, files: [&Path; 2]) -> Value {
+        let [pid_file, inbox_log] = files.map(posix);
+        let mut job = quest(runner, None, &format!("mode={mode}|pid_file={pid_file}|inbox_log={inbox_log}|"));
         job["cli"] = json!("claude");
         job["model"] = json!("sonnet");
         job["max_turns"] = json!(8);
@@ -2129,22 +1416,24 @@ fn main() {
         job
     }
 
-    #[test]
-    fn claude_exited_parent_retained_pipes_preserve_result_and_cleanup() {
+    fn a_place_with_the_fake_claude(id: uuid::Uuid) -> (Api, Place, Runner) {
         let (api, place) = (Api::new(), Place::new());
         fake_claude(&place.0.join("fake provider"));
-        let id = uuid::Uuid::new_v4();
-        let mut runner = place.runner_with(&api.address, id, |command| {
+        let runner = place.runner_with(&api.address, id, |command| {
             isolated_claude(&place, command).unwrap();
             command.env("WORLD_TASK_SANDBOX", "off");
         });
+        (api, place, runner)
+    }
+
+    #[test]
+    fn claude_exited_parent_retained_pipes_preserve_result_and_cleanup() {
+        let id = uuid::Uuid::new_v4();
+        let (api, place, mut runner) = a_place_with_the_fake_claude(id);
         for mode in ["pipe-stdout", "pipe-stderr", "pipe-both", "pipe-none", "pipe-final", "pipe-partial", "pipe-cancel"] {
             let pid_file = place.0.join(format!("{mode}.pids"));
-            let prompt = format!("mode={mode}|pid_file={}|", pid_file.display().to_string().replace('\\', "/"));
-            let job = claude_quest(id, &prompt);
-            let lease = job["lease_id"].as_str().unwrap().to_string();
-            api.asked.jobs.lock().unwrap().push(job);
-            let (parent, helper) = wait_pid_pair(&pid_file, || runner.text());
+            let lease = api.give(claude_quest(id, mode, [&pid_file, &place.0.join(format!("{mode}.jsonl"))]));
+            let [parent, helper] = wait_pids(&pid_file, || runner.text());
             if mode == "pipe-cancel" {
                 assert!(parent.runs() && helper.runs());
                 *api.asked.cancel_lease.lock().unwrap() = Some(lease.clone());
@@ -2161,230 +1450,43 @@ fn main() {
                 }
                 _ => assert!(result["error"].as_str().is_some_and(|error| error.contains("exited with code 2") && error.contains("controlled pipe failure")), "{mode}: {result}"),
             }
-            eprintln!("PIPE_CASE_PASSED {mode}");
         }
-        runner.ask("stop").unwrap();
-        assert!(runner.ends().success());
+        runner.stops_cleanly();
     }
 
-    fn wait_pid_pair(path: &Path, context: impl FnOnce() -> String) -> (Leftover, Leftover) {
-        let read_pair = || {
-            let text = std::fs::read_to_string(path).ok()?;
-            let mut nums = text.split_whitespace().filter_map(|p| p.parse::<u32>().ok()).filter(|&p| p > 0);
-            Some((nums.next()?, nums.next()?))
-        };
-        if !wait_for(|| read_pair().is_some()) {
-            panic!("pid pair file {} never populated:\n{}", path.display(), context());
-        }
-        let (first, second) = read_pair().unwrap();
-        (Leftover(first), Leftover(second))
+    fn steer_a_claude_quest(mode: &str, text: &str) -> (String, Vec<Value>) {
+        let id = uuid::Uuid::new_v4();
+        let (api, place, mut runner) = a_place_with_the_fake_claude(id);
+        let (pid_file, inbox_log) = (place.0.join(format!("claude {mode}.pids")), place.0.join(format!("claude {mode}.jsonl")));
+        let lease = api.give(claude_quest(id, mode, [&pid_file, &inbox_log]));
+        let [cli, helper] = wait_pids(&pid_file, || format!("result={:?}\n{}", api.result_of(&lease), runner.text()));
+        assert!(cli.runs() && helper.runs(), "the fake claude ended before the message");
+        let steer = uuid::Uuid::new_v4().to_string();
+        api.asked.steers.lock().unwrap().insert(lease.clone(), vec![json!({ "id": steer, "text": text, "interrupt": mode == "interrupt" })]);
+        let result = api.wait(&lease, &runner);
+        assert!(wait_for(|| !cli.runs() && !helper.runs()), "a program of the run survived");
+        assert_eq!(result["exit_code"].as_i64(), Some(0), "{result}\n{}", runner.text());
+        assert!(result["steered"].as_array().is_some_and(|ids| ids.contains(&json!(steer))), "the message was not acknowledged: {result}");
+        let lines = std::fs::read_to_string(&inbox_log).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        runner.stops_cleanly();
+        (result["output"].as_str().unwrap_or_default().to_string(), lines)
     }
 
     #[test]
     fn claude_ordinary_steering_preserves_early_result_and_acknowledges_delivery() {
-        let (api, place) = (Api::new(), Place::new());
-        fake_claude(&place.0.join("fake provider"));
-        let id = uuid::Uuid::new_v4();
-        let pid_file = place.0.join("claude ordinary.pids");
-        let inbox_log = place.0.join("claude ordinary.jsonl");
-        let prompt = format!(
-            "mode=ordinary|pid_file={}|inbox_log={}|",
-            pid_file.display().to_string().replace('\\', "/"),
-            inbox_log.display().to_string().replace('\\', "/")
-        );
-        let job = claude_quest(id, &prompt);
-        let lease = job["lease_id"].as_str().unwrap().to_string();
-        let steer_id = uuid::Uuid::new_v4().to_string();
-        api.asked.jobs.lock().unwrap().push(job);
-
-        let mut runner = place.runner_with(&api.address, id, |command| {
-            isolated_claude(&place, command).unwrap();
-            command.env("WORLD_TASK_SANDBOX", "off");
-        });
-
-        let (claude_proc, helper_proc) = wait_pid_pair(&pid_file, || {
-            format!("result={:?}\n{}", api.result_of(&lease), runner.text())
-        });
-        assert!(claude_proc.runs(), "fake claude exited before steering");
-        assert!(helper_proc.runs(), "fake claude child helper exited before steering");
-
-        api.asked.steers.lock().unwrap().entry(lease.clone()).or_default().push(json!({
-            "id": steer_id,
-            "text": "ordinary steer directive",
-            "interrupt": false,
-        }));
-
-        assert!(wait_for(|| api.result_of(&lease).is_some()), "steered quest did not finish:\n{}", runner.text());
-        let result = api.result_of(&lease).unwrap();
-        assert!(wait_for(|| !claude_proc.runs() && !helper_proc.runs()), "owned processes survived before ordinary result assertion");
-        assert_eq!(result["exit_code"].as_i64(), Some(0), "result={result}\n{}", runner.text());
-        let output = result["output"].as_str().unwrap_or_default();
-        assert!(
-            output.contains("turn-1-early") && output.contains("turn-2-steered"),
-            "early result discarded pending steer or lost turn output: {result}\n{}",
-            runner.text()
-        );
-        let steered: Vec<&str> = result["steered"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        assert!(steered.contains(&steer_id.as_str()), "steer id missing from completion.steered: {result}");
-
-        let inbox = std::fs::read_to_string(&inbox_log).expect("inbox log written");
-        let lines: Vec<Value> = inbox.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-        assert_eq!(lines.len(), 1, "expected 1 ordinary steer line, got {lines:?}");
-        assert_eq!(lines[0]["type"].as_str(), Some("user"), "{lines:?}");
-        assert!(
-            lines[0].to_string().contains("ordinary steer directive"),
-            "steered text missing from stdin payload: {lines:?}"
-        );
-
-        assert_eq!(runner.ask("stop").unwrap()["state"], "running");
-        assert!(runner.ends().success(), "{}", runner.text());
+        let (output, lines) = steer_a_claude_quest("ordinary", "ordinary steer directive");
+        assert!(output.contains("turn-1-early") && output.contains("turn-2-steered"), "{output}");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0]["type"] == "user" && lines[0].to_string().contains("ordinary steer directive"), "{lines:?}");
     }
 
     #[test]
     fn claude_interrupt_steering_sends_control_request_before_user_message() {
-        let (api, place) = (Api::new(), Place::new());
-        fake_claude(&place.0.join("fake provider"));
-        let id = uuid::Uuid::new_v4();
-        let pid_file = place.0.join("claude_interrupt.pids");
-        let inbox_log = place.0.join("claude_interrupt.jsonl");
-        let prompt = format!(
-            "mode=interrupt|pid_file={}|inbox_log={}|",
-            pid_file.display().to_string().replace('\\', "/"),
-            inbox_log.display().to_string().replace('\\', "/")
-        );
-        let job = claude_quest(id, &prompt);
-        let lease = job["lease_id"].as_str().unwrap().to_string();
-        let steer_id = uuid::Uuid::new_v4().to_string();
-        api.asked.jobs.lock().unwrap().push(job);
-
-        let mut runner = place.runner_with(&api.address, id, |command| {
-            isolated_claude(&place, command).unwrap();
-            command.env("WORLD_TASK_SANDBOX", "off");
-        });
-
-        let (claude_proc, helper_proc) = wait_pid_pair(&pid_file, || {
-            format!("result={:?}\n{}", api.result_of(&lease), runner.text())
-        });
-        assert!(claude_proc.runs(), "fake claude exited before interrupt steer");
-
-        api.asked.steers.lock().unwrap().entry(lease.clone()).or_default().push(json!({
-            "id": steer_id,
-            "text": "switch direction now",
-            "interrupt": true,
-        }));
-
-        assert!(wait_for(|| api.result_of(&lease).is_some()), "interrupt-steered quest did not finish:\n{}", runner.text());
-        let result = api.result_of(&lease).unwrap();
-        assert!(wait_for(|| !claude_proc.runs() && !helper_proc.runs()), "owned processes survived before interrupt protocol assertion");
-        eprintln!("interrupt completion observed with owned CLI and helper stopped");
-        assert_eq!(result["exit_code"].as_i64(), Some(0), "interrupt protocol failed: result={result}\n{}", runner.text());
-        assert!(
-            result["output"].as_str().is_some_and(|out| out.contains("after-interrupt")),
-            "unexpected interrupt completion output: {result}\n{}",
-            runner.text()
-        );
-        let steered: Vec<&str> = result["steered"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        assert!(steered.contains(&steer_id.as_str()), "steer id missing from completion.steered: {result}");
-
-        let inbox = std::fs::read_to_string(&inbox_log).expect("interrupt inbox log written");
-        let lines: Vec<Value> = inbox.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-        assert_eq!(lines.len(), 2, "expected interrupt control_request + user line, got {lines:?}");
-        assert_eq!(lines[0]["type"].as_str(), Some("control_request"), "first frame must be control_request: {lines:?}");
-        assert_eq!(
-            lines[0]["request"]["subtype"].as_str(),
-            Some("interrupt"),
-            "control_request subtype must be interrupt: {lines:?}"
-        );
-        assert_eq!(lines[1]["type"].as_str(), Some("user"), "second frame must be replacement user message: {lines:?}");
+        let (output, lines) = steer_a_claude_quest("interrupt", "switch direction now");
+        assert!(output.contains("after-interrupt"), "{output}");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0]["type"] == "control_request" && lines[0]["request"]["subtype"] == "interrupt", "{lines:?}");
         let replacement = lines[1].to_string();
-        assert!(
-            replacement.contains("switch direction now")
-                && replacement.contains("The step you were running was stopped"),
-            "replacement user message missing interrupt note or steer text: {replacement}"
-        );
-
-        assert_eq!(runner.ask("stop").unwrap()["state"], "running");
-        assert!(runner.ends().success(), "{}", runner.text());
-    }
-
-    #[test]
-    fn claude_steering_cancellation_and_controlled_error_leave_no_owned_processes() {
-        let (api, place) = (Api::new(), Place::new());
-        fake_claude(&place.0.join("fake provider"));
-        let id = uuid::Uuid::new_v4();
-
-        let cancel_pids = place.0.join("claude_cancel.pids");
-        let cancel_prompt = format!(
-            "mode=cancel|pid_file={}|",
-            cancel_pids.display().to_string().replace('\\', "/")
-        );
-        let cancel_job = claude_quest(id, &cancel_prompt);
-        let cancel_lease = cancel_job["lease_id"].as_str().unwrap().to_string();
-        api.asked.jobs.lock().unwrap().push(cancel_job);
-
-        let mut runner = place.runner_with(&api.address, id, |command| {
-            isolated_claude(&place, command).unwrap();
-            command.env("WORLD_TASK_SANDBOX", "off");
-        });
-
-        let (cancel_cli, cancel_helper) = wait_pid_pair(&cancel_pids, || {
-            format!("result={:?}\n{}", api.result_of(&cancel_lease), runner.text())
-        });
-        assert!(cancel_cli.runs() && cancel_helper.runs());
-        *api.asked.cancel_lease.lock().unwrap() = Some(cancel_lease.clone());
-
-        assert!(wait_for(|| api.result_of(&cancel_lease).is_some()), "cancelled claude quest did not finish:\n{}", runner.text());
-        let cancel_res = api.result_of(&cancel_lease).unwrap();
-        assert_eq!(
-            cancel_res["error"].as_str(),
-            Some("runner lease was cancelled or revoked"),
-            "cancel_res={cancel_res}\n{}",
-            runner.text()
-        );
-        assert!(
-            wait_for(|| !cancel_cli.runs() && !cancel_helper.runs()),
-            "owned processes survived cancellation: cli={} helper={}\n{}",
-            cancel_cli.runs(),
-            cancel_helper.runs(),
-            runner.text()
-        );
-
-        let err_pids = place.0.join("claude_err.pids");
-        let err_prompt = format!(
-            "mode=exit_error|pid_file={}|",
-            err_pids.display().to_string().replace('\\', "/")
-        );
-        let err_job = claude_quest(id, &err_prompt);
-        let err_lease = err_job["lease_id"].as_str().unwrap().to_string();
-        api.asked.jobs.lock().unwrap().push(err_job);
-
-        assert!(wait_for(|| api.result_of(&err_lease).is_some()), "controlled error quest did not finish:\n{}", runner.text());
-        let err_res = api.result_of(&err_lease).unwrap();
-        assert_ne!(err_res["exit_code"].as_i64(), Some(0), "err_res={err_res}\n{}", runner.text());
-        assert!(
-            err_res["error"].as_str().is_some_and(|e| e.contains("controlled fake claude error")),
-            "err_res={err_res}\n{}",
-            runner.text()
-        );
-        let (err_cli, err_helper) = wait_pid_pair(&err_pids, || runner.text());
-        assert!(
-            wait_for(|| !err_cli.runs() && !err_helper.runs()),
-            "owned processes survived controlled CLI error: cli={} helper={}\n{}",
-            err_cli.runs(),
-            err_helper.runs(),
-            runner.text()
-        );
-        assert_eq!(runner.ask("stop").unwrap()["state"], "running");
-        assert!(runner.ends().success(), "{}", runner.text());
+        assert!(lines[1]["type"] == "user" && replacement.contains("switch direction now") && replacement.contains("The step you were running was stopped"), "{lines:?}");
     }
 }
