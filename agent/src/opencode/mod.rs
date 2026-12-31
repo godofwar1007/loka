@@ -109,12 +109,7 @@ async fn write_run_config(mcp_json: &str) -> Result<RunConfig> {
         "loka-opencode-{}",
         uuid::Uuid::new_v4().simple()
     ));
-    let mut dir = tokio::fs::DirBuilder::new();
-    dir.recursive(false);
-    #[cfg(unix)]
-    dir.mode(0o700);
-    dir.create(&root)
-        .await
+    crate::cli::create_private_dir(&root)
         .with_context(|| format!("Failed to create opencode config dir: {}", root.display()))?;
     let file = root.join("opencode.json");
     let run_config = RunConfig { root, file };
@@ -177,11 +172,7 @@ async fn run_agent(opts: &CliOptions<'_>) -> Result<Option<RunAgent>> {
         return Ok(None);
     }
     let root = crate::cli::secret_temp_dir().context("Failed to open the folder for opencode runs")?.join(format!("loka-opencode-agent-{}", uuid::Uuid::new_v4().simple()));
-    let mut dir = tokio::fs::DirBuilder::new();
-    dir.recursive(false);
-    #[cfg(unix)]
-    dir.mode(0o700);
-    dir.create(&root).await.with_context(|| format!("Failed to create opencode agent dir: {}", root.display()))?;
+    crate::cli::create_private_dir(&root).with_context(|| format!("Failed to create opencode agent dir: {}", root.display()))?;
     let (name, mut agent) = if opts.lean {
         (LEAN_AGENT, serde_json::json!({ "mode": "primary", "tools": lean_tools(opts.mcp_config_json.as_deref()) }))
     } else {
@@ -378,11 +369,7 @@ async fn write_branch_session(rewritten: &serde_json::Value) -> Result<RunConfig
     let root = crate::cli::secret_temp_dir()
         .context("Failed to open the folder for opencode runs")?
         .join(format!("loka-opencode-branch-{}", uuid::Uuid::new_v4().simple()));
-    let mut dir = tokio::fs::DirBuilder::new();
-    dir.recursive(false);
-    #[cfg(unix)]
-    dir.mode(0o700);
-    dir.create(&root).await?;
+    crate::cli::create_private_dir(&root)?;
     let guard = RunConfig { file: root.join("session.json"), root };
     tokio::fs::write(&guard.file, serde_json::to_vec(rewritten)?).await?;
     give_to_job_user(&guard.root)?;

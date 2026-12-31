@@ -608,16 +608,7 @@ pub(crate) async fn config_dir(custom: Option<&str>) -> Result<RunDir> {
 async fn config_dir_from(custom: Option<&str>, source: &Path) -> Result<RunDir> {
     let temp = crate::cli::secret_temp_dir().context("Failed to open the folder for omp runs")?;
     let dir = RunDir(temp.join(format!("loka-omp-{}", uuid::Uuid::new_v4())), None, None);
-    let mut builder = tokio::fs::DirBuilder::new();
-    builder.recursive(false);
-    #[cfg(unix)]
-    {
-        builder.mode(0o700);
-    }
-    builder
-        .create(&dir.0)
-        .await
-        .with_context(|| format!("Failed to create omp run dir {}", dir.0.display()))?;
+    crate::cli::create_private_dir(&dir.0).with_context(|| format!("Failed to create omp run dir {}", dir.0.display()))?;
     for name in COPIED_CONFIG {
         if custom.is_some() && MODEL_CONFIG.contains(name) {
             continue;

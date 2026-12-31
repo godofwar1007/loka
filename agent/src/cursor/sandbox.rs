@@ -40,11 +40,7 @@ pub(crate) fn run_temp(working_dir: &Path) -> std::io::Result<RunTemp> {
         return Ok(RunTemp(owned, true));
     }
     let dir = crate::cli::temp_dir().join(format!("loka-cursor-tmp-{}", uuid::Uuid::new_v4().simple()));
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(false);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&dir)?;
+    crate::cli::create_private_dir(&dir)?;
     let dir = RunTemp(loka_shared::platform::normal_path(std::fs::canonicalize(&dir)?), false);
     crate::cli::give_to_job_user(&dir.0)?;
     Ok(dir)
