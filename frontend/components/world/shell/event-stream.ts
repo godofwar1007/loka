@@ -3,18 +3,19 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { handleWorldResync, patchWorldQueriesFromEvent } from "@/lib/world-queries";
 
-import { useEffect, useRef, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import type { AgentProgressStore } from "@/lib/agent-chat";
 import { desktopApi, isDesktopApp } from "@/lib/desktop";
 import { clearClientCachesForReset, isLocalFactoryResetInFlight, markLocalFactoryResetInFlight, shouldRunLocalDesktopReset } from "@/lib/factory-reset";
-import { applyLiveEvent, clearLiveRun, markRunCompleted } from "@/lib/live-stream";
+import { applyLiveEvent, clearFailedReply, clearLiveRun, failLiveReply, getLiveRun, markRunCompleted } from "@/lib/live-stream";
+import { failureFromPayload } from "@/lib/reply-outcome";
 import { isOwnNotificationsSync } from "@/lib/notifications-sync";
 import { openPractice } from "@/lib/practice";
 import { roomAsk } from "@/lib/quest-board";
 import { clearRefusals } from "@/lib/refusals";
 import { sharedWithMe } from "@/lib/report-sharing";
 import { REPORTS_STALE } from "@/lib/reports";
-import { newerSeq, resyncHead, streamUrl } from "@/lib/stream-resume";
+import { isOrgSwitchedResync, newerSeq, resyncHead, streamUrl } from "@/lib/stream-resume";
 import { browserOnline } from "@/lib/use-online";
 import { LIVE_EVENTS, SIGNAL_EVENT, type WorldAgent, type WorldEvent } from "@/lib/world";
 import { shouldRefreshAgentsForEvent, type WorldScopeIdentity } from "@/lib/world-startup";
@@ -35,6 +36,7 @@ import { bellWorthy, describe } from "./helpers";
 import type { NavigationTarget, WorldAgentRead, WorldLoadEntry } from "./types";
 
 export interface WorldEventsDeps {
+  activeScope: string | null;
   setControlPlane: (state: "connecting" | "online" | "offline") => void;
   setAgents: React.Dispatch<React.SetStateAction<WorldAgent[]>>;
   setAsides: React.Dispatch<React.SetStateAction<Set<string>>>;
@@ -70,6 +72,7 @@ export interface WorldEventsDeps {
 
 export function useWorldEvents(deps: WorldEventsDeps) {
   const {
+    activeScope,
     setControlPlane,
     setAgents,
     setAsides,
@@ -107,7 +110,18 @@ export function useWorldEvents(deps: WorldEventsDeps) {
   const actionsRef = useRef({ onOpenUsageSheet, onOpenLists, pushToast, dismissToasts });
   actionsRef.current = { onOpenUsageSheet, onOpenLists, pushToast, dismissToasts };
   const lastSeqRef = useRef(0);
+  const [streamEpoch, setStreamEpoch] = useState(0);
+  const prevScopeRef = useRef<string | null>(activeScope);
   useEffect(() => {
+    const prev = prevScopeRef.current;
+    prevScopeRef.current = activeScope;
+    if (prev !== null && activeScope !== null && prev !== activeScope) {
+      lastSeqRef.current = 0;
+      setStreamEpoch((n) => n + 1);
+    }
+  }, [activeScope]);
+  useEffect(() => {
+    let cancelled = false;
     let source: EventSource | null = null;
     let notesTimer: number | null = null;
     let retryTimer: number | null = null;
@@ -141,7 +155,30 @@ export function useWorldEvents(deps: WorldEventsDeps) {
       setControlPlane("connecting");
       connect();
     };
+    const handleOrgSwitched = () => {
+      lastSeqRef.current = 0;
+      if (notesTimer !== null) {
+        window.clearTimeout(notesTimer);
+        notesTimer = null;
+      }
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      source?.close();
+      source = null;
+      setControlPlane("connecting");
+      void reloadMe().finally(() => {
+        if (cancelled || source) return;
+        if (browserOnline()) connect();
+        else setControlPlane("offline");
+      });
+    };
     const onResync = (msg: MessageEvent<string>) => {
+      if (isOrgSwitchedResync(msg.data)) {
+        handleOrgSwitched();
+        return;
+      }
       const head = resyncHead(msg.data);
       if (head !== null) lastSeqRef.current = head;
       invalidateAgentReads();
@@ -159,6 +196,10 @@ export function useWorldEvents(deps: WorldEventsDeps) {
       } catch {
         return;
       }
+      if (ev.type === "org.switched") {
+        handleOrgSwitched();
+        return;
+      }
       if (ev.type === "workspace.reset") {
         if (isLocalFactoryResetInFlight()) return;
         markLocalFactoryResetInFlight(true);
@@ -172,7 +213,7 @@ export function useWorldEvents(deps: WorldEventsDeps) {
             } catch {}
           }
           await clearClientCachesForReset(queryClient);
-          window.location.replace("/world");
+          window.location.replace("/app");
         })();
         return;
       }
@@ -185,7 +226,10 @@ export function useWorldEvents(deps: WorldEventsDeps) {
         return;
       }
       if ((ev.type === "run.failed" || ev.type === "run.timed_out" || ev.type === "run.cancelled") && ev.run_id) {
-        clearLiveRun(ev.run_id);
+        const kept = ev.payload.stopped === true && getLiveRun(ev.run_id)?.blocks.some((block) => block.kind === "text" && block.text.trim());
+        if (kept) markRunCompleted(ev.run_id);
+        else if (ev.type !== "run.cancelled" && ev.agent_id && ev.payload.quiet !== true) failLiveReply(ev.agent_id, ev.run_id, failureFromPayload(ev.type, ev.payload), ev.payload.run_kind);
+        else clearLiveRun(ev.run_id);
       } else if ((ev.type === "run.completed" || ev.type === "aside.answered") && ev.run_id) {
         markRunCompleted(ev.run_id);
       }
@@ -208,6 +252,7 @@ export function useWorldEvents(deps: WorldEventsDeps) {
       if (ev.type === "agent.status" && ev.agent_id) {
         const status = (ev.payload.status as WorldAgent["status"]) ?? "idle";
         const detail = (ev.payload.detail as string | null) ?? null;
+        if (status !== "error") clearFailedReply(ev.agent_id);
         for (const pending of [loadInFlight.current, agentRefreshInFlight.current]) {
           if (pending?.identity === scopeIdentityRef.current) pending.patches.status.set(ev.agent_id, { status, status_detail: detail });
         }
@@ -329,7 +374,7 @@ export function useWorldEvents(deps: WorldEventsDeps) {
         playSound("reply");
       const mine = meRef.current?.id;
       const mentioned = Array.isArray(ev.payload.mentions_users) && mine && (ev.payload.mentions_users as string[]).includes(mine);
-      if (ev.type === "channel.message" && mentioned) {
+      if ((ev.type === "channel.message" || ev.type === "channel.edited") && mentioned) {
         const channelId = ev.payload.channel_id as string;
         actionsRef.current.pushToast({
           id: ev.seq,
@@ -459,6 +504,7 @@ export function useWorldEvents(deps: WorldEventsDeps) {
     window.addEventListener(RECONNECT_EVENT, online);
     document.addEventListener("visibilitychange", revive);
     return () => {
+      cancelled = true;
       window.removeEventListener("focus", revive);
       window.removeEventListener("online", online);
       window.removeEventListener("offline", offline);
@@ -468,7 +514,7 @@ export function useWorldEvents(deps: WorldEventsDeps) {
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       source?.close();
     };
-  }, [queryClient, load, refreshItems, refreshSnapshot, scheduleItems, refreshAgents, invalidateAgentReads, loadNotes, loadChatUnread, scheduleChatUnread, reloadMe, progress]);
+  }, [streamEpoch, queryClient, load, refreshItems, refreshSnapshot, scheduleItems, refreshAgents, invalidateAgentReads, loadNotes, loadChatUnread, scheduleChatUnread, reloadMe, progress]);
 }
 
 export function useLokaEvents({

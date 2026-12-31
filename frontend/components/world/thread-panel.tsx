@@ -466,14 +466,14 @@ export function ThreadPanel({
           <p className="px-4 text-w-sm text-w-muted">This message is gone.</p>
         ) : (
           <>
-            <Row item={root} highlighted={highlighted === root.key} quoteTarget={quoteTarget} handles={handles} people={people} onOpenAgent={onOpenAgent} onOpenPerson={onOpenPerson} onSaved={refresh} />
+            <Row item={root} highlighted={highlighted === root.key} quoteTarget={quoteTarget} handles={handles} people={people} candidates={candidates} onOpenAgent={onOpenAgent} onOpenPerson={onOpenPerson} onSaved={refresh} />
             <div className="my-2 flex items-center gap-2 px-4 text-w-xs text-w-muted">
               <span className="font-semibold text-w-text2">{replies.length === 0 ? "No replies yet" : replies.length === 1 ? "1 reply" : `${replies.length} replies`}</span>
               <span className="h-px flex-1 bg-w-line" />
             </div>
             {replies.map((item) => (
               <Fragment key={item.key}>
-                <Row item={item} fresh={freshReply(item.key)} highlighted={highlighted === item.key} quoteTarget={quoteTarget} handles={handles} people={people} onOpenAgent={onOpenAgent} onOpenPerson={onOpenPerson} onRemove={item.onDelete ? () => remove(item) : undefined} onSaved={refresh} />
+                <Row item={item} fresh={freshReply(item.key)} highlighted={highlighted === item.key} quoteTarget={quoteTarget} handles={handles} people={people} candidates={candidates} onOpenAgent={onOpenAgent} onOpenPerson={onOpenPerson} onRemove={item.onDelete ? () => remove(item) : undefined} onSaved={refresh} />
               </Fragment>
             ))}
             {thinking && (
@@ -550,6 +550,7 @@ function Row({
   quoteTarget,
   handles,
   people,
+  candidates,
   onOpenAgent,
   onOpenPerson,
   onRemove,
@@ -561,6 +562,7 @@ function Row({
   quoteTarget?: string;
   handles: Map<string, WorldAgent>;
   people?: Map<string, Person>;
+  candidates: MentionCandidate[];
   onOpenAgent: (id: string) => void;
   onOpenPerson?: (id: string) => void;
   onRemove?: () => void;
@@ -615,6 +617,7 @@ function Row({
         {editing && item.onEdit ? (
           <MessageEditor
             initial={item.body}
+            candidates={candidates}
             onSave={async (text) => {
               await item.onEdit?.(text);
               setEditing(false);

@@ -226,11 +226,13 @@ export function InAppBrowser({
   agents = [],
   onSplit,
   onWatch,
+  onStartConsumed,
   inTab = false,
 }: {
   visible: boolean;
   onClose: () => void;
   startUrl?: string | null;
+  onStartConsumed?: () => void;
   agents?: WorldAgent[];
   onSplit?: () => void;
   onWatch?: (agentId: string) => void;
@@ -277,8 +279,6 @@ export function InAppBrowser({
   useEffect(() => {
     write(PANES_KEY, JSON.stringify([pane]));
   }, [pane]);
-
-  useLayoutEffect(() => () => void browserApi.close().catch(() => {}), []);
 
   const change = (next: BrowserPane) => {
     if (next.kind === "agent") {
@@ -356,6 +356,7 @@ export function InAppBrowser({
           profile={pane.kind === "web" ? pane.profile : DEFAULT_PROFILE}
           visible={visible}
           startUrl={startUrl ?? null}
+          onStartConsumed={onStartConsumed}
         />
       </div>
     </section>
@@ -1003,7 +1004,7 @@ function AddressField({
         spellCheck={false}
         autoCapitalize="off"
         autoCorrect="off"
-        className={cn(INPUT, "h-8 w-full pl-8 font-medium transition-[color,box-shadow,background-color] duration-150", parts && "text-transparent caret-transparent selection:bg-transparent")}
+        className={cn(INPUT, "h-8 w-full pl-8 font-medium transition-[color,box-shadow,background-color] duration-150", parts && "text-transparent! caret-transparent selection:bg-transparent")}
       />
       <span aria-hidden className="pointer-events-none absolute inset-y-0 left-2.5 grid place-items-center text-w-muted">
         {display?.secure === false ? (

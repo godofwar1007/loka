@@ -158,14 +158,14 @@ export function WorldSplash({ exit = false }: { exit?: boolean }) {
           className="flex flex-col items-center"
         >
           <div className="flex items-center gap-3.5">
-            <LokaMark style={rise(0, "motion-safe:animate-w-sunrise").style} className={cn("h-14 w-14", rise(0, "motion-safe:animate-w-sunrise").className)} />
-            <span style={rise(1).style} className={cn(PIXEL, "text-5xl font-semibold leading-none tracking-[0.02em]", rise(1).className)}>
+            <LokaMark style={rise(0, "motion-safe:animate-w-sunrise").style} className={cn("h-14 w-14 in-data-[loka-return=1]:animate-none!", rise(0, "motion-safe:animate-w-sunrise").className)} />
+            <span style={rise(1).style} className={cn(PIXEL, "text-5xl font-semibold leading-none tracking-[0.02em] in-data-[loka-return=1]:animate-none!", rise(1).className)}>
               Loka
             </span>
           </div>
           <div
             style={rise(2).style}
-            className={cn("mt-7 rounded-xl bg-w-field/80 px-4 py-2 text-w-sm font-medium shadow-[0_10px_30px_-14px_rgb(var(--w-ink)/0.35)] backdrop-blur-xs", rise(2).className)}
+            className={cn("mt-5 text-w-sm font-medium", rise(2).className)}
           >
             <Shimmer style={clock.shimmer}>{reload ? "Rebuilding your world" : "Building your world"}</Shimmer>
           </div>

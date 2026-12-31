@@ -1122,6 +1122,7 @@
       "last_nudged_at": null,
       "nudge_at": null,
       "nudge_count": 0,
+      "org_id": "11111111-2222-4333-8444-000000000001",
       "owner_user_id": "11111111-2222-4333-8444-000000000002",
       "position": null,
       "priority": 2,
@@ -1420,6 +1421,7 @@
   },
   "runner": {
     "app_control": false,
+    "bridge_runner_id": "11111111-2222-4333-8444-000000000004",
     "capabilities": {
       "browser": true,
       "clis": [
@@ -1433,8 +1435,11 @@
     "id": "11111111-2222-4333-8444-000000000004",
     "last_seen_at": "2026-12-11T09:08:40Z",
     "name": "Studio Mac",
+    "org_id": "11111111-2222-4333-8444-000000000001",
     "owner_user_id": "11111111-2222-4333-8444-000000000002",
     "platform": "macos",
+    "remote_environment_id": "env-studio",
+    "remote_url": "https://box.tailnet.ts.net",
     "screen_access": true,
     "shared": false,
     "status": "online"
@@ -1442,6 +1447,7 @@
   "runner_registration": {
     "runner": {
       "app_control": false,
+      "bridge_runner_id": "11111111-2222-4333-8444-000000000004",
       "capabilities": {
         "browser": true,
         "clis": [
@@ -1455,8 +1461,11 @@
       "id": "11111111-2222-4333-8444-000000000004",
       "last_seen_at": "2026-12-11T09:08:40Z",
       "name": "Studio Mac",
+      "org_id": "11111111-2222-4333-8444-000000000001",
       "owner_user_id": "11111111-2222-4333-8444-000000000002",
       "platform": "macos",
+      "remote_environment_id": "env-studio",
+      "remote_url": "https://box.tailnet.ts.net",
       "screen_access": true,
       "shared": false,
       "status": "online"
@@ -1606,6 +1615,7 @@
     "last_nudged_at": "2026-12-11T09:08:40Z",
     "nudge_at": "2026-12-11T09:08:40Z",
     "nudge_count": 1,
+    "org_id": "11111111-2222-4333-8444-000000000001",
     "owner_user_id": "11111111-2222-4333-8444-000000000002",
     "position": 1.0,
     "priority": 1,

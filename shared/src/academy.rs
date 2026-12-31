@@ -64,6 +64,7 @@ pub const SKILL_BANNER_XP: i64 = 100;
 pub struct Attempt {
     pub id: Uuid,
     pub user_id: Uuid,
+    pub org_id: Uuid,
     pub challenge_id: Uuid,
     pub answer: String,
     pub status: String,
@@ -79,6 +80,7 @@ pub struct Attempt {
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct ProgressRow {
     pub user_id: Uuid,
+    pub org_id: Uuid,
     pub xp: i32,
     pub level: i32,
     pub skills: Value,
@@ -192,6 +194,7 @@ pub struct GradeResult {
 pub struct Offer {
     pub id: Uuid,
     pub user_id: Uuid,
+    pub org_id: Uuid,
     pub agent_id: Option<Uuid>,
     pub task_id: Option<Uuid>,
     pub status: String,
@@ -502,7 +505,7 @@ fn card_sql() -> String {
 
 const COACH_SQL: &str = "WITH picks AS (
     SELECT t.c AS id, t.ord FROM unnest($3::uuid[]) WITH ORDINALITY AS t(c, ord)
-    UNION ALL SELECT p.agent_id, 100 FROM world_practice_coach_prefs p WHERE p.user_id = $1 AND p.subject = $4
+    UNION ALL SELECT p.agent_id, 100 FROM world_practice_coach_prefs p WHERE p.user_id = $1 AND p.org_id = $2 AND p.subject = $4
     UNION ALL SELECT COALESCE((SELECT m.main_agent_id FROM org_members m WHERE m.user_id = $1 AND m.org_id = $2),
                               (SELECT u.main_agent_id FROM users u WHERE u.id = $1)), 200
   )
@@ -577,11 +580,12 @@ impl WorldStore {
         }
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT r.title, left(r.body, $3) FROM unnest($1::uuid[]) WITH ORDINALITY AS t(id, ord)
-             JOIN world_reports r ON r.id = t.id WHERE r.owner_user_id = $2 ORDER BY t.ord",
+             JOIN world_reports r ON r.id = t.id WHERE r.owner_user_id = $2 AND ($4::uuid IS NULL OR r.org_id = $4) ORDER BY t.ord",
         )
         .bind(&ids)
         .bind(owner)
         .bind(READING_EXCERPT as i32)
+        .bind(lesson.org_id)
         .fetch_all(self.pool())
         .await?;
         let mut left = READING_TOTAL;
@@ -828,16 +832,18 @@ impl WorldStore {
                 "adventure_id": course.as_ref().map(|c| c.id),
                 "report_id": item.data.get("report_id"),
                 "owner_user_id": owner,
+                "org_id": org,
             })),
             None,
         )
         .await?;
         let offer = sqlx::query_as::<_, Offer>(
             "UPDATE academy_offers SET status = 'ready', challenge_id = $2, ready_at = NOW()
-             WHERE user_id = $1 AND status = 'open' RETURNING *",
+             WHERE user_id = $1 AND org_id = $3 AND status = 'open' RETURNING *",
         )
         .bind(owner)
         .bind(item.id)
+        .bind(org)
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(o) = &offer {
@@ -849,6 +855,7 @@ impl WorldStore {
                     "title": item.name,
                     "minutes": item.data.get("minutes"),
                     "owner_user_id": owner,
+                    "org_id": org,
                 })),
                 None,
             )
@@ -992,6 +999,7 @@ impl WorldStore {
                 "challenges": ids,
                 "region_id": region,
                 "owner_user_id": owner,
+                "org_id": org,
             })),
             None,
         )
@@ -1027,10 +1035,11 @@ impl WorldStore {
         let reading_ids: Vec<Uuid> = data.get("reading").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str()?.parse().ok()).collect()).unwrap_or_default();
         let reading = sqlx::query_as::<_, Reading>(
             "SELECT r.id, r.title, r.kind FROM unnest($1::uuid[]) WITH ORDINALITY AS t(id, ord)
-             JOIN world_reports r ON r.id = t.id WHERE r.owner_user_id = $2 ORDER BY t.ord",
+             JOIN world_reports r ON r.id = t.id WHERE r.owner_user_id = $2 AND ($3::uuid IS NULL OR r.org_id = $3) ORDER BY t.ord",
         )
         .bind(&reading_ids)
         .bind(user)
+        .bind(org)
         .fetch_all(self.pool())
         .await?;
         let coach = match self.coach_for(&item).await? {
@@ -1065,16 +1074,23 @@ impl WorldStore {
         for i in items {
             let challenges: Vec<Uuid> = i.data.get("challenges").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str()?.parse().ok()).collect()).unwrap_or_default();
             let challenges: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT t.id FROM unnest($1::uuid[]) WITH ORDINALITY AS t(id, ord) JOIN world_items c ON c.id = t.id AND c.status <> 'archived' ORDER BY t.ord",
+                "SELECT t.id FROM unnest($1::uuid[]) WITH ORDINALITY AS t(id, ord)
+                 JOIN world_items c ON c.id = t.id AND c.status <> 'archived' AND ($2::uuid IS NULL OR c.org_id = $2)
+                 ORDER BY t.ord",
             )
             .bind(&challenges)
+            .bind(i.org_id)
             .fetch_all(self.pool())
             .await?;
-            let passed: i64 = sqlx::query_scalar("SELECT COUNT(DISTINCT challenge_id) FROM challenge_attempts WHERE user_id = $1 AND status = 'passed' AND challenge_id = ANY($2)")
-                .bind(user)
-                .bind(&challenges)
-                .fetch_one(self.pool())
-                .await?;
+            let passed: i64 = sqlx::query_scalar(
+                "SELECT COUNT(DISTINCT challenge_id) FROM challenge_attempts
+                 WHERE user_id = $1 AND status = 'passed' AND challenge_id = ANY($2) AND ($3::uuid IS NULL OR org_id = $3)",
+            )
+            .bind(user)
+            .bind(&challenges)
+            .bind(i.org_id)
+            .fetch_one(self.pool())
+            .await?;
             let total = challenges.len() as i64;
             out.push(AdventureCard {
                 id: i.id,
@@ -1094,29 +1110,51 @@ impl WorldStore {
         Ok(out)
     }
 
-    pub async fn progress(&self, user: Uuid) -> Result<Progress> {
-        let row = sqlx::query_as::<_, ProgressRow>("SELECT * FROM user_progress WHERE user_id = $1").bind(user).fetch_optional(self.pool()).await?;
+    pub async fn progress(&self, user: Uuid, org: Uuid) -> Result<Progress> {
+        let row = sqlx::query_as::<_, ProgressRow>("SELECT * FROM user_progress WHERE user_id = $1 AND org_id = $2")
+            .bind(user)
+            .bind(org)
+            .fetch_optional(self.pool())
+            .await?;
         let (solved, attempts): (i64, i64) = sqlx::query_as(
-            "SELECT COUNT(DISTINCT challenge_id) FILTER (WHERE status = 'passed'), COUNT(*) FROM challenge_attempts WHERE user_id = $1",
+            "SELECT COUNT(DISTINCT challenge_id) FILTER (WHERE status = 'passed'), COUNT(*) FROM challenge_attempts WHERE user_id = $1 AND org_id = $2",
         )
         .bind(user)
+        .bind(org)
         .fetch_one(self.pool())
         .await?;
-        let on: bool = sqlx::query_scalar("SELECT academy_on FROM users WHERE id = $1").bind(user).fetch_optional(self.pool()).await?.unwrap_or(false);
+        let on: bool = sqlx::query_scalar("SELECT academy_on FROM user_org_integrations WHERE user_id = $1 AND org_id = $2")
+            .bind(user)
+            .bind(org)
+            .fetch_optional(self.pool())
+            .await?
+            .unwrap_or(false);
         let mut view = progress_view(user, row, solved, attempts, Utc::now().date_naive());
         view.academy_on = on;
         Ok(view)
     }
 
-    pub async fn set_academy_on(&self, user: Uuid, on: bool) -> Result<()> {
-        sqlx::query("UPDATE users SET academy_on = $2 WHERE id = $1").bind(user).bind(on).execute(self.pool()).await?;
+    pub async fn set_academy_on(&self, user: Uuid, org: Uuid, on: bool) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO user_org_integrations (user_id, org_id, academy_on) VALUES ($1, $2, $3)
+             ON CONFLICT (user_id, org_id) DO UPDATE SET academy_on = EXCLUDED.academy_on, updated_at = NOW()",
+        )
+        .bind(user)
+        .bind(org)
+        .bind(on)
+        .execute(self.pool())
+        .await?;
         if !on {
-            sqlx::query("UPDATE academy_offers SET status = 'expired' WHERE user_id = $1 AND status = 'open'").bind(user).execute(self.pool()).await?;
+            sqlx::query("UPDATE academy_offers SET status = 'expired' WHERE user_id = $1 AND org_id = $2 AND status = 'open'")
+                .bind(user)
+                .bind(org)
+                .execute(self.pool())
+                .await?;
         }
         Ok(())
     }
 
-    pub async fn submit_attempt(&self, user: Uuid, challenge_id: Uuid, answer: &str) -> std::result::Result<Attempt, AcademyError> {
+    pub async fn submit_attempt(&self, user: Uuid, org: Uuid, challenge_id: Uuid, answer: &str) -> std::result::Result<Attempt, AcademyError> {
         let answer = answer.trim();
         if answer.is_empty() || answer.chars().count() > MAX_ANSWER_CHARS {
             return Err(AcademyError::Invalid(format!("answers are 1 to {MAX_ANSWER_CHARS} characters")));
@@ -1124,7 +1162,7 @@ impl WorldStore {
         let item = self
             .get_item(challenge_id)
             .await?
-            .filter(|i| i.kind == "challenge" && i.status != "archived" && i.owner_user_id == Some(user))
+            .filter(|i| i.kind == "challenge" && i.status != "archived" && i.owner_user_id == Some(user) && i.org_id == Some(org))
             .ok_or(AcademyError::NotFound)?;
         if item.data.get("type").and_then(Value::as_str) == Some(CANVAS) {
             return Err(AcademyError::Invalid("This lesson is answered in its workspace: open it, draw, and press Ready.".into()));
@@ -1134,7 +1172,7 @@ impl WorldStore {
         let graders = if local {
             Vec::new()
         } else {
-            let main = self.main_agent_for(user).await?.map(|m| m.id);
+            let main = self.main_agent_for_in_org(user, org).await?.map(|m| m.id);
             let mut graders: Vec<Uuid> = self.coach_for(&item).await?.into_iter().collect();
             graders.extend(main.filter(|m| !graders.contains(m)));
             if graders.is_empty() {
@@ -1146,10 +1184,11 @@ impl WorldStore {
             graders
         };
         let attempt = sqlx::query_as::<_, Attempt>(
-            "INSERT INTO challenge_attempts (user_id, challenge_id, answer, grader_agent_id) VALUES ($1, $2, $3, $4)
+            "INSERT INTO challenge_attempts (user_id, org_id, challenge_id, answer, grader_agent_id) VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (user_id, challenge_id) WHERE status = 'pending' DO NOTHING RETURNING *",
         )
         .bind(user)
+        .bind(org)
         .bind(challenge_id)
         .bind(answer)
         .bind(graders.first())
@@ -1162,6 +1201,7 @@ impl WorldStore {
                 "challenge_id": challenge_id,
                 "title": item.name,
                 "owner_user_id": user,
+                "org_id": org,
             })),
             None,
         )
@@ -1219,9 +1259,10 @@ impl WorldStore {
         let Some(out) = self.grade_in(&mut tx, attempt_id, grade, error, None).await? else { return Ok(None) };
         tx.commit().await?;
         let (solved, attempts): (i64, i64) = sqlx::query_as(
-            "SELECT COUNT(DISTINCT challenge_id) FILTER (WHERE status = 'passed'), COUNT(*) FROM challenge_attempts WHERE user_id = $1",
+            "SELECT COUNT(DISTINCT challenge_id) FILTER (WHERE status = 'passed'), COUNT(*) FROM challenge_attempts WHERE user_id = $1 AND org_id = $2",
         )
         .bind(out.attempt.user_id)
+        .bind(out.attempt.org_id)
         .fetch_one(self.pool())
         .await?;
         Ok(Some(GradeResult { progress: progress_view(out.attempt.user_id, Some(out.row), solved, attempts, out.today), attempt: out.attempt, unlocks: out.unlocks, level_up: out.level_up }))
@@ -1236,20 +1277,32 @@ impl WorldStore {
             return Ok(None);
         };
         let user = attempt.user_id;
+        let org = attempt.org_id;
         let item = sqlx::query_as::<_, WorldItem>("SELECT * FROM world_items WHERE id = $1").bind(attempt.challenge_id).fetch_one(&mut **tx).await?;
-        sqlx::query("INSERT INTO user_progress (user_id) VALUES ($1) ON CONFLICT DO NOTHING").bind(user).execute(&mut **tx).await?;
-        let row = sqlx::query_as::<_, ProgressRow>("SELECT * FROM user_progress WHERE user_id = $1 FOR UPDATE").bind(user).fetch_one(&mut **tx).await?;
+        sqlx::query("INSERT INTO user_progress (user_id, org_id) VALUES ($1, $2) ON CONFLICT (user_id, org_id) DO NOTHING")
+            .bind(user)
+            .bind(org)
+            .execute(&mut **tx)
+            .await?;
+        let row = sqlx::query_as::<_, ProgressRow>("SELECT * FROM user_progress WHERE user_id = $1 AND org_id = $2 FOR UPDATE")
+            .bind(user)
+            .bind(org)
+            .fetch_one(&mut **tx)
+            .await?;
         let (status, score, feedback) = match (&grade, error) {
             (Some(g), _) => (if g.passed { "passed" } else { "failed" }, g.score, g.feedback.clone()),
             (None, e) => ("error", None, e.unwrap_or("Grading failed.").to_string()),
         };
         let passed = status == "passed";
         let first_pass = passed
-            && !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM challenge_attempts WHERE user_id = $1 AND challenge_id = $2 AND status = 'passed')")
-                .bind(user)
-                .bind(attempt.challenge_id)
-                .fetch_one(&mut **tx)
-                .await?;
+            && !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM challenge_attempts WHERE user_id = $1 AND org_id = $2 AND challenge_id = $3 AND status = 'passed')",
+            )
+            .bind(user)
+            .bind(org)
+            .bind(attempt.challenge_id)
+            .fetch_one(&mut **tx)
+            .await?;
         let today = Utc::now().date_naive();
         let streak = if passed { next_streak(row.last_active_day, today, row.streak) } else { row.streak };
         let base = item.data.get("xp").and_then(Value::as_i64).unwrap_or(0) as i32;
@@ -1291,11 +1344,14 @@ impl WorldStore {
                 if let Some(a) = sqlx::query_as::<_, WorldItem>("SELECT * FROM world_items WHERE id = $1 AND kind = 'adventure'").bind(adv).fetch_optional(&mut **tx).await? {
                     let ids: Vec<Uuid> = a.data.get("challenges").and_then(Value::as_array).map(|x| x.iter().filter_map(|v| v.as_str()?.parse().ok()).collect()).unwrap_or_default();
                     let open: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM world_items WHERE id = ANY($1) AND status <> 'archived'").bind(&ids).fetch_all(&mut **tx).await?;
-                    let done: i64 = sqlx::query_scalar("SELECT COUNT(DISTINCT challenge_id) FROM challenge_attempts WHERE user_id = $1 AND status = 'passed' AND challenge_id = ANY($2)")
-                        .bind(user)
-                        .bind(&open)
-                        .fetch_one(&mut **tx)
-                        .await?;
+                    let done: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(DISTINCT challenge_id) FROM challenge_attempts WHERE user_id = $1 AND org_id = $2 AND status = 'passed' AND challenge_id = ANY($3)",
+                    )
+                    .bind(user)
+                    .bind(org)
+                    .bind(&open)
+                    .fetch_one(&mut **tx)
+                    .await?;
                     let trophy = format!("trophy:{}", a.id);
                     if !open.is_empty() && done >= open.len() as i64 && !has(&have, &trophy) {
                         let u = json!({ "id": trophy, "kind": "decoration", "name": format!("{} trophy", a.name), "at": Utc::now() });
@@ -1307,11 +1363,12 @@ impl WorldStore {
             }
         }
         let row = sqlx::query_as::<_, ProgressRow>(
-            "UPDATE user_progress SET xp = $2, level = $3, skills = $4, streak = $5, best_streak = GREATEST(best_streak, $5),
-               last_active_day = CASE WHEN $6 THEN $7 ELSE last_active_day END, unlocks = $8, updated_at = NOW()
-             WHERE user_id = $1 RETURNING *",
+            "UPDATE user_progress SET xp = $3, level = $4, skills = $5, streak = $6, best_streak = GREATEST(best_streak, $6),
+               last_active_day = CASE WHEN $7 THEN $8 ELSE last_active_day END, unlocks = $9, updated_at = NOW()
+             WHERE user_id = $1 AND org_id = $2 RETURNING *",
         )
         .bind(user)
+        .bind(org)
         .bind(xp)
         .bind(level)
         .bind(&skills)
@@ -1342,15 +1399,16 @@ impl WorldStore {
                 "streak": row.streak,
                 "unlocks": fresh,
                 "owner_user_id": user,
+                "org_id": org,
             })),
             None,
         )
         .await?;
         for u in &fresh {
-            emit_in(tx, &NewEvent::new("academy.unlocked").actor(Some(user)).payload(json!({ "unlock": u, "owner_user_id": user })), None).await?;
+            emit_in(tx, &NewEvent::new("academy.unlocked").actor(Some(user)).payload(json!({ "unlock": u, "owner_user_id": user, "org_id": org })), None).await?;
         }
         if let Some(course) = completed {
-            emit_in(tx, &NewEvent::new("adventure.completed").actor(Some(user)).payload(json!({ "adventure_id": course.id, "title": course.name, "owner_user_id": user })), None).await?;
+            emit_in(tx, &NewEvent::new("adventure.completed").actor(Some(user)).payload(json!({ "adventure_id": course.id, "title": course.name, "owner_user_id": user, "org_id": org })), None).await?;
             if let Some(org) = course.org_id {
                 let skill = course.data.get("skill").and_then(Value::as_str).unwrap_or(&skill).to_string();
                 let candidates = coach_candidates(&course.data, None);
@@ -1367,6 +1425,7 @@ impl WorldStore {
                             "last_lesson": item.name,
                             "author": author.unwrap_or_else(|| "Your person".into()),
                             "owner_user_id": user,
+                            "org_id": org,
                         })),
                         Some((coach, "course.next")),
                     )
@@ -1377,25 +1436,40 @@ impl WorldStore {
         Ok(Some(GradeOutcome { attempt, row, unlocks: fresh, level_up, today }))
     }
 
-    pub async fn request_offer(&self, user: Uuid, task: Option<Uuid>) -> std::result::Result<OfferOutcome, AcademyError> {
-        let on: bool = sqlx::query_scalar("SELECT academy_on FROM users WHERE id = $1").bind(user).fetch_optional(self.pool()).await?.unwrap_or(false);
+    pub async fn request_offer(&self, user: Uuid, org: Uuid, task: Option<Uuid>) -> std::result::Result<OfferOutcome, AcademyError> {
+        let on: bool = sqlx::query_scalar("SELECT academy_on FROM user_org_integrations WHERE user_id = $1 AND org_id = $2")
+            .bind(user)
+            .bind(org)
+            .fetch_optional(self.pool())
+            .await?
+            .unwrap_or(false);
         if !on {
             return Err(AcademyError::Off);
         }
-        sqlx::query("UPDATE academy_offers SET status = 'expired' WHERE user_id = $1 AND status = 'open' AND created_at < NOW() - make_interval(mins => $2::int)")
+        sqlx::query(
+            "UPDATE academy_offers SET status = 'expired'
+             WHERE user_id = $1 AND org_id = $2 AND status = 'open' AND created_at < NOW() - make_interval(mins => $3::int)",
+        )
+        .bind(user)
+        .bind(org)
+        .bind(OFFER_TTL_MINUTES as i32)
+        .execute(self.pool())
+        .await?;
+        if let Some(open) = sqlx::query_as::<_, Offer>("SELECT * FROM academy_offers WHERE user_id = $1 AND org_id = $2 AND status = 'open'")
             .bind(user)
-            .bind(OFFER_TTL_MINUTES as i32)
-            .execute(self.pool())
-            .await?;
-        if let Some(open) = sqlx::query_as::<_, Offer>("SELECT * FROM academy_offers WHERE user_id = $1 AND status = 'open'").bind(user).fetch_optional(self.pool()).await? {
+            .bind(org)
+            .fetch_optional(self.pool())
+            .await?
+        {
             return Ok(OfferOutcome { offer: open, created: false });
         }
         let (today, recent): (i64, bool) = sqlx::query_as(
             "SELECT COUNT(*) FILTER (WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'),
-                    COALESCE(bool_or(created_at > NOW() - make_interval(mins => $2::int)), FALSE)
-             FROM academy_offers WHERE user_id = $1",
+                    COALESCE(bool_or(created_at > NOW() - make_interval(mins => $3::int)), FALSE)
+             FROM academy_offers WHERE user_id = $1 AND org_id = $2",
         )
         .bind(user)
+        .bind(org)
         .bind(OFFER_GAP_MINUTES as i32)
         .fetch_one(self.pool())
         .await?;
@@ -1411,32 +1485,39 @@ impl WorldStore {
              FROM session_runs r
              JOIN agent_tasks t ON t.id = r.task_id
              JOIN agent_profiles a ON a.id = r.agent_id
-             WHERE a.owner_user_id = $1 AND r.status IN ('queued', 'running') AND r.kind IN ('task', 'followup', 'review')
+             WHERE a.owner_user_id = $1 AND a.org_id = $3 AND t.org_id = $3
+               AND r.status IN ('queued', 'running') AND r.kind IN ('task', 'followup', 'review')
                AND ($2::uuid IS NULL OR t.id = $2)
              ORDER BY r.created_at DESC LIMIT 1",
         )
         .bind(user)
         .bind(task)
+        .bind(org)
         .fetch_optional(self.pool())
         .await?;
         let (task_id, title, description, repo, worker) = quest.ok_or(AcademyError::NoQuest)?;
-        let main = self.main_agent_for(user).await?.ok_or_else(|| AcademyError::Blocked("you have no main agent yet".into()))?;
+        let main = self.main_agent_for_in_org(user, org).await?.ok_or_else(|| AcademyError::Blocked("you have no main agent yet".into()))?;
         if let Some(reason) = self.spend_blocker(main.id).await? {
             return Err(AcademyError::Blocked(reason));
         }
         let mut tx = self.pool().begin().await?;
         let Some(offer) = sqlx::query_as::<_, Offer>(
-            "INSERT INTO academy_offers (user_id, agent_id, task_id) VALUES ($1, $2, $3)
-             ON CONFLICT (user_id) WHERE status = 'open' DO NOTHING RETURNING *",
+            "INSERT INTO academy_offers (user_id, org_id, agent_id, task_id) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (user_id, org_id) WHERE status = 'open' DO NOTHING RETURNING *",
         )
         .bind(user)
+        .bind(org)
         .bind(main.id)
         .bind(task_id)
         .fetch_optional(&mut *tx)
         .await?
         else {
             drop(tx);
-            let open = sqlx::query_as::<_, Offer>("SELECT * FROM academy_offers WHERE user_id = $1 AND status = 'open'").bind(user).fetch_one(self.pool()).await?;
+            let open = sqlx::query_as::<_, Offer>("SELECT * FROM academy_offers WHERE user_id = $1 AND org_id = $2 AND status = 'open'")
+                .bind(user)
+                .bind(org)
+                .fetch_one(self.pool())
+                .await?;
             return Ok(OfferOutcome { offer: open, created: false });
         };
         emit_in(
@@ -1449,6 +1530,7 @@ impl WorldStore {
                 "repo": repo,
                 "worker": worker,
                 "owner_user_id": user,
+                "org_id": org,
             })),
             Some((main.id, "academy.offer")),
         )
@@ -1605,8 +1687,8 @@ mod tests {
         let other = person(&pool).await?;
         let (cache, _) = store.create_challenge(me, ORG, None, &rubric("Cache design"), None).await?;
         assert!(store.challenge_cards(other, None).await?.is_empty(), "challenges are private to their person");
-        assert!(matches!(store.submit_attempt(other, cache.id, "x").await, Err(AcademyError::NotFound)));
-        assert!(matches!(store.submit_attempt(me, cache.id, "x").await, Err(AcademyError::Blocked(_))), "rubric grading needs a main agent");
+        assert!(matches!(store.submit_attempt(other, ORG, cache.id, "x").await, Err(AcademyError::NotFound)));
+        assert!(matches!(store.submit_attempt(me, ORG, cache.id, "x").await, Err(AcademyError::Blocked(_))), "rubric grading needs a main agent");
 
         let first = pending(&pool, me, cache.id).await?;
         assert!(pending(&pool, me, cache.id).await.is_err(), "one pending attempt per challenge");
@@ -1652,13 +1734,13 @@ mod tests {
         let (q1, _) = store.create_challenge(me, ORG, None, &json!({ "title": "Ports", "type": "quiz", "prompt": "HTTPS port?", "skill": "networking", "choices": ["80", "443"], "correct": [2] }), None).await?;
         let (q2, _) = store.create_challenge(me, ORG, None, &json!({ "title": "DNS", "type": "quiz", "prompt": "DNS port?", "skill": "networking", "choices": ["53", "22"], "correct": [1] }), None).await?;
         let trip = store.create_course(me, ORG, None, &json!({ "title": "Packet trip", "story": "Follow a packet", "challenges": [q1.id.to_string(), "DNS"] }), None).await?;
-        let wrong = store.submit_attempt(me, q1.id, "1").await.map_err(|e| anyhow!("{e:?}"))?;
+        let wrong = store.submit_attempt(me, ORG, q1.id, "1").await.map_err(|e| anyhow!("{e:?}"))?;
         assert_eq!(wrong.status, "failed");
-        assert_eq!(store.submit_attempt(me, q1.id, "443").await.map_err(|e| anyhow!("{e:?}"))?.status, "passed");
-        assert_eq!(store.submit_attempt(me, q2.id, "a").await.map_err(|e| anyhow!("{e:?}"))?.status, "passed");
+        assert_eq!(store.submit_attempt(me, ORG, q1.id, "443").await.map_err(|e| anyhow!("{e:?}"))?.status, "passed");
+        assert_eq!(store.submit_attempt(me, ORG, q2.id, "a").await.map_err(|e| anyhow!("{e:?}"))?.status, "passed");
         let adv = store.adventures_for(me, None).await?.into_iter().find(|a| a.id == trip.id).unwrap();
         assert!(adv.completed);
-        let progress = store.progress(me).await?;
+        let progress = store.progress(me, ORG).await?;
         assert!(progress.unlocks.as_array().unwrap().iter().any(|u| u["id"] == json!(format!("trophy:{}", trip.id))));
         let completed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM world_events WHERE type = 'adventure.completed' AND payload->>'owner_user_id' = $1")
             .bind(me.to_string())
@@ -1683,9 +1765,9 @@ mod tests {
         };
         let store = WorldStore::new(pool.clone());
         let me = person(&pool).await?;
-        assert!(matches!(store.request_offer(me, None).await, Err(AcademyError::Off)));
-        sqlx::query("UPDATE users SET academy_on = true WHERE id = $1").bind(me).execute(&pool).await?;
-        assert!(matches!(store.request_offer(me, None).await, Err(AcademyError::NoQuest)));
+        assert!(matches!(store.request_offer(me, ORG, None).await, Err(AcademyError::Off)));
+        store.set_academy_on(me, ORG, true).await?;
+        assert!(matches!(store.request_offer(me, ORG, None).await, Err(AcademyError::NoQuest)));
         let slug = format!("main-{}", &me.to_string()[..8]);
         let main: Uuid = sqlx::query_scalar("INSERT INTO agent_profiles (slug, name, cli, model, owner_user_id) VALUES ($1, 'Main', 'claude', 'sonnet', $2) RETURNING id")
             .bind(&slug)
@@ -1710,7 +1792,7 @@ mod tests {
             .bind(task)
             .execute(&pool)
             .await?;
-        let first = store.request_offer(me, None).await.map_err(|e| anyhow!("{e:?}"))?;
+        let first = store.request_offer(me, ORG, None).await.map_err(|e| anyhow!("{e:?}"))?;
         assert!(first.created);
         assert_eq!(first.offer.task_id, Some(task));
         let inbox: Value = sqlx::query_scalar("SELECT payload FROM agent_inbox WHERE agent_id = $1 AND kind = 'academy.offer'")
@@ -1719,7 +1801,7 @@ mod tests {
             .await?;
         assert_eq!(inbox["from_owner"], json!(true));
         assert_eq!(inbox["title"], "Build the rate limiter");
-        let same = store.request_offer(me, None).await.map_err(|e| anyhow!("{e:?}"))?;
+        let same = store.request_offer(me, ORG, None).await.map_err(|e| anyhow!("{e:?}"))?;
         assert!(!same.created);
         assert_eq!(same.offer.id, first.offer.id);
 
@@ -1729,13 +1811,17 @@ mod tests {
         let offer = offer.expect("the open offer is answered");
         assert_eq!((offer.status.as_str(), offer.challenge_id), ("ready", Some(item.id)));
         assert_eq!(item.data["task_id"], json!(task));
-        assert!(matches!(store.request_offer(me, None).await, Err(AcademyError::Limited(_))), "offers are spaced out");
+        assert!(matches!(store.request_offer(me, ORG, None).await, Err(AcademyError::Limited(_))), "offers are spaced out");
 
-        sqlx::query("UPDATE academy_offers SET created_at = NOW() - interval '1 hour' WHERE user_id = $1").bind(me).execute(&pool).await?;
+        sqlx::query("UPDATE academy_offers SET created_at = NOW() - interval '1 hour' WHERE user_id = $1 AND org_id = $2").bind(me).bind(ORG).execute(&pool).await?;
         for _ in 0..3 {
-            sqlx::query("INSERT INTO academy_offers (user_id, status, created_at) VALUES ($1, 'expired', NOW() - interval '1 hour')").bind(me).execute(&pool).await?;
+            sqlx::query("INSERT INTO academy_offers (user_id, org_id, status, created_at) VALUES ($1, $2, 'expired', NOW() - interval '1 hour')")
+                .bind(me)
+                .bind(ORG)
+                .execute(&pool)
+                .await?;
         }
-        assert!(matches!(store.request_offer(me, None).await, Err(AcademyError::Limited(_))), "a few offers per day at most");
+        assert!(matches!(store.request_offer(me, ORG, None).await, Err(AcademyError::Limited(_))), "a few offers per day at most");
         Ok(())
     }
 

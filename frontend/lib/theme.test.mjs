@@ -14,7 +14,7 @@ function loadTheme(context = {}) {
   return module.exports;
 }
 
-function boot(stored = {}, dark = true, pathname = "/world") {
+function boot(stored = {}, dark = true, pathname = "/app") {
   const listeners = {};
   const data = new Map(Object.entries(stored));
   const root = { dataset: {}, style: {}, classList: { toggle() {} } };

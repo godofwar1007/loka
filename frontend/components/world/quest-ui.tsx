@@ -4,18 +4,19 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { createPortal } from "react-dom";
 import { Command } from "cmdk";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
-import { MagnifyingGlass, Robot, User, UserCircleDashed, WarningCircle, X } from "@phosphor-icons/react";
+import { CaretDown, CaretRight, MagnifyingGlass, Robot, Scroll, User, UserCircleDashed, WarningCircle, X } from "@phosphor-icons/react";
+import { formatDuration } from "@/lib/duration";
 import { cn } from "@/lib/utils";
 import { worldApi, WorldApiError, type Person, type QuestPatch, type QuestTiming, type TaskBrief, type WorldAgent } from "@/lib/world";
 import { usePeopleQuery } from "@/lib/world-queries";
 import { SOLO } from "@/lib/edition";
 import type { Role } from "./hud";
-import { BOTTOM_TOAST_MOTION } from "./motion";
+import { BOTTOM_TOAST_MOTION, MODAL_MOTION, SCRIM_MOTION } from "./motion";
 import { BTN, BTN_PRIMARY, BTN_SECONDARY, BTN_SECONDARY_SM, FOCUS, INPUT, MODAL, PILL_DANGER, PILL_INFO, PILL_NEUTRAL, PILL_OK, PILL_WARN, SCRIM, SEGMENT, SEGMENT_ITEM, SEGMENT_OFF, SEGMENT_ON } from "./styles";
 import { Keycap } from "./keycap";
 import { AgentFace, PersonAvatar } from "./channel-ui";
 import { TOAST_CARD, TOAST_INNER, TOAST_TILE } from "./toast-kit";
-import { Switch } from "./settings-shell";
+import { CloseButton, Switch } from "./settings-shell";
 import { WSelect, TextArea } from "./controls";
 
 export interface QuestViewer {
@@ -45,10 +46,7 @@ export function paceLabel(pace: string | null | undefined): string {
 }
 
 function secs(value: unknown): string {
-  const n = typeof value === "number" ? Math.max(0, Math.round(value)) : 0;
-  if (n < 60) return `${n}s`;
-  if (n < 3600) return `${Math.floor(n / 60)}m${n % 60 ? ` ${n % 60}s` : ""}`;
-  return `${Math.floor(n / 3600)}h ${Math.round((n % 3600) / 60)}m`;
+  return formatDuration(typeof value === "number" ? Math.round(value) : 0);
 }
 
 export function formatTiming(timing: QuestTiming | null | undefined): string {
@@ -67,7 +65,15 @@ export function formatTiming(timing: QuestTiming | null | undefined): string {
 
 export function StatusIcon({ status, size = 14 }: { status: string; size?: number }) {
   const group = statusGroup(status);
-  const ring = { todo: "#8a705a", in_progress: "#0fa3a3", review: "#d99a1e", done: "#0e8f63", failed: "#e0663d", cancelled: "#a08870" }[group] ?? "#8a705a";
+  const ring =
+    {
+      todo: "rgb(var(--w-muted))",
+      in_progress: "rgb(var(--w-link))",
+      review: "rgb(var(--w-warn))",
+      done: "rgb(var(--w-ok))",
+      failed: "rgb(var(--w-danger))",
+      cancelled: "rgb(var(--w-faint))",
+    }[group] ?? "rgb(var(--w-muted))";
   return (
     <svg viewBox="0 0 14 14" width={size} height={size} aria-hidden className="shrink-0">
       {group === "todo" && <circle cx="7" cy="7" r="5.5" style={{ fill: "rgb(var(--w-card))" }} stroke={ring} strokeWidth="1.8" strokeDasharray={status === "todo" ? undefined : "2 1.6"} />}
@@ -78,16 +84,16 @@ export function StatusIcon({ status, size = 14 }: { status: string; size?: numbe
         </>
       )}
       {(group === "done" || group === "failed" || group === "cancelled") && <circle cx="7" cy="7" r="6.2" fill={ring} />}
-      {group === "done" && <path d="M4.2 7.2 L6.2 9.1 L9.9 5.1" fill="none" stroke="#fff8ea" strokeWidth="1.8" strokeLinecap="square" />}
-      {group === "failed" && <path d="M7 3.6 V7.8 M7 9.4 V10.4" stroke="#fff8ea" strokeWidth="1.8" />}
-      {group === "cancelled" && <path d="M4.8 4.8 L9.2 9.2 M9.2 4.8 L4.8 9.2" stroke="#fff8ea" strokeWidth="1.7" />}
+      {group === "done" && <path d="M4.2 7.2 L6.2 9.1 L9.9 5.1" fill="none" style={{ stroke: "rgb(var(--w-card))" }} strokeWidth="1.8" strokeLinecap="square" />}
+      {group === "failed" && <path d="M7 3.6 V7.8 M7 9.4 V10.4" style={{ stroke: "rgb(var(--w-card))" }} strokeWidth="1.8" />}
+      {group === "cancelled" && <path d="M4.8 4.8 L9.2 9.2 M9.2 4.8 L4.8 9.2" style={{ stroke: "rgb(var(--w-card))" }} strokeWidth="1.7" />}
     </svg>
   );
 }
 
-export function StatusBadge({ status, label, size = 12 }: { status: string; label?: string; size?: number }) {
+export function statusTone(status: string): string {
   const group = statusGroup(status);
-  const tone = {
+  return {
     todo: PILL_NEUTRAL,
     in_progress: PILL_INFO,
     review: PILL_WARN,
@@ -95,8 +101,11 @@ export function StatusBadge({ status, label, size = 12 }: { status: string; labe
     failed: PILL_DANGER,
     cancelled: PILL_NEUTRAL,
   }[group] ?? PILL_NEUTRAL;
+}
+
+export function StatusBadge({ status, label, size = 11, className, title }: { status: string; label?: string; size?: number; className?: string; title?: string }) {
   return (
-    <span className={cn(tone, "shrink-0 py-0.5")}>
+    <span className={cn(statusTone(status), "shrink-0", className)} title={title}>
       <StatusIcon status={status} size={size} />
       {label ?? statusLabel(status)}
     </span>
@@ -594,8 +603,13 @@ export function NewTaskDialog(props: {
   onClose: () => void;
   onCreate: (draft: NewTaskDraft) => Promise<void> | void;
 }) {
-  if (!props.open) return null;
-  return <NewTaskDialogBody {...props} />;
+  if (typeof document === "undefined") return null;
+  return createPortal(
+    <AnimatePresence>
+      {props.open && <NewTaskDialogBody key="new-task" {...props} />}
+    </AnimatePresence>,
+    document.body,
+  );
 }
 
 function NewTaskDialogBody({
@@ -629,6 +643,7 @@ function NewTaskDialogBody({
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [handoffNote, setHandoffNote] = useState("");
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [persistent, setPersistent] = useState(false);
   const [deadlineMinutes, setDeadlineMinutes] = useState("360");
   const [verifyCommand, setVerifyCommand] = useState("");
@@ -675,31 +690,40 @@ function NewTaskDialogBody({
       handoff_note: handoffNote.trim() || null,
       persistent: kind === "agent" && persistent,
       deadline_minutes: kind === "agent" && persistent ? Number(deadlineMinutes) : undefined,
-      verify_command: kind === "agent" && persistent ? verifyCommand.trim() || null : null,
+      verify_command: kind === "agent" ? verifyCommand.trim() || null : null,
     };
     onClose();
     void Promise.resolve(onCreate(draft)).catch(() => {});
   };
 
-  return createPortal(
-    <div
+  return (
+    <motion.div
+      {...SCRIM_MOTION}
       className={cn(SCRIM, "z-95")}
-      onMouseDown={(e) => {
+      onPointerDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div role="dialog" aria-modal="true" aria-label="New task" className={cn(MODAL, "max-h-[calc(100svh-2rem)] max-w-[32rem] p-5")}>
-        <div className="flex items-start justify-between gap-3">
-          <div>
+      <motion.div
+        {...MODAL_MOTION}
+        role="dialog"
+        aria-modal="true"
+        aria-label="New task"
+        className={cn(MODAL, "flex max-h-[calc(100svh-2rem)] max-w-lg flex-col overflow-hidden")}
+      >
+        <header className="flex shrink-0 items-start gap-3 border-b border-w-line px-5 py-4">
+          <span aria-hidden className="grid size-10 shrink-0 place-items-center rounded-xl border-2 border-w-ink bg-w-aqua text-w-link shadow-[0_2px_0_rgb(var(--w-ink))]">
+            <Scroll size={19} weight="duotone" />
+          </span>
+          <div className="min-w-0 flex-1">
             <h2 className="text-w-lg font-semibold leading-tight text-w-strong">New task</h2>
             <p className="mt-0.5 text-w-xs text-w-muted">Assign work to an agent or hand it directly to a teammate.</p>
           </div>
-          <button type="button" onClick={onClose} aria-label="Close" className={cn("grid h-8 w-8 shrink-0 place-items-center rounded-lg text-w-muted transition-colors hover:bg-w-sand hover:text-w-text", FOCUS)}>
-            <X size={15} weight="bold" />
-          </button>
-        </div>
+          <CloseButton onClose={onClose} />
+        </header>
 
-        <form onSubmit={submit} className="mt-4 space-y-3.5">
+        <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
+          <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto p-5">
           <div>
             <label htmlFor="new-task-title" className="mb-1 block text-w-xs font-semibold text-w-text2">Title</label>
             <input
@@ -819,27 +843,28 @@ function NewTaskDialogBody({
           </div>
 
           {kind === "agent" && (
-            <div className="rounded-lg border border-w-line2 bg-w-card/55 p-3">
-              <div className="flex items-center justify-between gap-3">
-                <span>
-                  <span className="block text-w-sm font-semibold text-w-strong">Persistent reasoning</span>
-                  <span className="mt-0.5 block text-w-xs text-w-muted">Keep trying and verifying until the deadline.</span>
+            <div className="rounded-lg border border-w-line2 bg-w-card/55">
+              <button
+                type="button"
+                aria-expanded={advancedOpen}
+                onClick={() => setAdvancedOpen((open) => !open)}
+                className={cn(
+                  "flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2.5 text-left transition-colors hover:bg-w-sand/30",
+                  FOCUS,
+                )}
+              >
+                <span className="inline-flex items-center gap-1.5 text-w-xs font-semibold text-w-text2">
+                  {advancedOpen ? <CaretDown size={13} weight="bold" /> : <CaretRight size={13} weight="bold" />}
+                  Advanced options
                 </span>
-                <Switch checked={persistent} onChange={setPersistent} label="Persistent reasoning" />
-              </div>
-              {persistent && (
-                <div className="mt-3 grid gap-3 border-t border-w-line pt-3 @md:grid-cols-[8rem_minmax(0,1fr)]">
-                  <label className="block">
-                    <span className="mb-1 block text-w-xs font-semibold text-w-text2">Deadline</span>
-                    <WSelect
-                      size="sm"
-                      ariaLabel="Persistent reasoning deadline"
-                      value={deadlineMinutes}
-                      onChange={setDeadlineMinutes}
-                      options={PERSISTENT_DEADLINES}
-                      className="w-full"
-                    />
-                  </label>
+                {!advancedOpen && (verifyCommand.trim() || persistent) && (
+                  <span className="truncate text-w-2xs text-w-muted">
+                    {[verifyCommand.trim() ? "Verify command" : null, persistent ? "Persistent" : null].filter(Boolean).join(", ")}
+                  </span>
+                )}
+              </button>
+              {advancedOpen && (
+                <div className="space-y-3 border-t border-w-line px-3 py-3">
                   <label htmlFor="new-task-verify" className="block">
                     <span className="mb-1 block text-w-xs font-semibold text-w-text2">Verify command <span className="font-normal text-w-muted">(optional)</span></span>
                     <input
@@ -848,10 +873,35 @@ function NewTaskDialogBody({
                       maxLength={1000}
                       value={verifyCommand}
                       onChange={(e) => setVerifyCommand(e.target.value)}
-                      placeholder="npm test"
+                      placeholder="cargo test or npm test"
                       className={cn(INPUT, "h-8! w-full py-1! font-mono text-w-xs!")}
                     />
+                    <span className="mt-1 block text-w-2xs text-w-muted">Runs in the sandbox after work finishes and blocks completion if it fails.</span>
                   </label>
+                  <div className="border-t border-w-line pt-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <span>
+                        <span className="block text-w-sm font-semibold text-w-strong">Persistent reasoning</span>
+                        <span className="mt-0.5 block text-w-xs text-w-muted">Keep trying and verifying until the deadline.</span>
+                      </span>
+                      <Switch checked={persistent} onChange={setPersistent} label="Persistent reasoning" />
+                    </div>
+                    {persistent && (
+                      <div className="mt-3 max-w-40">
+                        <label className="block">
+                          <span className="mb-1 block text-w-xs font-semibold text-w-text2">Deadline</span>
+                          <WSelect
+                            size="sm"
+                            ariaLabel="Persistent reasoning deadline"
+                            value={deadlineMinutes}
+                            onChange={setDeadlineMinutes}
+                            options={PERSISTENT_DEADLINES}
+                            className="w-full"
+                          />
+                        </label>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -873,17 +923,17 @@ function NewTaskDialogBody({
           </div>
 
           {error && <p className="text-w-xs font-medium text-w-danger">{error}</p>}
+          </div>
 
-          <div className="flex items-center justify-end gap-2 pt-1">
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t-2 border-dashed border-w-line2 bg-w-sand/30 px-5 py-3.5">
             <button type="button" onClick={onClose} className={BTN_SECONDARY}>Cancel</button>
             <button type="submit" disabled={!canSubmit} className={BTN_PRIMARY}>
               Create task
             </button>
           </div>
         </form>
-      </div>
-    </div>,
-    document.body,
+      </motion.div>
+    </motion.div>
   );
 }
 

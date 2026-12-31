@@ -14,6 +14,7 @@ pub use adapter::{
 };
 
 use anyhow::Result;
+use loka_shared::context_budget::CompactionStats;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -1500,6 +1501,7 @@ const STDERR_TAIL: usize = 4000;
 
 tokio::task_local! {
     static SPAWN_SINK: crate::mcp_hub::Pids;
+    static COMPACTION_SINK: CompactionSink;
 }
 
 const RUN_FILE_PREFIXES: [&str; 8] = [
@@ -3799,6 +3801,35 @@ mod tests {
 
 pub const COMPACT_PROMPT: &str = "/compact";
 
+pub const COMPACT_INSTRUCTIONS: &str = "Write one short working summary of about 4,000 tokens, never over 6,000. Keep only what is still needed: active goals and the next step, open quest, task and report IDs, unresolved decisions and blockers, standing instructions and promises that still hold, and the exact file paths, branches, PR numbers and commit SHAs still in use. Drop resolved items, finished work, raw tool output, code listings and long message quotes. If the conversation starts with an earlier summary, distill it together with what is new: never copy it, append to it or carry its sections over word for word. This limit overrides any request to be exhaustive or to list every message.";
+
+static BOUNDED_COMPACT_PROMPT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!("{COMPACT_PROMPT} {COMPACT_INSTRUCTIONS}"));
+
+pub type CompactionSink = std::sync::Arc<std::sync::Mutex<Option<CompactionStats>>>;
+
+pub fn compaction_prompt<'a>(backend: &str, prompt: &'a str) -> &'a str {
+    let rpc = registry().for_cli(backend).is_none_or(|adapter| adapter.capabilities().explicit_compaction_run);
+    if prompt == COMPACT_PROMPT && !rpc { &BOUNDED_COMPACT_PROMPT } else { prompt }
+}
+
+pub async fn collect_compaction<F: std::future::Future>(sink: CompactionSink, future: F) -> F::Output {
+    COMPACTION_SINK.scope(sink, future).await
+}
+
+pub fn note_compaction(update: impl FnOnce(&mut CompactionStats)) {
+    let _ = COMPACTION_SINK.try_with(|sink| update(sink.lock().unwrap().get_or_insert_default()));
+}
+
+pub async fn timed_compaction<T>(run: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    let started = Instant::now();
+    let result = run.await;
+    note_compaction(|stats| {
+        stats.duration_ms = started.elapsed().as_millis() as u64;
+        stats.failed = result.is_err();
+    });
+    result
+}
+
 pub fn compaction_run(backend: &str, opts: &CliOptions<'_>) -> bool {
     registry()
         .for_cli(backend)
@@ -3820,7 +3851,7 @@ pub async fn run_compacting(backend: &str, opts: CliOptions<'_>, compact_first: 
     if compacts_first(compact_first, &opts) {
         let compaction = CliOptions {
             working_dir: opts.working_dir,
-            prompt: COMPACT_PROMPT,
+            prompt: compaction_prompt(backend, COMPACT_PROMPT),
             system_prompt: opts.system_prompt,
             allowed_tools: opts.allowed_tools,
             max_turns: 1,
@@ -3844,7 +3875,7 @@ pub async fn run_compacting(backend: &str, opts: CliOptions<'_>, compact_first: 
             provider_keys: opts.provider_keys.clone(),
             readable_files: opts.readable_files.clone(),
         };
-        let compacted = match run(backend, compaction).await {
+        let compacted = match timed_compaction(run(backend, compaction)).await {
             Ok(compacted) => {
                 info!(backend, "Compacted the session before sending the next request");
                 Some(compacted)

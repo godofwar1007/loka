@@ -106,7 +106,7 @@ pub fn clean_name(name: &str) -> Result<String> {
 const COLUMNS: &str = "id, name, prefix, scope, agent_ids, created_at, expires_at, last_used_at, revoked_at";
 
 impl WorldStore {
-    pub async fn create_api_token(&self, user_id: Uuid, name: &str, scope: Scope, agent_ids: Option<Vec<Uuid>>, days: i64) -> Result<CreatedToken> {
+    pub async fn create_api_token(&self, user_id: Uuid, org_id: Uuid, name: &str, scope: Scope, agent_ids: Option<Vec<Uuid>>, days: i64) -> Result<CreatedToken> {
         let name = clean_name(name)?;
         if !(1..=MAX_DAYS).contains(&days) {
             bail!("tokens last between 1 and {MAX_DAYS} days");
@@ -114,19 +114,34 @@ impl WorldStore {
         if agent_ids.as_ref().is_some_and(|ids| ids.is_empty() || ids.len() > MAX_AGENTS) {
             bail!("pick between 1 and {MAX_AGENTS} agents, or leave the list out for all of them");
         }
-        let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > NOW()")
-            .bind(user_id)
-            .fetch_one(self.pool())
-            .await?;
+        if let Some(ids) = &agent_ids {
+            let unique: std::collections::HashSet<Uuid> = ids.iter().copied().collect();
+            let known: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_profiles WHERE id = ANY($1) AND org_id = $2")
+                .bind(ids)
+                .bind(org_id)
+                .fetch_one(self.pool())
+                .await?;
+            if known != unique.len() as i64 {
+                bail!("one of those agents does not belong to this workspace");
+            }
+        }
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM api_tokens WHERE user_id = $1 AND org_id = $2 AND revoked_at IS NULL AND expires_at > NOW()",
+        )
+        .bind(user_id)
+        .bind(org_id)
+        .fetch_one(self.pool())
+        .await?;
         if active >= MAX_ACTIVE_TOKENS {
             bail!("you already have {MAX_ACTIVE_TOKENS} tokens; revoke one first");
         }
         let secret = new_secret()?;
         let token = sqlx::query_as::<_, ApiToken>(&format!(
-            "INSERT INTO api_tokens (user_id, name, token_hash, prefix, scope, agent_ids, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, NOW() + make_interval(days => $7)) RETURNING {COLUMNS}"
+            "INSERT INTO api_tokens (user_id, org_id, name, token_hash, prefix, scope, agent_ids, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, NOW() + make_interval(days => $8)) RETURNING {COLUMNS}"
         ))
         .bind(user_id)
+        .bind(org_id)
         .bind(&name)
         .bind(token_hash(&secret))
         .bind(display_prefix(&secret))
@@ -138,21 +153,23 @@ impl WorldStore {
         Ok(CreatedToken { token, secret })
     }
 
-    pub async fn list_api_tokens(&self, user_id: Uuid) -> Result<Vec<ApiToken>> {
+    pub async fn list_api_tokens(&self, user_id: Uuid, org_id: Uuid) -> Result<Vec<ApiToken>> {
         Ok(sqlx::query_as::<_, ApiToken>(&format!(
-            "SELECT {COLUMNS} FROM api_tokens WHERE user_id = $1
+            "SELECT {COLUMNS} FROM api_tokens WHERE user_id = $1 AND org_id = $2
              AND COALESCE(revoked_at, expires_at) > NOW() - INTERVAL '7 days'
              ORDER BY revoked_at IS NOT NULL OR expires_at <= NOW(), created_at DESC"
         ))
         .bind(user_id)
+        .bind(org_id)
         .fetch_all(self.pool())
         .await?)
     }
 
-    pub async fn revoke_api_token(&self, user_id: Uuid, id: Uuid) -> Result<bool> {
-        Ok(sqlx::query("UPDATE api_tokens SET revoked_at = NOW() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL")
+    pub async fn revoke_api_token(&self, user_id: Uuid, org_id: Uuid, id: Uuid) -> Result<bool> {
+        Ok(sqlx::query("UPDATE api_tokens SET revoked_at = NOW() WHERE id = $1 AND user_id = $2 AND org_id = $3 AND revoked_at IS NULL")
             .bind(id)
             .bind(user_id)
+            .bind(org_id)
             .execute(self.pool())
             .await?
             .rows_affected()
@@ -235,9 +252,10 @@ mod tests {
             .fetch_one(&pool)
             .await?;
         crate::orgs::join_default_for_tests(&pool, user, None).await?;
-        assert!(store.create_api_token(user, "zero", Scope::Read, None, 0).await.is_err());
-        assert!(store.create_api_token(user, "long", Scope::Read, None, MAX_DAYS + 1).await.is_err());
-        let created = store.create_api_token(user, "laptop", Scope::Read, None, DEFAULT_DAYS).await?;
+        let org = crate::orgs::DEFAULT_ORG;
+        assert!(store.create_api_token(user, org, "zero", Scope::Read, None, 0).await.is_err());
+        assert!(store.create_api_token(user, org, "long", Scope::Read, None, MAX_DAYS + 1).await.is_err());
+        let created = store.create_api_token(user, org, "laptop", Scope::Read, None, DEFAULT_DAYS).await?;
         let days = (created.token.expires_at - created.token.created_at).num_days();
         assert!((DEFAULT_DAYS - 1..=DEFAULT_DAYS).contains(&days), "{days}");
         assert!(store.authenticate_api_token(&created.secret).await?.is_some());
@@ -246,7 +264,7 @@ mod tests {
             .execute(&pool)
             .await?;
         assert!(store.authenticate_api_token(&created.secret).await?.is_none(), "expired tokens are refused");
-        let listed = store.list_api_tokens(user).await?;
+        let listed = store.list_api_tokens(user, org).await?;
         assert!(listed.iter().any(|t| t.id == created.token.id), "recently expired tokens stay listed");
         Ok(())
     }

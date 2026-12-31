@@ -48,7 +48,8 @@ export function ShareDialog({
   const [picked, setPicked] = useState("");
   const [copied, copy] = useCopy();
   const box = useRef<HTMLDivElement>(null);
-  const people: Person[] = useQuery({ queryKey: qk.people(), queryFn: () => worldApi.people(), enabled: manage }).data ?? [];
+  const peopleQuery = useQuery({ queryKey: qk.people(), queryFn: () => worldApi.people(), enabled: manage });
+  const people: Person[] = peopleQuery.data ?? [];
 
   const load = useCallback(() => {
     reportsApi
@@ -122,7 +123,9 @@ export function ShareDialog({
             <section className="space-y-2">
               <h3 className="text-w-sm font-semibold text-w-strong">Add people from your organization</h3>
               <div className="flex flex-wrap items-center gap-2">
-                {options.length > 0 ? (
+                {peopleQuery.isPending ? (
+                  <p className="min-w-0 flex-1 text-w-sm text-w-muted"><Shimmer>Loading people</Shimmer></p>
+                ) : options.length > 0 ? (
                   <WSelect value={picked} onChange={add} options={options} placeholder="Add a person" ariaLabel="Person to share with" icon={<UserPlus size={14} weight="bold" />} className="min-w-0 flex-1" />
                 ) : (
                   <p className="min-w-0 flex-1 text-w-sm text-w-muted">{people.length ? "Everyone in your organization already has access." : "No one else is in your organization yet."}</p>

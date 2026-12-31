@@ -27,25 +27,25 @@ pub const DEFAULTS: &[DefaultRule] = &[
 
 const NAMESPACE: Uuid = Uuid::from_u128(0x6c6f_6b61_2d64_6566_6175_6c74_2d72_756c);
 
-pub fn default_id(user: Uuid, key: &str) -> Uuid {
-    Uuid::new_v5(&NAMESPACE, format!("{user}:{key}").as_bytes())
+pub fn default_id(user: Uuid, org: Uuid, key: &str) -> Uuid {
+    Uuid::new_v5(&NAMESPACE, format!("{user}:{org}:{key}").as_bytes())
 }
 
 pub fn find(key: &str) -> Option<&'static DefaultRule> {
     DEFAULTS.iter().find(|rule| rule.key == key)
 }
 
-pub fn for_id(user: Uuid, id: Uuid) -> Option<&'static DefaultRule> {
-    DEFAULTS.iter().find(|rule| default_id(user, rule.key) == id)
+pub fn for_id(user: Uuid, org: Uuid, id: Uuid) -> Option<&'static DefaultRule> {
+    DEFAULTS.iter().find(|rule| default_id(user, org, rule.key) == id)
 }
 
 fn released() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 9, 0, 0, 0).single().unwrap_or_else(Utc::now)
 }
 
-pub fn stock_rule(user: Uuid, rule: &DefaultRule, index: usize) -> WorldRule {
+pub fn stock_rule(user: Uuid, org: Uuid, rule: &DefaultRule, index: usize) -> WorldRule {
     WorldRule {
-        id: default_id(user, rule.key),
+        id: default_id(user, org, rule.key),
         user_id: Some(user),
         scope: rule.scope.to_string(),
         body: rule.body.to_string(),
@@ -64,15 +64,15 @@ pub fn stock_rule(user: Uuid, rule: &DefaultRule, index: usize) -> WorldRule {
     }
 }
 
-pub fn with_defaults(mut rules: Vec<WorldRule>, owner: Option<Uuid>) -> Vec<WorldRule> {
-    let Some(owner) = owner else {
+pub fn with_defaults(mut rules: Vec<WorldRule>, owner: Option<Uuid>, org: Option<Uuid>) -> Vec<WorldRule> {
+    let (Some(owner), Some(org)) = (owner, org) else {
         return rules;
     };
     let mut stock: Vec<WorldRule> = DEFAULTS
         .iter()
         .enumerate()
         .filter(|(_, rule)| !rules.iter().any(|row| row.user_id == Some(owner) && row.default_key.as_deref() == Some(rule.key)))
-        .map(|(index, rule)| stock_rule(owner, rule, index))
+        .map(|(index, rule)| stock_rule(owner, org, rule, index))
         .collect();
     stock.append(&mut rules);
     stock
@@ -85,18 +85,20 @@ mod tests {
     #[test]
     fn defaults_show_until_the_person_changes_one_and_stay_plain() {
         let owner = Uuid::new_v4();
-        let all = with_defaults(Vec::new(), Some(owner));
+        let org = Uuid::new_v4();
+        let all = with_defaults(Vec::new(), Some(owner), Some(org));
         assert_eq!(all.len(), DEFAULTS.len());
         assert!(all.iter().all(|r| r.stock && r.enabled && r.user_id == Some(owner)));
-        let mut changed = stock_rule(owner, &DEFAULTS[0], 0);
+        let mut changed = stock_rule(owner, org, &DEFAULTS[0], 0);
         changed.stock = false;
         changed.enabled = false;
-        let merged = with_defaults(vec![changed.clone()], Some(owner));
+        let merged = with_defaults(vec![changed.clone()], Some(owner), Some(org));
         assert_eq!(merged.len(), DEFAULTS.len(), "a changed default replaces its stock copy");
         assert!(merged.iter().any(|r| r.id == changed.id && !r.enabled));
-        assert!(with_defaults(Vec::new(), None).is_empty(), "ownerless agents get no defaults");
-        assert_ne!(default_id(owner, "plain_words"), default_id(Uuid::new_v4(), "plain_words"), "ids are per person");
-        assert_eq!(for_id(owner, default_id(owner, "root_cause")).map(|r| r.key), Some("root_cause"));
+        assert!(with_defaults(Vec::new(), None, Some(org)).is_empty(), "ownerless agents get no defaults");
+        assert_ne!(default_id(owner, org, "plain_words"), default_id(Uuid::new_v4(), org, "plain_words"), "ids are per person");
+        assert_ne!(default_id(owner, org, "plain_words"), default_id(owner, Uuid::new_v4(), "plain_words"), "ids are per org");
+        assert_eq!(for_id(owner, org, default_id(owner, org, "root_cause")).map(|r| r.key), Some("root_cause"));
         for rule in DEFAULTS {
             assert!(!rule.body.contains('\u{2014}') && rule.body.len() < 160, "{}", rule.key);
             assert!(matches!(rule.scope, "all" | "talk" | "work"));

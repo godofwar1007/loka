@@ -202,11 +202,21 @@ pub struct CliModels {
     pub models: Vec<String>,
 }
 
+pub fn default_model_for(cli: &str) -> &'static str {
+    match cli {
+        "codex" => "gpt-5.4",
+        "cursor" => "auto",
+        "omp" => "fal/kimi-k3",
+        _ => "sonnet",
+    }
+}
+
 fn fallback_models(cli: &str) -> &'static [&'static str] {
     match cli {
         "claude" => &["opus", "sonnet", "haiku"],
         "codex" => &["gpt-5.4", "gpt-5.4-mini"],
         "omp" => &["fal/kimi-k3", "fal/glm-5.3"],
+        "cursor" => &["auto"],
         _ => &[],
     }
 }
@@ -354,6 +364,45 @@ pub fn pick_models(clis: &[CliModels]) -> Option<Picks> {
         .map(strong)
         .unwrap_or_else(|| coder.clone());
     Some(Picks { coder, reviewer })
+}
+
+pub fn pick_main_backend(signals: &Signals, configured: Option<(&str, &str)>) -> Pick {
+    let mut own_online: Vec<CliModels> = Vec::new();
+    let live = |r: &&crate::runners::RunnerView| r.status == "online";
+    for runner in signals.own.iter().filter(live) {
+        let Some(backends) = runner.capabilities.get("backends").and_then(Value::as_object) else {
+            continue;
+        };
+        for (cli, on) in backends {
+            if on.as_bool() == Some(true) && signed_in(&runner.capabilities, cli) {
+                add_cli(&mut own_online, signals.opencode, cli, runner_models(&runner.capabilities, cli));
+            }
+        }
+    }
+    for entry in own_online.iter_mut() {
+        if entry.models.is_empty() {
+            entry.models = fallback_models(&entry.cli).iter().map(|m| m.to_string()).collect();
+        }
+    }
+    own_online.retain(|c| !c.models.is_empty());
+    own_online.sort_by_key(|c| CLI_ORDER.iter().position(|o| *o == c.cli).unwrap_or(CLI_ORDER.len()));
+
+    let configured_pick = configured.filter(|(cli, _)| !cli.trim().is_empty()).map(|(cli, model)| {
+        let model = if model.trim().is_empty() { default_model_for(cli) } else { model };
+        Pick { cli: cli.to_string(), model: model.to_string() }
+    });
+    if let Some(pick) = &configured_pick {
+        if own_online.is_empty() || own_online.iter().any(|c| c.cli == pick.cli) {
+            return pick.clone();
+        }
+    }
+    if let Some(first) = own_online.first() {
+        let model = strongest(&first.models)
+            .cloned()
+            .unwrap_or_else(|| default_model_for(&first.cli).to_string());
+        return Pick { cli: first.cli.clone(), model };
+    }
+    configured_pick.unwrap_or_else(|| Pick { cli: "claude".to_string(), model: "sonnet".to_string() })
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -576,14 +625,14 @@ impl WorldStore {
         })
     }
 
-    async fn starter_signals(&self, owner: Uuid) -> Result<Signals> {
-        readiness::gather(self.pool(), owner).await
+    async fn starter_signals(&self, owner: Uuid, org: Option<Uuid>) -> Result<Signals> {
+        readiness::gather_in(self.pool(), owner, org).await
     }
 
     pub async fn starter_plan(&self, owner: Uuid, org: Option<Uuid>) -> Result<Plan> {
         let main = self.starter_main(owner, org).await?;
         let scope = Scope { owner, org: main.as_ref().and_then(|m| m.org_id).or(org) };
-        let signals = self.starter_signals(owner).await?;
+        let signals = self.starter_signals(owner, scope.org).await?;
         let existing = self.starter_existing(scope).await?;
         self.plan_from(scope, main.as_ref(), &signals, &existing, None).await
     }
@@ -729,7 +778,7 @@ impl WorldStore {
             .bind(scope.key())
             .execute(&mut *lock)
             .await?;
-        let signals = self.starter_signals(owner).await?;
+        let signals = self.starter_signals(owner, scope.org).await?;
         let existing = self.starter_existing(scope).await?;
         let plan = self.plan_from(scope, Some(&main), &signals, &existing, options.seats.as_deref()).await?;
         let first_run = !existing.started;
@@ -758,12 +807,12 @@ impl WorldStore {
                     visibility: "private",
                     owner_user_id: Some(owner),
                     org_id: scope.org,
+                    revoked_powers: Some(revoked_for(planned.job, false)),
                 })
                 .await?;
             let update = AgentUpdate {
                 tags: Some(planned.job.tags().iter().map(|t| t.to_string()).collect()),
                 expertise: Some(format!("The {}: {}.", planned.job.label(), planned.job.duty())),
-                revoked_powers: Some(revoked_for(planned.job, false)),
                 ..Default::default()
             };
             self.update_agent(agent.id, &update).await?;
@@ -874,16 +923,16 @@ impl WorldStore {
             None => false,
         };
         let changed = !created.is_empty() || team_id != existing.team_id;
+        let org_id = scope.org.unwrap_or(crate::orgs::DEFAULT_ORG);
         let rule_id = match (rule_alive, existing.rule_id) {
             (true, Some(id)) => {
                 if changed {
-                    self.update_rule(id, owner, None, None, Some(&body), None).await?;
+                    self.update_rule(id, owner, org_id, false, None, Some(&body), None).await?;
                 }
                 Some(id)
             }
             _ if first_run || changed => {
-                let rule = self.create_rule(Some(owner), None, "talk", &body).await?;
-                sqlx::query("UPDATE world_rules SET org_id = $2 WHERE id = $1").bind(rule.id).bind(scope.org).execute(self.pool()).await?;
+                let rule = self.create_rule(Some(owner), Some(org_id), "talk", &body).await?;
                 Some(rule.id)
             }
             _ => None,
@@ -993,6 +1042,44 @@ mod tests {
         assert!(revoked_for(Job::Reviewer, false).iter().all(|p| p != powers::OVERSEE));
     }
 
+    #[test]
+    fn pick_main_backend_respects_configured_default_and_available_runner_clis() {
+        let empty = Signals::default();
+        assert_eq!(pick_main_backend(&empty, None), Pick { cli: "claude".into(), model: "sonnet".into() });
+        assert_eq!(pick_main_backend(&empty, Some(("codex", "gpt-5.4"))), Pick { cli: "codex".into(), model: "gpt-5.4".into() });
+        assert_eq!(pick_main_backend(&empty, Some(("cursor", ""))), Pick { cli: "cursor".into(), model: "auto".into() });
+        assert_eq!(pick_main_backend(&empty, Some(("omp", ""))), Pick { cli: "omp".into(), model: "fal/kimi-k3".into() });
+
+        let codex_only = Signals {
+            own: vec![runner(
+                "online",
+                json!({
+                    "backends": { "claude": false, "codex": true },
+                    "models": { "codex": [["gpt-5.4", "5.4"], ["gpt-5.4-mini", "mini"]] }
+                }),
+            )],
+            ..Signals::default()
+        };
+        assert_eq!(pick_main_backend(&codex_only, Some(("claude", "sonnet"))), Pick { cli: "codex".into(), model: "gpt-5.4".into() });
+
+        let cursor_only = Signals {
+            own: vec![runner("online", json!({ "backends": { "cursor": true } }))],
+            ..Signals::default()
+        };
+        assert_eq!(pick_main_backend(&cursor_only, Some(("claude", "sonnet"))), Pick { cli: "cursor".into(), model: "auto".into() });
+
+        let omp_only = Signals {
+            own: vec![runner("online", json!({ "backends": { "omp": true }, "models": { "omp": [["fal/glm-5.3", "glm"]] } }))],
+            ..Signals::default()
+        };
+        assert_eq!(pick_main_backend(&omp_only, Some(("claude", "sonnet"))), Pick { cli: "omp".into(), model: "fal/glm-5.3".into() });
+
+        let both = Signals {
+            own: vec![runner("online", json!({ "backends": { "claude": true, "codex": true } }))],
+            ..Signals::default()
+        };
+        assert_eq!(pick_main_backend(&both, Some(("codex", "gpt-5.4"))), Pick { cli: "codex".into(), model: "gpt-5.4".into() });
+    }
     async fn person(pool: &sqlx::PgPool) -> Result<Uuid> {
         let owner: Uuid = sqlx::query_scalar("INSERT INTO users (email, name) VALUES ($1, 'Sam') RETURNING id")
             .bind(format!("{}@starter.test", Uuid::new_v4()))

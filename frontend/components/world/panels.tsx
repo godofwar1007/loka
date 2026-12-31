@@ -1,5 +1,6 @@
 "use client";
 
+import { formatDurationMs } from "@/lib/duration";
 import { SOLO } from "@/lib/edition";
 import { OPEN_WORKSPACE } from "@/lib/workspace-layout";
 import { CARD_LAYOUT, SEGMENT_SPRING } from "./motion";
@@ -9,10 +10,10 @@ import { RelativeTime } from "./relative-time";
 import { ownsQuest, ScopeToggle, setEveryone, useEveryone } from "./scope";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { computeActivityLanes, type ActivityLaneMeta } from "@/lib/activity-log";
-import { useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, BellSimple, ChatCircleText, ClockCounterClockwise, CaretRight, Check, Copy, Flag, GitPullRequest, Hourglass, MagnifyingGlass, Plus, Robot, Scroll, SquaresFour, Terminal, UserCircle, Users, UsersThree, WarningCircle, type Icon } from "@phosphor-icons/react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ArrowLeft, BellSimple, ChatCircleText, Clock, ClockCounterClockwise, CaretRight, Check, Copy, Flag, GitPullRequest, Hourglass, MagnifyingGlass, Plus, Robot, Scroll, SquaresFour, Terminal, UserCircle, Users, UsersThree, WarningCircle, type Icon } from "@phosphor-icons/react";
 import { useCopy } from "@/lib/copy";
-import { beginOptimisticInputClear, getWorldScopeTag, useWorldPrefetchers } from "@/lib/world-queries";
+import { beginOptimisticInputClear, dismissalTombstones, getWorldScopeTag, needsInputQueryOptions, useWorldPrefetchers, useWorldScopeTag } from "@/lib/world-queries";
 import { ActivityLaneRail, ActivityPhasePill, ActivityPhaseRow, ActivityStepPreview, classifyToolKind, RaySpinner, RunActivitySummary, toolActionLabel, toolKindBarClass, ToolKindIcon, ToolKindTile, type ActivityToolKind } from "./agentic-ui";
 import { parseStatusError } from "./error-ui";
 import { TodoNudgeActions, focusTodo } from "./todos-ui";
@@ -36,7 +37,7 @@ import {
   type Person,
 } from "@/lib/world";
 import { applyInputResolvedToNotifications, applyNotificationsSync } from "@/lib/notifications-sync";
-import { INPUTS_CLEARED_EVENT, type InputsClearedDetail } from "@/lib/chat-input-anchors";
+import { cleanAnchorLabel, INPUTS_CLEARED_EVENT, type InputsClearedDetail } from "@/lib/chat-input-anchors";
 import { BAR_SEARCH, SEGMENT, SEGMENT_ITEM, SEGMENT_OFF, SEGMENT_ON, BTN_PRIMARY, BTN_PRIMARY_SM, BTN_SECONDARY, BTN_SECONDARY_SM, CHUNKY, FOCUS, ITEM_CARD, NAV_OFF, NAV_ON, PANEL, PILL_DANGER, PIXEL, PILL_NEUTRAL, PILL_OK, PILL_WARN, SIDEBAR, TAG_X, UNREAD, WINDOW, VIEW_BAR } from "./styles";
 import { AgentFace, PersonAvatar } from "./channel-ui";
 import { BoardColumn } from "./board-kit";
@@ -50,8 +51,10 @@ import { VoiceField } from "./voice-ui";
 import { useDraft } from "./drafts";
 import { CopyButton, DayDivider, MessageStamp, RichText, useAgentHandles } from "./chat-kit";
 import { openMessage } from "./message-links";
-import { Shimmer } from "./work-ui";
-import { ChatSkeleton, ListSkeleton } from "./skeleton";
+import { parseReportChecks } from "@/lib/report-checks";
+import { Shimmer, StatusMark } from "./work-ui";
+import { OpenT3DiffButton } from "./ui-patch";
+import { ChatSkeleton, ListSkeleton, LoadingState, StateReveal } from "./skeleton";
 import { LocalPathContext } from "./local-path";
 import { LiveThinkingBlock, TranscriptThinkingBlock, useThinkingPref } from "./live-thinking";
 import { groupTranscriptBlocks, TranscriptNotice, TranscriptToolGroup, useRunTranscript } from "./run-transcript";
@@ -59,7 +62,7 @@ import { quoteProps } from "./quote";
 import { stripControlBlocks, useLiveRun } from "@/lib/live-stream";
 import { openReport } from "@/lib/reports";
 import { OpenWorkshop } from "./workbench/open-workshop";
-import { AssigneeBadge, assigneeName, formatCreateTaskError, NewTaskDialog, personName, QUEST_STATUSES, SelectionBar, StatusIcon, statusLabel, useQuestControls, type NewTaskDraft, type QuestViewer } from "./quest-ui";
+import { AssigneeBadge, assigneeName, formatCreateTaskError, NewTaskDialog, personName, QUEST_STATUSES, SelectionBar, StatusBadge, StatusIcon, statusLabel, useQuestControls, type NewTaskDraft, type QuestViewer } from "./quest-ui";
 import { EmptyStage, EmptyState, WindowHeader, ListEmpty, SidebarEdgeToggle } from "./settings-shell";
 import { runtimeName } from "@/lib/model-names";
 import { openRoomAsk, roomAsk } from "@/lib/quest-board";
@@ -194,7 +197,7 @@ export function ReportCard({ card, handles, onOpenAgent }: { card: BlockCard; ha
   const findingsText = str(d.findings);
   const findings = Array.isArray(d.findings) ? d.findings.filter(record) : [];
   const outputs = Array.isArray(d.outputs) ? d.outputs.map(str).filter((output) => output && output !== summary) : [];
-  const checks = Array.isArray(d.checks) ? d.checks.filter(record).filter((check) => str(check.check)) : [];
+  const { runner: runnerChecks, author: checks } = parseReportChecks(d.checks, card.kind === "report" ? str(d.verify_command) : null);
   const followups = Array.isArray(d.followups) ? d.followups.map(str).filter(Boolean) : [];
   const badge = card.kind === "verdict" ? str(d.verdict) : str(d.status);
   return (
@@ -214,6 +217,56 @@ export function ReportCard({ card, handles, onOpenAgent }: { card: BlockCard; ha
           <ul className="mt-1 ml-4 list-disc space-y-0.5">
             {outputs.map((output, index) => <li key={index}><RichText text={output} handles={handles} onOpenAgent={onOpenAgent} /></li>)}
           </ul>
+        </div>
+      )}
+      {runnerChecks.length > 0 && (
+        <div className="mt-2 divide-y divide-w-line rounded-lg border border-w-line bg-w-paper/60 px-2.5">
+          {runnerChecks.map((check, index) => {
+            const label = check.runnerVerified
+              ? check.status === "pass"
+                ? "Runner verified · Passed"
+                : check.status === "fail"
+                  ? "Runner verified · Failed"
+                  : "Runner verified"
+              : "Runner check · Not run";
+            const labelTone =
+              check.status === "pass"
+                ? "text-w-ok"
+                : check.status === "fail"
+                  ? "text-w-danger"
+                  : "text-w-muted";
+            const rowHead = (
+              <span className="flex min-w-0 flex-1 items-center gap-2">
+                {check.status === "pending" ? (
+                  <Clock size={13} weight="bold" aria-label="Not run" className="shrink-0 text-w-muted" />
+                ) : (
+                  <StatusMark status={check.status} size={13} />
+                )}
+                <code className="min-w-0 flex-1 truncate font-mono text-w-xs text-w-strong">{check.command}</code>
+                <span className={cn("shrink-0 text-w-2xs font-semibold", labelTone)}>{label}</span>
+              </span>
+            );
+            if (!check.output) {
+              return (
+                <div key={index} className="flex items-center py-1.5 text-w-xs">
+                  {rowHead}
+                </div>
+              );
+            }
+            return (
+              <CollapsibleDisclosure
+                key={index}
+                className="py-1.5 text-w-xs"
+                summaryClassName="w-full items-center gap-1.5 font-medium text-w-text2 hover:text-w-strong"
+                caretSize={10}
+                summary={rowHead}
+              >
+                <pre className="mt-1.5 max-h-60 overflow-auto rounded-md border border-w-line bg-w-field/70 px-2.5 py-2 font-mono text-w-2xs leading-relaxed text-w-text whitespace-pre-wrap break-words">
+                  {check.output}
+                </pre>
+              </CollapsibleDisclosure>
+            );
+          })}
         </div>
       )}
       {checks.length > 0 && (
@@ -410,7 +463,7 @@ function StepRow({
           aria-expanded={output ? open : undefined}
           className={cn("group flex min-h-6 w-full min-w-0 items-center gap-2 text-left text-w-xs text-w-text2", output && "hover:text-w-strong")}
         >
-          <ToolKindIcon kind={kind} size={13} />
+          <ToolKindIcon kind={kind} size={12} />
           <span className="shrink-0 font-medium text-w-strong">{verb}</span>
           {detail && <ActivityStepPreview kind={kind} preview={detail} running={running} />}
           {running ? (
@@ -420,7 +473,7 @@ function StepRow({
             </span>
           ) : output ? (
             <span className="ml-auto flex shrink-0 items-center gap-1.5 pl-2">
-              <Check size={11} weight="bold" aria-hidden className="text-w-ok/85" />
+              <Check size={12} weight="bold" aria-hidden className="text-w-ok/85" />
               <span className={cn("text-w-faint transition-transform duration-200 ease-w-out group-hover:text-w-strong motion-reduce:transition-none", open && "rotate-90 text-w-text2")}>
                 <CaretRight size={10} weight="bold" />
               </span>
@@ -492,12 +545,12 @@ function ToolGroup({ events, live = false }: { events: RunEvent[]; live?: boolea
           {hasRunningStep ? <Shimmer className="truncate">{toolSummary(calls)}</Shimmer> : toolSummary(calls)}
         </span>
         {calls.length > 0 && (
-          <span className="shrink-0 rounded-[0.3125rem] border border-w-line bg-w-paper px-1.5 py-0.5 font-mono text-w-3xs font-semibold tabular-nums text-w-muted">
+          <span className="shrink-0 rounded-[0.3125rem] border border-w-line bg-w-paper px-1.5 py-0.5 text-w-3xs font-semibold tabular-nums text-w-muted">
             {calls.length} {calls.length === 1 ? "step" : "steps"}
           </span>
         )}
         <span className={cn("shrink-0 text-w-faint transition-transform duration-200 ease-w-out group-hover:text-w-strong motion-reduce:transition-none", open && "rotate-90 text-w-text2")}>
-          <CaretRight size={11} weight="bold" />
+          <CaretRight size={12} weight="bold" />
         </span>
       </button>
       <CollapsibleContent open={open}>
@@ -549,19 +602,6 @@ export interface Progress {
   at: number;
 }
 
-function runDuration(milliseconds: number): string {
-  const seconds = Math.max(0, Math.round(milliseconds / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
-}
-
-function toolDuration(milliseconds: number): string {
-  if (milliseconds < 1000) return `${milliseconds}ms`;
-  if (milliseconds < 10000) return `${(milliseconds / 1000).toFixed(milliseconds % 1000 ? 1 : 0)}s`;
-  return runDuration(milliseconds);
-}
-
 export function RunTiming({
   run,
   events,
@@ -605,7 +645,7 @@ export function RunTiming({
               <span aria-hidden className="relative h-1.5 overflow-hidden rounded-xs bg-w-sand/85">
                 <span className="absolute inset-y-0 left-0 rounded-xs bg-w-gold" style={{ width: total ? `${start}%` : "0%" }} />
               </span>
-              <span className="text-right font-mono tabular-nums text-w-text2">{runDuration(before)}</span>
+              <span className="text-right tabular-nums text-w-text2">{formatDurationMs(before)}</span>
             </dd>
           </div>
           <div className="grid grid-cols-[4.75rem_minmax(0,1fr)_3.25rem] items-center gap-x-2 @sm/timing:grid-cols-[5.5rem_minmax(0,1fr)_3.5rem]">
@@ -614,7 +654,7 @@ export function RunTiming({
               <span aria-hidden className="relative h-1.5 overflow-hidden rounded-xs bg-w-sand/85">
                 <span className="absolute inset-y-0 rounded-xs bg-w-teal" style={{ left: `${start}%`, width: total ? `${100 - start}%` : "0%" }} />
               </span>
-              <span className="text-right font-mono tabular-nums text-w-text2">{runDuration(running)}</span>
+              <span className="text-right tabular-nums text-w-text2">{formatDurationMs(running)}</span>
             </dd>
           </div>
         </dl>
@@ -628,10 +668,10 @@ export function RunTiming({
           summary={
             <span className="flex min-w-0 items-center justify-between gap-2">
               <span className="truncate">Trace waterfall ({tools.length})</span>
-              <span className="shrink-0 font-mono text-w-3xs font-normal tabular-nums text-w-muted">
+              <span className="shrink-0 text-w-3xs font-normal tabular-nums text-w-muted">
                 {hoveredTool
-                  ? `${hoveredTool.name} · +${toolDuration(hoveredTool.startedAtMs - axis.startMs)} · ${toolDuration(hoveredTool.durationMs)}`
-                  : toolDuration(axisDuration)}
+                  ? `${hoveredTool.name} · +${formatDurationMs(hoveredTool.startedAtMs - axis.startMs)} · ${formatDurationMs(hoveredTool.durationMs)}`
+                  : formatDurationMs(axisDuration)}
               </span>
             </span>
           }
@@ -669,9 +709,9 @@ export function RunTiming({
                         style={{ left: `${left}%`, width: `${width}%` }}
                       />
                     </span>
-                    <span className="sr-only">Starts {toolDuration(tool.startedAtMs - axis.startMs)} after the axis start.</span>
-                    <span className={cn("text-right font-mono tabular-nums", hot ? "font-semibold text-w-strong" : "text-w-text2")}>
-                      {toolDuration(tool.durationMs)}
+                    <span className="sr-only">Starts {formatDurationMs(tool.startedAtMs - axis.startMs)} after the axis start.</span>
+                    <span className={cn("text-right tabular-nums", hot ? "font-semibold text-w-strong" : "text-w-text2")}>
+                      {formatDurationMs(tool.durationMs)}
                     </span>
                   </dd>
                 </div>
@@ -955,7 +995,7 @@ export function RunTurn({
                 ))}
                 {isLastFinal && (
                   <div className="mt-1 flex items-center justify-end gap-2">
-                    {usage && <span className="mr-auto font-mono text-w-2xs text-w-muted">{usage}</span>}
+                    {usage && <span className="mr-auto text-w-2xs tabular-nums text-w-muted">{usage}</span>}
                     <MessageStamp createdAt={run.finished_at ?? run.created_at} />
                   </div>
                 )}
@@ -969,7 +1009,7 @@ export function RunTurn({
               ))}
               {lastHydratedFinalIdx === -1 && (
                 <div className="mt-1 flex items-center justify-end gap-2">
-                  {usage && <span className="mr-auto font-mono text-w-2xs text-w-muted">{usage}</span>}
+                  {usage && <span className="mr-auto text-w-2xs tabular-nums text-w-muted">{usage}</span>}
                   <MessageStamp createdAt={run.finished_at ?? run.created_at} />
                 </div>
               )}
@@ -1019,7 +1059,7 @@ export function RunTurn({
           if (sessionMatch) {
             return (
               <div key={item.id} className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-w-line bg-w-paper/70 px-2 py-1 font-mono text-w-2xs text-w-muted">
-                <Terminal size={11} weight="bold" aria-hidden className="shrink-0 text-w-faint" />
+                <Terminal size={12} weight="bold" aria-hidden className="shrink-0 text-w-faint" />
                 <span className="truncate">Session {sessionMatch[1]}</span>
               </div>
             );
@@ -1042,7 +1082,7 @@ export function RunTurn({
               ))}
               {lastText && !live && (
                 <div className="mt-1 flex items-center justify-end gap-2">
-                  {usage && <span className="mr-auto font-mono text-w-2xs text-w-muted">{usage}</span>}
+                  {usage && <span className="mr-auto text-w-2xs tabular-nums text-w-muted">{usage}</span>}
                   <MessageStamp createdAt={run.finished_at ?? run.created_at} />
                 </div>
               )}
@@ -1145,18 +1185,18 @@ export function SessionTab({ sessionId, agents, onOpenAgent, onTitle }: { sessio
       .catch(() => setMissing(true));
   }, [sessionId, agents]);
   useEffect(load, [load]);
-  if (missing) {
-    return (
-      <EmptyStage className="h-full">
-        <EmptyState size="lg" icon={ClockCounterClockwise} title="Session unavailable" description="This session is closed or you cannot open it." />
-      </EmptyStage>
-    );
-  }
-  if (!session) return <ChatSkeleton rows={4} label="Opening the session" />;
   return (
-    <div className="h-full overflow-hidden bg-w-paper">
-      <SessionDetail key={session.id} session={session} agents={agents} onSessionRefresh={load} onOpenAgent={onOpenAgent} workshop={false} />
-    </div>
+    <StateReveal stateKey={missing ? "missing" : !session ? "loading" : `session:${session.id}`} className="h-full overflow-hidden bg-w-paper">
+      {missing ? (
+        <EmptyStage className="h-full">
+          <EmptyState size="lg" icon={ClockCounterClockwise} title="Session unavailable" description="This session is closed or you cannot open it." />
+        </EmptyStage>
+      ) : !session ? (
+        <ChatSkeleton rows={4} label="Opening the session" />
+      ) : (
+        <SessionDetail key={session.id} session={session} agents={agents} onSessionRefresh={load} onOpenAgent={onOpenAgent} workshop={false} />
+      )}
+    </StateReveal>
   );
 }
 
@@ -1433,6 +1473,14 @@ export function SessionDetail({
           {workshop && (session.role === "task" || session.role === "review") && (
             <OpenWorkshop detail={{ sessionId: session.role === "task" ? session.id : null, taskId: session.task_id, agentId: session.agent_id }} label="Folder" />
           )}
+          {(session.role === "direct" || session.role === "task" || session.role === "review") && (
+            <OpenT3DiffButton
+              runnerId={agent?.runner_id}
+              sessionId={session.id}
+              title={`Changes · ${sessionTitle(session, agent?.name)}`}
+              summary={agent ? `${agent.name} · ${ROLE_LABEL[session.role] ?? session.role}` : ROLE_LABEL[session.role] ?? session.role}
+            />
+          )}
         </div>
         <p className="mt-0.5 truncate text-w-xs text-w-text2">
           {agent ? `${agent.name} · ` : ""}
@@ -1671,13 +1719,21 @@ export function HistoryPanel({
   const [filter, setFilter] = useState("");
   const historyPane = usePaneWidth("history.list", 18, 13, 34);
   const [historyHidden, setHistoryHidden] = useState(false);
+  const [historyMoving, setHistoryMoving] = useState(false);
+  const historyMoveTimer = useRef<number | null>(null);
   useEffect(() => {
     try {
       setHistoryHidden(window.localStorage.getItem("world.history.list") === "hidden");
     } catch {}
+    return () => {
+      if (historyMoveTimer.current !== null) window.clearTimeout(historyMoveTimer.current);
+    };
   }, []);
   const toggleHistory = () => {
     if (historyHidden) historyPane.set(null);
+    setHistoryMoving(true);
+    if (historyMoveTimer.current !== null) window.clearTimeout(historyMoveTimer.current);
+    historyMoveTimer.current = window.setTimeout(() => setHistoryMoving(false), 360);
     setHistoryHidden((hidden) => {
       try {
         window.localStorage.setItem("world.history.list", hidden ? "shown" : "hidden");
@@ -1703,6 +1759,7 @@ export function HistoryPanel({
           style={historyPane.style}
           className={cn(
             "min-h-0 flex-col border-w-line @2xl/history:flex @2xl/history:shrink-0 @2xl/history:overflow-hidden @2xl/history:border-r-2 @2xl/history:*:min-w-52",
+            historyMoving && "transition-[width,min-width,opacity,padding,visibility] duration-300 ease-w-drawer motion-reduce:transition-none",
             current ? "hidden" : "flex flex-1 @2xl/history:flex-none",
             historyHidden
               ? "@2xl/history:invisible @2xl/history:w-0! @2xl/history:min-w-0! @2xl/history:border-r-0 @2xl/history:opacity-0"
@@ -1722,12 +1779,14 @@ export function HistoryPanel({
               />
             )}
           </div>
-          <ul className="flex-1 space-y-0.5 overflow-y-auto px-2 pb-3 pt-1.5">
-            {!listed && <li><ListSkeleton rows={6} compact label="Loading sessions" /></li>}
-            {listed && filter && !shown.length && <ListEmpty as="li" search>No sessions match.</ListEmpty>}
-            {listed && !filter && !sessions.length && (
-              <ListEmpty as="li">{effectiveAgentId ? "No sessions for this agent yet. They appear once it replies or starts a task." : "No sessions yet. They appear once an agent replies or starts a task."}</ListEmpty>
-            )}
+          <div className="flex-1 overflow-y-auto px-2 pb-3 pt-1.5">
+            <StateReveal stateKey={!listed ? "loading" : !shown.length ? (filter ? "no-match" : "empty") : "ready"}>
+              <ul className="space-y-0.5">
+                {!listed && <li><ListSkeleton rows={6} compact label="Loading sessions" /></li>}
+                {listed && filter && !shown.length && <ListEmpty as="li" search>No sessions match.</ListEmpty>}
+                {listed && !filter && !sessions.length && (
+                  <ListEmpty as="li">{effectiveAgentId ? "No sessions for this agent yet. They appear once it replies or starts a task." : "No sessions yet. They appear once an agent replies or starts a task."}</ListEmpty>
+                )}
             {shown.map((s) => {
               const usage = formatUsage(s.cost_usd, s.tokens, false, {
                 inputTokens: s.input_tokens,
@@ -1756,7 +1815,9 @@ export function HistoryPanel({
                 </li>
               );
             })}
-          </ul>
+              </ul>
+            </StateReveal>
+          </div>
         </div>
         {!historyHidden && <PaneResizer pane={historyPane} edge="right" label="Resize the session list" className="hidden @2xl/history:block" onCollapse={toggleHistory} />}
         <div className={cn("relative min-h-0 min-w-0 flex-1 flex-col", current ? "flex" : "hidden @2xl/history:flex")}>
@@ -1774,8 +1835,13 @@ export function HistoryPanel({
               {shown.length > 0 && <span className="text-w-2xs tabular-nums text-w-muted">{shown.length} sessions</span>}
             </div>
           )}
+          <StateReveal stateKey={current ? `session:${current.id}` : !listed ? "loading" : missing ? "missing" : "empty"} className="flex min-h-0 flex-1 flex-col">
           {current ? (
             <SessionDetail key={current.id} session={current} agents={agents} onSessionRefresh={refresh} onOpenAgent={onOpenAgent} />
+          ) : !listed ? (
+            <div className="min-h-0 flex-1 overflow-y-auto p-4">
+              <ChatSkeleton label="Loading session" rows={4} />
+            </div>
           ) : (
             <EmptyStage>
               <EmptyState
@@ -1790,6 +1856,7 @@ export function HistoryPanel({
               />
             </EmptyStage>
           )}
+          </StateReveal>
         </div>
       </div>
     </div>
@@ -1879,7 +1946,9 @@ export function QuestBoard({
   onHeaderCreateChange?: (show: boolean) => void;
 }) {
   const prefetchers = useWorldPrefetchers();
-  const tasks = useLiveQuests() ?? [];
+  const liveTasks = useLiveQuests();
+  const tasks = liveTasks ?? [];
+  const tasksLoading = liveTasks === undefined;
   const setTasks = useSetLiveQuests();
   const [dragging, setDragging] = useState<string[] | null>(null);
   const [over, setOver] = useState<string | null>(null);
@@ -2107,31 +2176,32 @@ export function QuestBoard({
   const scoped = (who === "all" || who === "agents") && (others > 0 || everyone);
   return (
     <div className="@container/board relative flex min-h-0 flex-1 flex-col">
-      <div className={cn(VIEW_BAR, "gap-3 bg-w-paper")}>
-        <FilterField value={filter} onChange={setFilter} placeholder="Filter tasks" className={BAR_SEARCH} />
-        {filter && <span className="hidden shrink-0 text-w-xs tabular-nums text-w-muted @2xl/board:inline">{shown.length} of {tasks.length}</span>}
-        <div className="ml-auto flex shrink-0 items-center gap-2">
-          {!SOLO && (
-            <Segmented
-              ariaLabel="Whose tasks"
-              value={who}
-              onChange={pickWho}
-              itemClassName="inline-flex items-center gap-1.5"
-              options={WHO.map(([value, label, WhoIcon]) => ({
-                value,
-                title: label,
-                label: (
-                  <>
-                    <WhoIcon size={14} weight="bold" className={cn("shrink-0", scoped ? "@3xl/board:hidden" : "@2xl/board:hidden")} />
-                    <span className={scoped ? "sr-only @3xl/board:not-sr-only" : "sr-only @2xl/board:not-sr-only"}>{label}</span>
-                  </>
-                ),
-              }))}
-            />
-          )}
+      <div className={cn(VIEW_BAR, "gap-2 bg-w-paper")}>
+        {!SOLO && (
+          <Segmented
+            ariaLabel="Whose tasks"
+            value={who}
+            onChange={pickWho}
+            className="h-8 shrink-0 items-stretch touch:h-10"
+            itemClassName="inline-flex h-full items-center gap-1.5 py-0"
+            options={WHO.map(([value, label, WhoIcon]) => ({
+              value,
+              title: label,
+              label: (
+                <>
+                  <WhoIcon size={14} weight="bold" className={cn("shrink-0", scoped ? "@3xl/board:hidden" : "@2xl/board:hidden")} />
+                  <span className={scoped ? "sr-only @3xl/board:not-sr-only" : "sr-only @2xl/board:not-sr-only"}>{label}</span>
+                </>
+              ),
+            }))}
+          />
+        )}
+        <div className="ml-auto flex min-w-0 flex-1 items-center justify-end gap-2">
+          {filter && <span className="hidden shrink-0 text-w-xs tabular-nums text-w-muted @3xl/board:inline">{shown.length} of {tasks.length}</span>}
           {(who === "all" || who === "agents") && <ScopeToggle view="tasks" others={others} labelClassName={SOLO ? "sr-only @2xl/board:not-sr-only" : "sr-only @4xl/board:not-sr-only"} />}
+          <FilterField value={filter} onChange={setFilter} placeholder="Filter tasks" className={BAR_SEARCH} />
           {canCreateTask && !hideCreateButton && !emptyHasCreate && (
-            <button type="button" onClick={() => setCreating(true)} aria-label="New task" title="New task" className={cn(BTN_PRIMARY, "w-8 px-0! touch:w-10 @lg/board:w-auto @lg/board:px-3!", createInHeader && "hidden! group-data-tabs/app:inline-flex!")}>
+            <button type="button" onClick={() => setCreating(true)} aria-label="New task" title="New task" className={cn(BTN_PRIMARY, "w-8 shrink-0 px-0! touch:w-10 @lg/board:w-auto @lg/board:px-3!", createInHeader && "hidden! group-data-tabs/app:inline-flex!")}>
               <Plus size={14} weight="bold" />
               <span className="sr-only @lg/board:not-sr-only">New task</span>
             </button>
@@ -2141,7 +2211,12 @@ export function QuestBoard({
       {who === "people" && (
         <PeopleStrip tasks={tasks} people={q.people} person={person} onPick={setPerson} />
       )}
-      {emptyState ? (
+      <StateReveal stateKey={tasksLoading ? "loading" : emptyState ? `empty:${who}` : "board"} className="flex min-h-0 flex-1 flex-col">
+      {tasksLoading ? (
+        <div className="min-h-0 flex-1 overflow-y-auto bg-w-paper p-5">
+          <LoadingState label="Loading tasks" variant="cards" rows={3} />
+        </div>
+      ) : emptyState ? (
         <EmptyStage>
           <EmptyState
             size="lg"
@@ -2200,7 +2275,6 @@ export function QuestBoard({
                         e.dataTransfer.setData("text/plain", ids.join(","));
                         if (ids.length === 1) {
                           e.dataTransfer.setData(EMBED_DRAG, embedDragData({ kind: "quest", target: t.id }, t.title));
-                          startCompanionDrag(e, { kind: "quest", id: t.id, title: t.title });
                         }
                         window.requestAnimationFrame(() => setDragging(ids));
                       }}
@@ -2251,7 +2325,7 @@ export function QuestBoard({
                             onClick={(e) => q.open("status", t.id, e.currentTarget)}
                             title={`${statusLabel(t.status)}. Change status (S)`}
                             aria-label={`Status: ${statusLabel(t.status)}. Change status`}
-                            className="-m-0.5 mt-px grid shrink-0 place-items-center rounded-md p-0.5 hover:bg-w-sand"
+                            className="-m-0.5 -mt-px grid shrink-0 place-items-center rounded-md p-0.5 hover:bg-w-sand"
                           >
                             <StatusIcon status={t.status} />
                           </button>
@@ -2274,13 +2348,11 @@ export function QuestBoard({
                             </span>
                           )}
                           {questNeedsYou(t) && (
-                            <span className={cn(PILL_WARN, "mt-1")} title="This task is waiting for you">
-                              Needs you
-                            </span>
+                            <StatusBadge status="review" label="Needs you" size={12} className="mt-1" title="This task is waiting for you" />
                           )}
                           {!done && t.active_wait && (
                             <span className="mt-1 flex items-center gap-1.5 text-w-xs text-w-text2 tabular-nums" title={`Waiting on condition (${t.active_wait.condition_summary})`}>
-                              <Hourglass size={11} weight="duotone" className="shrink-0 text-w-link" aria-hidden />
+                              <Hourglass size={12} weight="duotone" className="shrink-0 text-w-link" aria-hidden />
                               <span className="truncate">
                                 Waiting: {t.active_wait.reason} · 0 AI turns ({t.active_wait.checks_run} {t.active_wait.checks_run === 1 ? "check" : "checks"})
                               </span>
@@ -2288,7 +2360,7 @@ export function QuestBoard({
                           )}
                           {progress && (
                             <span className="mt-1 flex items-center gap-1.5 text-w-xs text-w-muted">
-                              <Flag size={11} weight="bold" className="shrink-0" />
+                              <Flag size={12} weight="bold" className="shrink-0" />
                               <span className="truncate">
                                 {progress}
                                 {merge ? ` · ${merge.detail ?? "waiting for review"}` : ""}
@@ -2347,7 +2419,7 @@ export function QuestBoard({
                             title="Open the pull request"
                             className={cn(PILL_OK, "ml-auto shrink-0 hover:border-w-ok")}
                           >
-                            <GitPullRequest size={11} weight="bold" />
+                            <GitPullRequest size={12} weight="bold" />
                             PR
                           </a>
                         )}
@@ -2360,6 +2432,7 @@ export function QuestBoard({
         ))}
       </div>
       )}
+      </StateReveal>
       <SelectionBar
         count={q.selected.size}
         onStatus={(el) => q.open("status", null, el)}
@@ -2381,7 +2454,7 @@ export function QuestBoard({
   );
 }
 
-function NoteIcon({ type, error, agent }: { type: string; error: boolean; agent?: WorldAgent }) {
+export function NoteIcon({ type, error, agent }: { type: string; error: boolean; agent?: WorldAgent }) {
   if (type === "slack.notification")
     return (
       <span role="img" aria-label="Slack" className="grid size-9 shrink-0 place-items-center rounded-lg border-2 border-w-ink bg-w-card shadow-[0_2px_0_rgb(var(--w-ink))]">
@@ -2453,6 +2526,7 @@ export function describeNotification(e: WorldEvent, names: Map<string, string>):
     case "runner.disk_low":
       return str("message") || `${str("runner_name") || "A device"} is almost out of disk space.`;
     case "channel.message":
+    case "channel.edited":
       return `${str("author")} mentioned you in ${str("channel")}: ${str("body").slice(0, 140)}`;
     case "slack.notification": {
       const author = str("author") || "Someone";
@@ -2495,7 +2569,7 @@ export function openNotification(e: WorldEvent, onOpenAgent: (id: string) => voi
   if (e.type === "report.created" && typeof e.payload.report_id === "string") openReport(e.payload.report_id);
   else if (e.type === "report.shared" && typeof e.payload.report_id === "string")
     window.dispatchEvent(new CustomEvent(e.payload.report_kind === "doc" ? "world:open-report" : OPEN_WORKSPACE, { detail: { id: e.payload.report_id } }));
-  else if (e.type === "channel.message" && typeof e.payload.channel_id === "string")
+  else if ((e.type === "channel.message" || e.type === "channel.edited") && typeof e.payload.channel_id === "string")
     window.dispatchEvent(new CustomEvent("world:open-channel", { detail: { id: e.payload.channel_id } }));
   else if (e.type === "todo.nudge" || e.type === "timer.done") {
     if (typeof e.payload.todo_id === "string") focusTodo(e.payload.todo_id);
@@ -2547,6 +2621,13 @@ export function NotificationsPanel({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [onClose]);
   const queryClient = useQueryClient();
+  const scopeTag = useWorldScopeTag();
+  const needsInputQuery = useQuery({ ...needsInputQueryOptions(scopeTag), enabled: true });
+  const needsInputAnchors = useMemo(
+    () => (needsInputQuery.data ? dismissalTombstones.filterAnchors(needsInputQuery.data) : []),
+    [needsInputQuery.data],
+  );
+  const [dismissedInputs, setDismissedInputs] = useState<Set<string>>(() => new Set());
   const [view, setView] = useState<"open" | "cleared">("open");
   const [history, setHistory] = useState<Notifications | null>(null);
   const [gone, setGone] = useState<Set<number>>(new Set());
@@ -2673,7 +2754,35 @@ export function NotificationsPanel({
     if (kindOf.get(e.seq) !== "ask") clear(seqs);
     openNotification(e, onOpenAgent);
   };
-  const openCount = list.length && view === "open" ? list.reduce((n, g) => n + g.seqs.length, 0) : 0;
+  const openAnchors = useMemo(() => {
+    if (view !== "open") return [];
+    const seenMessages = new Set<string>();
+    for (const g of list) {
+      const msgId = typeof g.event.payload.message_id === "string" ? g.event.payload.message_id : null;
+      if (msgId) seenMessages.add(msgId);
+    }
+    return needsInputAnchors.filter((a) => !dismissedInputs.has(a.id) && !seenMessages.has(a.id));
+  }, [view, list, needsInputAnchors, dismissedInputs]);
+  const dismissAnchor = (anchorId: string, agentId: string) => {
+    setDismissedInputs((prev) => new Set(prev).add(anchorId));
+    const op = beginOptimisticInputClear(queryClient, getWorldScopeTag(), { messageIds: [anchorId] });
+    void worldApi
+      .dismissMessageInput(anchorId)
+      .then(() => {
+        op.acknowledge();
+        onChanged();
+        window.dispatchEvent(new CustomEvent<InputsClearedDetail>(INPUTS_CLEARED_EVENT, { detail: { agentId, messageIds: [anchorId] } }));
+      })
+      .catch(() => {
+        op.rollback();
+        setDismissedInputs((prev) => {
+          const next = new Set(prev);
+          next.delete(anchorId);
+          return next;
+        });
+      });
+  };
+  const openCount = view === "open" ? list.reduce((n, g) => n + g.seqs.length, 0) + openAnchors.length : 0;
   return (
     <div role="dialog" aria-label="Notifications" className={cn(PANEL, "pointer-events-auto flex max-h-full w-full flex-col overflow-hidden")}>
       <header className="flex h-12 shrink-0 items-center gap-2 border-b border-w-line pl-4 pr-2">
@@ -2707,12 +2816,28 @@ export function NotificationsPanel({
           </button>
         )}
       </header>
-      <ul className="min-h-0 flex-1 divide-y divide-w-line overflow-y-auto">
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <StateReveal
+          stateKey={
+            view === "cleared" && history === null
+              ? "loading:cleared"
+              : view === "open" && list.length === 0 && openAnchors.length === 0 && needsInputQuery.isPending
+                ? "loading:open"
+                : list.length === 0 && openAnchors.length === 0
+                  ? `empty:${view}`
+                  : `list:${view}`
+          }
+        >
+        <ul className="divide-y divide-w-line">
         {view === "cleared" && history === null ? (
-          <li role="status" className="grid min-h-40 place-items-center p-4 text-w-sm text-w-muted motion-safe:animate-[w-fade_200ms_ease-out_120ms_both]">
-            <Shimmer>Loading cleared items</Shimmer>
+          <li className="p-3">
+            <LoadingState label="Loading cleared items" rows={3} />
           </li>
-        ) : list.length === 0 && (
+        ) : view === "open" && list.length === 0 && openAnchors.length === 0 && needsInputQuery.isPending ? (
+          <li className="p-3">
+            <LoadingState label="Loading notifications" rows={3} />
+          </li>
+        ) : list.length === 0 && openAnchors.length === 0 && (
           <li className="p-4">
             {view === "open" ? (
               <EmptyState icon={BellSimple} title="Nothing needs you" description="Questions wait here until you answer them. Messages, mentions, reminders and task results clear once you open the bell." />
@@ -2721,6 +2846,53 @@ export function NotificationsPanel({
             )}
           </li>
         )}
+        {openAnchors.map((anchor, i) => {
+          const who = byId.get(anchor.agent_id);
+          const agentLabel = who?.name ?? anchor.agent_name ?? "Agent";
+          return (
+            <li key={`anchor:${anchor.id}`} style={i < 10 ? { animationDelay: `${i * 30}ms` } : undefined} className="group relative flex items-start gap-x-3 gap-y-2 px-3.5 py-2.5 hover:bg-w-sand/40 motion-safe:animate-w-row-in">
+              <span className="mt-0.5 flex shrink-0">
+                <NoteIcon type="attention.requested" error={false} agent={who} />
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  openMessage({
+                    ref: anchor.id,
+                    kind: "agent",
+                    agent_id: anchor.agent_id,
+                    channel_id: null,
+                    channel_name: null,
+                    channel_kind: null,
+                    author: who?.name ?? anchor.agent_name ?? "",
+                    author_kind: anchor.author_kind,
+                    author_emoji: who?.avatar_emoji ?? "",
+                    excerpt: anchor.excerpt,
+                    created_at: anchor.created_at,
+                  });
+                }}
+                className={cn("min-w-0 flex-1 rounded-md text-left", FOCUS, "focus-visible:ring-offset-0")}
+              >
+                <span className="line-clamp-3 wrap-break-word text-w-sm leading-snug text-w-text group-hover:text-w-strong">
+                  <span className="font-semibold text-w-strong">{agentLabel}:</span> {cleanAnchorLabel(anchor.input_label, anchor.excerpt)}
+                </span>
+                <span className="mt-0.5 block text-w-2xs text-w-muted">
+                  <RelativeTime at={anchor.created_at} />
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => dismissAnchor(anchor.id, anchor.agent_id)}
+                title="Dismiss"
+                aria-label={`Dismiss ${cleanAnchorLabel(anchor.input_label, anchor.excerpt)}`}
+                className={cn("mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-md text-w-muted opacity-0 transition-opacity hover:bg-w-sand hover:text-w-strong group-hover:opacity-100 focus-visible:opacity-100", FOCUS)}
+              >
+                <Check size={13} weight="bold" />
+              </button>
+            </li>
+          );
+        })}
         {list.map(({ event: e, seqs }, i) => {
           const pr = typeof e.payload.pr_url === "string" ? (e.payload.pr_url as string) : null;
           return (
@@ -2755,7 +2927,9 @@ export function NotificationsPanel({
             </li>
           );
         })}
-      </ul>
+        </ul>
+        </StateReveal>
+      </div>
     </div>
   );
 }

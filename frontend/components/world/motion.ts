@@ -7,22 +7,22 @@ export const EASE_COLLAPSIBLE = [0.215, 0.61, 0.355, 1] as const;
 export const COLLAPSIBLE_OPEN: Transition = { duration: 0.32, ease: EASE_COLLAPSIBLE };
 export const COLLAPSIBLE_CLOSE: Transition = { duration: 0.24, ease: EASE_COLLAPSIBLE };
 
-const OPEN: Transition = { type: "spring", bounce: 0, visualDuration: 0.26 };
-const CLOSE: Transition = { duration: 0.2, ease: EASE_SMOOTH };
+const OPEN: Transition = { type: "spring", bounce: 0, visualDuration: 0.24 };
+const CLOSE: Transition = { duration: 0.15, ease: EASE_SMOOTH };
 
-const DIALOG_OPEN: Transition = { type: "spring", bounce: 0, visualDuration: 0.28 };
+const DIALOG_OPEN: Transition = { type: "spring", bounce: 0, visualDuration: 0.24 };
 
 const DIALOG_MOTION = {
-  initial: { opacity: 0, transform: "perspective(900px) rotateX(10deg) translateY(8px) scale(0.96)" },
+  initial: { opacity: 0, transform: "translateY(10px) scale(0.97)" },
   animate: {
     opacity: 1,
-    transform: "perspective(900px) rotateX(0deg) translateY(0px) scale(1)",
-    transition: { ...DIALOG_OPEN, opacity: { duration: 0.14, ease: "linear" } },
+    transform: "translateY(0px) scale(1)",
+    transition: { ...DIALOG_OPEN, opacity: { duration: 0.12, ease: "linear" } },
   },
   exit: {
     opacity: 0,
-    transform: "perspective(900px) rotateX(6deg) translateY(4px) scale(0.97)",
-    transition: { duration: 0.18, ease: EASE_SMOOTH },
+    transform: "translateY(6px) scale(0.985)",
+    transition: { duration: 0.14, ease: EASE_SMOOTH },
   },
 };
 const SHEET_EASE = [0.32, 0.72, 0, 1] as const;
@@ -122,6 +122,12 @@ export const POPOVER_MOTION = {
   exit: { opacity: 0, transform: "scale(0.97)", transition: POP_OUT },
 };
 
+export const SLOT_ICON_MOTION = {
+  initial: { opacity: 0, transform: "scale(0.5)" },
+  animate: { opacity: 1, transform: "scale(1)", transition: POP_IN },
+  exit: { opacity: 0, transform: "scale(0.5)", transition: POP_OUT },
+};
+
 export const SUBMENU_MOTION = {
   initial: { opacity: 0, transform: "translateX(-4px) scale(0.97)" },
   animate: { opacity: 1, transform: "translateX(0px) scale(1)", transition: POP_IN },
@@ -143,5 +149,4 @@ export const STEP_ENTER: Transition = { duration: 0.3, ease: [0.25, 0.1, 0.35, 1
 export const STEP_EXIT: Transition = { duration: 0.15, ease: [0, 0, 0.58, 1] };
 export const STEP_HEIGHT: Transition = { duration: 0.45, ease: [0.4, 0, 0.1, 1] };
 export const STEP_FADE: Transition = { duration: 0.2, ease: EASE_SNAP };
-export const COUNT_SPRING: Transition = { type: "spring", stiffness: 300, damping: 35 };
 export const PRESS_SPRING: Transition = { type: "spring", stiffness: 550, damping: 30 };

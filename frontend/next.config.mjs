@@ -38,7 +38,7 @@ const nextConfig = {
     ];
     return [
       { source: '/:path((?!api/page-frame/).*)', headers: hardened },
-      { source: '/world', headers: isolated },
+      { source: '/app', headers: isolated },
       { source: '/_next/static/:path*', headers: isolated },
       { source: '/docs', headers: [{ key: 'Link', value: '</docs.md>; rel="alternate"; type="text/markdown", </llms.txt>; rel="describedby"; type="text/plain"' }] },
       { source: '/docs/:slug([a-z0-9-]+)', headers: [{ key: 'Link', value: '</docs/:slug.md>; rel="alternate"; type="text/markdown", </llms.txt>; rel="describedby"; type="text/plain"' }] },
@@ -53,6 +53,8 @@ const nextConfig = {
       { source: '/privacy-policy', destination: '/docs/privacy', permanent: true },
       { source: '/terms-of-service', destination: '/docs/terms', permanent: true },
       { source: '/tos', destination: '/docs/terms', permanent: true },
+      { source: '/world', destination: '/app', permanent: true },
+      { source: '/world/:path+', destination: '/app/:path+', permanent: true },
     ]);
   },
 

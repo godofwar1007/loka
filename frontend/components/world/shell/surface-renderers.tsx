@@ -18,7 +18,6 @@ import {
   Rss,
   ShieldCheck,
   SquareSplitHorizontal,
-  Scroll,
   Storefront,
   TerminalWindow,
   User as UserIcon,
@@ -76,6 +75,7 @@ import {
   YouPanel,
 } from "../lazy";
 import { MarketplacePanel } from "../marketplace-panel";
+import { InboxPanel } from "../inbox-view";
 import { AcademySheet } from "../loka-ui";
 import { HistoryPanel, openNotification, SessionTab } from "../panels";
 import { PlaceSheetView } from "../places-ui";
@@ -112,6 +112,7 @@ const Workbench = dynamic(() => loadWorkbench().then((m) => m.Workbench), {
 
 const VIEW_ICON: Record<string, PhosphorIcon> = {
   home: House,
+  inbox: SLOT_ICONS.Inbox,
   chat: SLOT_ICONS.Chat,
   lists: SLOT_ICONS.Lists,
   pages: SLOT_ICONS.Reports,
@@ -173,7 +174,6 @@ export function useSurfaceRenderers() {
     callAboutWorkspace,
     openTabHere,
     closeCompanionTab,
-    closeCompanionTabs,
     openChatBeside,
     openTerminalTab,
     openWebBeside,
@@ -220,7 +220,7 @@ export function useSurfaceRenderers() {
     pushToast,
   } = data;
 
-  const { companion, companionRef, changeCompanion, setCenterHosted, savedSplits, writeSplits, tabLibrary, webStarts, setWebStarts, webUrlsRef, patchPresentations, titleReporter, canCloseTab, canCloseAllTabs, tabShellsFor, animateTabsOut } = companionStore;
+  const { companion, companionRef, changeCompanion, setCenterHosted, savedSplits, writeSplits, tabLibrary, webStarts, setWebStarts, webUrlsRef, patchPresentations, titleReporter, canCloseTab, canCloseAllTabs, closeTabSet, tabShellsFor, animateTabsOut } = companionStore;
   const paneSelections = useRef(new Map<string, { id: string; collection: "reports" }>());
   const paneSelection = (id: string) => {
     const known = paneSelections.current.get(id);
@@ -233,9 +233,9 @@ export function useSurfaceRenderers() {
   const tabIconOf = (tab: CompanionTab): PhosphorIcon => {
     const viewIcon = tab.kind === "view" && tab.id ? VIEW_ICON[tab.id] : undefined;
     if (viewIcon) return viewIcon;
-    if (tab.kind === "main") return nav.windowKey === "history" ? Scroll : Globe;
+    if (tab.kind === "main") return nav.questRoomInMain || nav.windowKey === "history" ? SLOT_ICONS.Quests : Globe;
     if (tab.kind === "report") return tab.target === "canvas" ? SLOT_ICONS.Workspace : FileText;
-    if (tab.kind === "quest") return Scroll;
+    if (tab.kind === "quest") return SLOT_ICONS.Quests;
     if (tab.kind === "terminal") return TerminalWindow;
     if (tab.kind === "patch") return FileCode;
     if (tab.kind === "channel" || tab.kind === "room") return SLOT_ICONS.Chat;
@@ -316,7 +316,7 @@ export function useSurfaceRenderers() {
         nav.closeWindow(companionHost);
         return;
       }
-      animateTabsOut(tabShellsFor(keys), () => closeCompanionTabs(keys));
+      closeTabSet(keys);
     };
     if (keys.length === 1) return shut();
     companionStore.setConfirmRequest({
@@ -472,6 +472,7 @@ export function useSurfaceRenderers() {
       embedded?: boolean;
       compact?: boolean;
       companionTabKey?: string;
+      headerSearch?: React.ReactNode;
       attach?: { on: string; off: string; read: () => MessageQuote | null };
     },
   ) => {
@@ -484,6 +485,7 @@ export function useSurfaceRenderers() {
         embedded={opts.embedded}
         compact={opts.compact}
         companionTabKey={opts.companionTabKey}
+        headerSearch={opts.headerSearch}
         foreground={opts.foreground}
         surface={opts.surface}
         onClearMessageFocus={nav.agentMessageFocus?.surface === opts.surface && nav.agentMessageFocus.agentId === agent.id ? nav.dismissMessageFocus : undefined}
@@ -697,7 +699,7 @@ export function useSurfaceRenderers() {
       onSend={onHomeSend}
       onOpenAgent={nav.openAgent}
       onOpenNote={openHomeNote}
-      onSeeAllNotes={nav.openNotes}
+      onSeeAllNotes={nav.openInboxSurface}
       onSeeAway={onSeeAway}
       onDismissAway={onDismissAway}
       onDismissTeachMe={dismissTeachMe}
@@ -731,7 +733,7 @@ export function useSurfaceRenderers() {
             talkable={chatAgents}
             mainId={mainId}
             renderAgent={(agent, navArg) =>
-              renderAgentDialog(agent, { key: `chat:${agent.id}`, embedded: true, foreground: navArg.foreground, surface: "chat", onClose: navArg.back, onOpenAgent: navArg.open })
+              renderAgentDialog(agent, { key: `chat:${agent.id}`, embedded: true, foreground: navArg.foreground, surface: "chat", onClose: navArg.back, onOpenAgent: navArg.open, headerSearch: navArg.headerSearch })
             }
             foreground={{ ...conversationForeground, top: isFocusedPane ? "chat" : "covered" }}
             onClose={closeThis}
@@ -830,7 +832,20 @@ export function useSurfaceRenderers() {
           />
         );
       if (v === "quests")
-        return (
+        return nav.questsTask ? (
+          <QuestRoom
+            key={`quests-room:${nav.questsTask.id}`}
+            pane
+            taskId={nav.questsTask.id}
+            agents={agents}
+            meId={me?.id ?? null}
+            viewerRole={me?.role ?? null}
+            backLabel="Back to all tasks"
+            onClose={() => nav.selectQuestsTask(null)}
+            onOpenAgent={nav.openAgent}
+            onOpenSession={(sessionId, agentId) => nav.openHistorySession(agentId, { sessionId })}
+          />
+        ) : (
           <Board
             key="view:quests"
             active={isFocusedPane}
@@ -849,7 +864,7 @@ export function useSurfaceRenderers() {
             onCreate={nav.openCreateAgent}
             onNewQuest={assistant ? () => nav.openAgent(assistant.id, undefined, "work") : undefined}
             onOpen={nav.openAgent}
-            onOpenQuest={(task) => void nav.navigate({ kind: "quest", id: task.id, agentId: task.assigned_agent_id, loaded: canWrite })}
+            onOpenQuest={(task) => nav.selectQuestsTask({ id: task.id, agentId: task.assigned_agent_id ?? null })}
             onVisit={(id) => {
               nav.navigateSurface(() => {
                 engine.engineRef.current?.walkTo({ kind: "resident", id });
@@ -999,6 +1014,19 @@ export function useSurfaceRenderers() {
           />
         );
       if (v === "changelog") return <ChangelogPanel key="view:changelog" pane onClose={closeThis} />;
+      if (v === "inbox")
+        return (
+          <InboxPanel
+            key="view:inbox"
+            pane
+            notes={notes}
+            agents={agents}
+            canWrite={canWrite}
+            onOpenAgent={nav.openAgent}
+            onChanged={() => void loadNotes()}
+            onClose={closeThis}
+          />
+        );
       if (v === "marketplace")
         return (
           <MarketplacePanel
@@ -1103,6 +1131,7 @@ export function useSurfaceRenderers() {
           agents={agents.filter((a) => a.owner_user_id === me?.id)}
           visible={tabShown(companion, "browser") && !nav.paletteOpen && !nav.benchOver && !companionStore.dockMenu && !companionStore.newTabAt && !companionStore.draggingTab && !companionStore.sourceMenu && !companionStore.tabList}
           startUrl={nav.browserUrl}
+          onStartConsumed={() => nav.setBrowserUrl(null)}
           onSplit={openWebBeside}
           onWatch={watchAgentBrowser}
           onClose={() => closeCompanionTab(tab.key)}
@@ -1188,10 +1217,10 @@ export function useSurfaceRenderers() {
     const rooms = sideChannels;
     const views: NewTabChoice[] = [
       ...(canWrite ? [{ key: "view:home", group: "Views", label: "Home", icon: <House size={14} weight="bold" />, run: into(makeViewTab("home")) }] : []),
+      ...(canWrite ? [{ key: "view:inbox", group: "Views", label: "Inbox", icon: <SLOT_ICONS.Inbox size={14} weight="bold" />, run: into(makeViewTab("inbox")) }] : []),
       ...(canRead ? [{ key: "view:quests", group: "Views", label: "Tasks", icon: <SLOT_ICONS.Quests size={14} weight="bold" />, run: into(makeViewTab("quests")) }] : []),
       ...(canRead ? [{ key: "view:agents", group: "Views", label: "Agents", icon: <SLOT_ICONS.Agents size={14} weight="bold" />, run: into(makeViewTab("agents")) }] : []),
       ...(canRead ? [{ key: "view:chat", group: "Views", label: "Chat", icon: <SLOT_ICONS.Chat size={14} weight="bold" />, run: into(makeViewTab("chat", chatInitialTitle)) }] : []),
-      ...(canWrite ? [{ key: "view:lists", group: "Views", label: "Lists", icon: <SLOT_ICONS.Lists size={14} weight="bold" />, run: into(makeViewTab("lists")) }] : []),
       ...(canRead ? [{ key: "view:pages", group: "Views", label: "Pages", icon: <SLOT_ICONS.Reports size={14} weight="bold" />, run: into(makeViewTab("pages", nav.pagesReport.id ? (nav.pagesReport.detail?.report.title ?? nav.pagesReport.title ?? tabLibrary.find((r) => r.id === nav.pagesReport.id)?.title ?? null) : null)) }] : []),
       ...(canRead ? [{ key: "view:workspaces", group: "Views", label: "Workspaces", icon: <SLOT_ICONS.Workspace size={14} weight="bold" />, run: into(makeViewTab("workspaces", nav.workspacesReport.id ? (nav.workspacesReport.detail?.report.title ?? nav.workspacesReport.title ?? tabLibrary.find((r) => r.id === nav.workspacesReport.id)?.title ?? null) : null)) }] : []),
       ...(canWrite ? [{ key: "view:quick", group: "Views", label: "Quick chat", icon: <SLOT_ICONS.Quick size={14} weight="bold" />, run: into(makeViewTab("quick")) }] : []),

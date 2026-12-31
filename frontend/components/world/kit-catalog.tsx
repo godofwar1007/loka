@@ -18,10 +18,11 @@ import {
 } from "@/lib/world";
 import { Segmented } from "./controls";
 import { ErrorState } from "./error-ui";
+import { FilterField } from "./filter-field";
 import { EmptyState } from "./settings-shell";
 import { requestSetup } from "./setup-hint";
 import { Shimmer } from "./shimmer";
-import { BTN_PRIMARY_SM, BTN_SECONDARY_SM, CHAT_CARD, CHAT_CARD_ACTIONS, CHAT_CARD_ICON, CHAT_CARD_TEXT, CHAT_CARD_TITLE, CHUNKY, FOCUS, INPUT } from "./styles";
+import { BTN_PRIMARY_SM, BTN_SECONDARY_SM, CHAT_CARD, CHAT_CARD_ACTIONS, CHAT_CARD_ICON, CHAT_CARD_TEXT, CHAT_CARD_TITLE, CHUNKY, FOCUS } from "./styles";
 
 const EMPTY_CATALOG: CatalogItemView[] = [];
 
@@ -143,7 +144,7 @@ export function KitCatalogSection({
     setFeedback(null);
     try {
       if (isServerOauth(item) && item.connector_provider) {
-        const returnTo = typeof window !== "undefined" ? `${window.location.pathname}${window.location.search}` : "/world";
+        const returnTo = typeof window !== "undefined" ? `${window.location.pathname}${window.location.search}` : "/app";
         const res = await worldApi.startConnection(item.connector_provider, { return_to: returnTo });
         if (res.mode === "oauth" && res.auth_url) {
           window.location.assign(res.auth_url);
@@ -219,31 +220,12 @@ export function KitCatalogSection({
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-2">
-        <div className="relative min-w-52 flex-1">
-          <MagnifyingGlass
-            size={15}
-            weight="bold"
-            className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-w-muted"
-          />
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search Linear, Sentry, Figma, Postgres, skills..."
-            aria-label="Search tool and skill catalog"
-            className={cn(INPUT, "h-9 w-full pr-8 pl-9 text-w-sm")}
-          />
-          {search && (
-            <button
-              type="button"
-              onClick={() => setSearch("")}
-              aria-label="Clear search"
-              className={cn("absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-w-muted hover:text-w-strong", FOCUS)}
-            >
-              <X size={13} weight="bold" />
-            </button>
-          )}
-        </div>
+        <FilterField
+          value={search}
+          onChange={setSearch}
+          placeholder="Search Linear, Sentry, Figma, Postgres, skills..."
+          className="min-w-52 flex-1"
+        />
         <Segmented
           ariaLabel="Catalog type"
           value={kindFilter}
@@ -487,7 +469,7 @@ export function CatalogCard({ slug }: { slug: string }) {
     setError(null);
     try {
       if (serverOauth && item.connector_provider) {
-        const returnTo = typeof window !== "undefined" ? `${window.location.pathname}${window.location.search}` : "/world";
+        const returnTo = typeof window !== "undefined" ? `${window.location.pathname}${window.location.search}` : "/app";
         const res = await worldApi.startConnection(item.connector_provider, { return_to: returnTo });
         if (res.mode === "oauth" && res.auth_url) {
           window.location.assign(res.auth_url);

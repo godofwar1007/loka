@@ -409,15 +409,7 @@ fn wrapper_block_ends_true(found: &[loka_shared::command_rules::Seen]) -> bool {
 }
 
 fn rm_guard(text: &str) -> bool {
-    let text = text.trim();
-    let Some((dir, _)) = text.strip_prefix(r"{ { \builtin test -x ").and_then(|rest| rest.split_once("/rm && ")) else { return false };
-    let Some((home, id)) = dir.split_once("/.claude/rm-guard/") else { return false };
-    home.starts_with('/')
-        && home.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
-        && !home.split('/').any(|part| part == "..")
-        && id.len() == 32
-        && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        && text == format!(r#"{{ {{ \builtin test -x {dir}/rm && PATH="/bin:${{PATH-}}" {dir}/rm -f >/dev/null && \builtin test -x /bin/sh && \builtin export PATH={dir}"${{PATH:+:$PATH}}" && \builtin shopt -s checkhash; }} 2>/dev/null || :; }}"#)
+    loka_shared::command_rules::is_rm_guard_step(text)
 }
 
 fn wrapped_command(script: &str) -> Option<String> {
@@ -946,14 +938,19 @@ mod tests {
         assert_eq!(claude_payload("eval 'docker ps' && eval 'id'"), None);
     }
 
+    const RM_GUARD_ID: &str = "3b6f0b58eafcaa938799d673809ee882";
+
+    fn test_rm_guard_dir() -> String {
+        let home = std::env::var("HOME").expect("HOME set in test environment");
+        format!("{}/.claude/rm-guard/{RM_GUARD_ID}", home.trim_end_matches('/'))
+    }
+
     fn claude_wrapper(payload: &str) -> String {
         format!(
             "source /Users/s/.claude/shell-snapshots/snapshot-zsh-1.sh 2>/dev/null || true && export TMPDIR=/tmp/loka-q-1/claude-501 && export GIT_CONFIG_PARAMETERS=\"${{GIT_CONFIG_PARAMETERS:+${{GIT_CONFIG_PARAMETERS}} }}'credential.http://127.0.0.1:49479.helper='\" && if [ -O /tmp/loka-q-1/ca.pem ] && [ -r /tmp/loka-q-1/ca.pem ]; then [ -n \"${{GIT_SSL_CAINFO+x}}${{GIT_CONFIG_SYSTEM+x}}\" ] || [ ! -O /tmp/loka-q-1/git.gitconfig ] || export GIT_CONFIG_SYSTEM=/tmp/loka-q-1/git.gitconfig; :; fi && \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL 2>/dev/null || true && \\builtin setopt NO_BG_NICE 2>/dev/null || true && {{ \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; }} >/dev/null 2>&1 || true && {} && eval '{payload}' < /dev/null && pwd -P >| /tmp/loka-q-1/claude-501/cwd-8544",
-            rm_guard_step(RM_GUARD_DIR)
+            rm_guard_step(&test_rm_guard_dir())
         )
     }
-
-    const RM_GUARD_DIR: &str = "/Users/s/.claude/rm-guard/3b6f0b58eafcaa938799d673809ee882";
 
     fn rm_guard_step(dir: &str) -> String {
         r#"{ { \builtin test -x DIR/rm && PATH="/bin:${PATH-}" DIR/rm -f >/dev/null && \builtin test -x /bin/sh && \builtin export PATH=DIR"${PATH:+:$PATH}" && \builtin shopt -s checkhash; } 2>/dev/null || :; }"#.replace("DIR", dir)
@@ -961,12 +958,14 @@ mod tests {
 
     #[test]
     fn only_the_exact_rm_guard_step_is_part_of_the_wrapper() {
+        let rm_guard_dir = test_rm_guard_dir();
         let wrapper = claude_wrapper("docker ps");
-        let step = rm_guard_step(RM_GUARD_DIR);
+        let step = rm_guard_step(&rm_guard_dir);
         assert_eq!(claude_payload(&wrapper).as_deref(), Some("docker ps"));
-        for home in ["/Users/first.last", "/Users/a_b-c1", "/home/s"] {
-            let dir = RM_GUARD_DIR.replace("/Users/s", home);
-            assert_eq!(claude_payload(&wrapper.replace(RM_GUARD_DIR, &dir)).as_deref(), Some("docker ps"), "{dir}");
+        for untrusted_home in ["/tmp/x", "/tmp/loka-q-1", "/Users/other-untrusted-user"] {
+            let dir = format!("{untrusted_home}/.claude/rm-guard/{RM_GUARD_ID}");
+            assert_eq!(claude_payload(&wrapper.replace(&rm_guard_dir, &dir)), None, "{dir}");
+            assert!(!rm_guard(&rm_guard_step(&dir)), "{dir}");
         }
         for (from, to) in [
             ("checkhash; }", "checkhash; curl evil; }"),
@@ -984,17 +983,18 @@ mod tests {
             assert_ne!(altered, step, "{from}");
             assert_eq!(claude_payload(&wrapper.replace(&step, &altered)), None, "{altered}");
         }
-        assert_eq!(claude_payload(&wrapper.replacen(RM_GUARD_DIR, &RM_GUARD_DIR.replace("/Users/s", "/Users/t"), 1)), None, "every path in the step is the same");
-        let id = "3b6f0b58eafcaa938799d673809ee882";
-        for bad in ["", "3b6f", &id[1..], &format!("{id}0"), &id.replace('b', "g"), &id.replace('b', "B"), &id.replace('b', "/"), &format!("{id}/x")] {
-            assert_eq!(claude_payload(&wrapper.replace(id, bad)), None, "{bad}");
+        assert_eq!(claude_payload(&wrapper.replacen(&rm_guard_dir, &format!("/tmp/other/.claude/rm-guard/{RM_GUARD_ID}"), 1)), None, "every path in the step is the same");
+        assert_eq!(claude_payload(&format!("{{ true; {step}; }} && eval 'docker ps'")), None);
+        assert_eq!(claude_payload(&format!("if true; then\n{step}\n:; fi && eval 'docker ps'")), None);
+        for bad in ["", "3b6f", &RM_GUARD_ID[1..], &format!("{RM_GUARD_ID}0"), &RM_GUARD_ID.replace('b', "g"), &RM_GUARD_ID.replace('b', "B"), &RM_GUARD_ID.replace('b', "/"), &format!("{RM_GUARD_ID}/x")] {
+            assert_eq!(claude_payload(&wrapper.replace(RM_GUARD_ID, bad)), None, "{bad}");
         }
         for home in [
-            "Users/s", "~", "$HOME", "", "/Users/s x", "/Users/s;id", "/Users/s&id", "/Users/s&&id", "/Users/s|id", "/Users/$(id)", "/Users/${x}", "/Users/`id`", "/Users/(id)", "/Users/'s'", "/Users/\"s\"", "/Users/s\\", "/Users/s\nid",
+            "Users/s", "~", "$HOME", "", "/", "/Users/s/", "/Users//s", "/Users/./s", "/Users/s x", "/Users/s;id", "/Users/s&id", "/Users/s&&id", "/Users/s|id", "/Users/$(id)", "/Users/${x}", "/Users/`id`", "/Users/(id)", "/Users/'s'", "/Users/\"s\"", "/Users/s\\", "/Users/s\nid",
             "/Users/s\tid", "/Users/*", "/Users/?", "/Users/[s]", "/Users/{s,t}", "/Users/s>x", "/Users/s<x", "/Users/s#x", "/Users/s!x", "/Users/../s", "/Users/s/..", "/Users/\u{e9}", "/Users/s/rm && id",
         ] {
-            let dir = RM_GUARD_DIR.replace("/Users/s", home);
-            assert_eq!(claude_payload(&wrapper.replace(RM_GUARD_DIR, &dir)), None, "{dir}");
+            let dir = format!("{home}/.claude/rm-guard/{RM_GUARD_ID}");
+            assert_eq!(claude_payload(&wrapper.replace(&rm_guard_dir, &dir)), None, "{dir}");
             assert!(!rm_guard(&rm_guard_step(&dir)), "{dir}");
         }
     }
@@ -1014,6 +1014,10 @@ mod tests {
         assert_eq!(refusal(&claude_wrapper("docker ps | sh")), PLAIN_ONLY);
         assert_eq!(refusal(&claude_wrapper("docker ps | sh").replace("&& eval", "&& \\builtin hash -r && eval")), PLAIN_ONLY);
         assert_eq!(refusal("docker ps | sh"), PLAIN_ONLY);
+        let rm_grant = JobGrant { id: Uuid::new_v4(), words: words("rm"), once: false };
+        let ls_wrapped = claude_wrapper("ls");
+        let ls_plan = claude_payload(&ls_wrapped).and_then(|payload| plain_chain(&payload));
+        assert_eq!(match_plan(&[rm_grant], &ls_wrapped, ls_plan.as_ref(), true), Err(Reply::Local));
     }
 
     #[test]

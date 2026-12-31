@@ -54,3 +54,6 @@ pub mod quests;
 
 #[path = "world/runner_server.rs"]
 pub mod runner_server;
+
+#[path = "remote_runner/t3/mod.rs"]
+pub mod t3;

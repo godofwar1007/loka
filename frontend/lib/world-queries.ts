@@ -9,6 +9,7 @@ import {
   applyInputsClearedToMessages,
   type InputsClearedDetail,
 } from "./chat-input-anchors";
+import { applyMessageEditedEvent } from "./agent-chat";
 import { resetLiveStore } from "./live-stream";
 import {
   applyOptimisticReasoningPatch,
@@ -182,6 +183,14 @@ export async function readFullReportCollection(
     if (page.length < REPORT_PAGE || added === 0) return reports;
   }
 }
+export function todosQueryOptions(scopeTag: string) {
+  return queryOptions({
+    queryKey: qk.scoped(scopeTag).todos(),
+    queryFn: () => worldApi.todos(),
+    staleTime: 30_000,
+  });
+}
+
 
 export function needsInputQueryOptions(scopeTag: string) {
   const key = qk.scoped(scopeTag).needsInput();
@@ -842,6 +851,18 @@ export function patchWorldQueriesFromEvent(queryClient: QueryClient, ev: WorldEv
     return;
   }
 
+  if (ev.type === "message.edited" && ev.agent_id) {
+    const entries = queryClient.getQueriesData<AgentMessage[]>({
+      queryKey: ["world", "scoped", scopeTag, "messages", "agent", ev.agent_id],
+    });
+    for (const [key, data] of entries) {
+      if (!data) continue;
+      const patched = applyMessageEditedEvent(data, ev);
+      if (patched) queryClient.setQueryData<AgentMessage[]>(key, patched);
+    }
+    return;
+  }
+
   if (ev.type === "attention.requested" || ev.type === "message.created") {
     worldCacheGuard.recordEvent(ev.seq, ev.agent_id ? ["needs-input", `needs-input:${ev.agent_id}`] : ["needs-input"]);
     scheduleQueryInvalidation(queryClient, "needs-input", scoped.needsInput(), 350);
@@ -889,6 +910,12 @@ export function patchWorldQueriesFromEvent(queryClient: QueryClient, ev: WorldEv
     return;
   }
 
+  if (ev.type.startsWith("todo.")) {
+    worldCacheGuard.recordEvent(ev.seq, ["todos"]);
+    scheduleQueryInvalidation(queryClient, "todos", scoped.todos(), 150);
+    return;
+  }
+
   if (ev.seq > 0) {
     worldCacheGuard.recordEvent(ev.seq);
   }
@@ -903,6 +930,7 @@ export function handleWorldResync(queryClient: QueryClient): void {
   scheduleQueryInvalidation(queryClient, "resync:reports", ["world", "scoped", scopeTag, "reports"], 150);
   scheduleQueryInvalidation(queryClient, "resync:home-reports", ["world", "scoped", scopeTag, "home-reports"], 150);
   scheduleQueryInvalidation(queryClient, "resync:quests", ["world", "scoped", scopeTag, "quest"], 150);
+  scheduleQueryInvalidation(queryClient, "resync:todos", scoped.todos(), 100);
 }
 
 export function prefetchAgentChat(

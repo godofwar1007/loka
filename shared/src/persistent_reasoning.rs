@@ -638,7 +638,7 @@ fn parse_string_list(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn parse_constraints(value: &Value) -> Vec<ConstraintCheck> {
+pub(crate) fn parse_constraints(value: &Value) -> Vec<ConstraintCheck> {
     serde_json::from_value::<Vec<ConstraintCheck>>(value.clone())
         .unwrap_or_default()
         .into_iter()
@@ -1815,6 +1815,24 @@ impl WorldStore {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    pub async fn verify_check_for_run(&self, task_id: Uuid, run_id: Uuid) -> Result<Option<(bool, String)>> {
+        let summary: Option<Value> = sqlx::query_scalar(
+            "SELECT checks_summary FROM quest_reasoning_attempts
+             WHERE task_id = $1 AND run_id = $2
+             ORDER BY attempt_num DESC LIMIT 1",
+        )
+        .bind(task_id)
+        .bind(run_id)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(summary.and_then(|val| {
+            parse_constraints(&val)
+                .into_iter()
+                .find(|check| check.name == "verify_command")
+                .map(|check| (check.is_pass(), check.detail.unwrap_or_default()))
+        }))
     }
 
     pub async fn queue_persistent_continuation(

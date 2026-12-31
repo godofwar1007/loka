@@ -305,6 +305,14 @@ export function useNavigationListeners(deps: NavigationListenersDeps) {
     window.addEventListener("world:open-agent", onOpenAgent);
     return () => window.removeEventListener("world:open-agent", onOpenAgent);
   }, [navigate]);
+  useEffect(() => {
+    const onOpenDevice = (e: Event) => {
+      const id = (e as CustomEvent<{ id?: string }>).detail?.id;
+      if (id) openSection("world-devices", id);
+    };
+    window.addEventListener("world:open-device", onOpenDevice);
+    return () => window.removeEventListener("world:open-device", onOpenDevice);
+  }, [openSection]);
 
   useEffect(() => {
     const onOpenLink = (e: Event) => {
@@ -325,10 +333,11 @@ export function useNavigationListeners(deps: NavigationListenersDeps) {
     initialWorldLink.current = true;
     if (worldLinkRequest.current) return;
     const params = new URLSearchParams(window.location.search);
-    for (const kind of ["team", "list", "place", "region", "quest", "report", "todo", "practice", "msg", "agent"] as const) {
+    for (const kind of ["team", "list", "place", "region", "quest", "report", "todo", "practice", "msg", "agent", "device"] as const) {
       const id = params.get(kind);
       if (!id) continue;
       if (kind === "msg") void navigate({ kind: "message", ref: id });
+      else if (kind === "device") openSection("world-devices", id.toLowerCase());
       else if (kind === "report") {
         const item = params.get("item");
         void navigate({ kind, id, item: validFeatureItem(item) ? item : null, workspace: params.get("workspace") === "1" ? true : undefined });
@@ -338,7 +347,7 @@ export function useNavigationListeners(deps: NavigationListenersDeps) {
       } else void navigate({ kind, id: id.toLowerCase() });
       break;
     }
-  }, [loaded, navigate]);
+  }, [loaded, navigate, openSection]);
 
   useEffect(() => {
     const onQuote = (e: Event) => {

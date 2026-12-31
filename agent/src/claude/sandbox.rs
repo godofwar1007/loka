@@ -878,7 +878,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn browser_and_screen_sockets_are_reachable_inside_claude_sandbox_only_when_granted() {
-        let dir = std::env::temp_dir().join(format!("loka-claude-sock-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::path::Path::new(crate::cli::SHORT_TEMP_ROOT).join(format!("loka-claude-sock-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("browser.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();

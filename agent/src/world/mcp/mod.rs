@@ -123,6 +123,7 @@ pub(crate) const READ_ONLY_TOOLS: &[&str] = &[
     "rules",
     "read_rules",
     "devices",
+    "list_devices",
     "search_catalog",
     "setup_status",
     "list_items",

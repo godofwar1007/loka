@@ -601,13 +601,24 @@ impl WorldStore {
                ) card ON TRUE
                WHERE active.task_id = ANY($4) AND active.status <> 'archived' AND active.plan_state = 'clarifying'
                  AND {clarification_room} = $1
-             ),
-             wanted AS (SELECT id FROM passed_questions UNION SELECT id FROM pending_cards UNION SELECT id FROM legacy)
-             SELECT card.*, session.role AS session_role
-             FROM wanted
-             JOIN agent_messages card ON card.id = wanted.id
-             LEFT JOIN agent_sessions session ON session.id = card.session_id
-             ORDER BY card.created_at, card.id",
+            ),
+            runtime_requests AS (
+              SELECT m.id
+              FROM agent_messages m
+              JOIN agent_profiles card_agent ON card_agent.id = m.agent_id AND card_agent.owner_user_id = $2
+              WHERE m.meta ? 't3_runtime_request'
+                AND m.meta->>'task_id' = ANY($5)
+                AND m.needs_input
+                AND m.input_resolved_at IS NULL
+                AND m.agent_id = ANY($3) AND {}
+            ),
+            wanted AS (SELECT id FROM passed_questions UNION SELECT id FROM pending_cards UNION SELECT id FROM legacy UNION SELECT id FROM runtime_requests)
+            SELECT card.*, session.role AS session_role
+            FROM wanted
+            JOIN agent_messages card ON card.id = wanted.id
+            LEFT JOIN agent_sessions session ON session.id = card.session_id
+            ORDER BY card.created_at, card.id",
+            crate::guests::thread_filter("m.agent_id", "$2"),
             crate::guests::thread_filter("m.agent_id", "$2"),
             crate::guests::thread_filter("m.agent_id", "$2")
         ))
@@ -768,24 +779,34 @@ impl WorldStore {
         let Some(owner) = self.room_owner(task_id).await? else {
             bail!("no such quest");
         };
+        let task_org: Option<Uuid> = sqlx::query_scalar("SELECT org_id FROM agent_tasks WHERE id = $1")
+            .bind(task_id)
+            .fetch_optional(self.pool())
+            .await?
+            .flatten();
         let name = match kind {
             "agent" => {
-                let agent = sqlx::query_as::<_, (String, Option<Uuid>, Option<DateTime<Utc>>)>("SELECT name, owner_user_id, archived_at FROM agent_profiles WHERE id = $1")
-                    .bind(id)
-                    .fetch_optional(self.pool())
-                    .await?;
+                let agent = sqlx::query_as::<_, (String, Option<Uuid>, Option<Uuid>, Option<DateTime<Utc>>)>(
+                    "SELECT name, owner_user_id, org_id, archived_at FROM agent_profiles WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_optional(self.pool())
+                .await?;
                 match agent {
-                    Some((name, Some(agent_owner), None)) if agent_owner == owner => name,
+                    Some((name, Some(agent_owner), agent_org, None)) if agent_owner == owner && (task_org.is_none() || agent_org == task_org) => name,
                     _ => bail!(NOT_YOURS),
                 }
             }
             _ => {
                 let trusted = id == owner
-                    || sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM world_trusted WHERE owner_user_id = $1 AND user_id = $2)")
-                        .bind(owner)
-                        .bind(id)
-                        .fetch_one(self.pool())
-                        .await?;
+                    || sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS (SELECT 1 FROM world_trusted WHERE owner_user_id = $1 AND org_id = COALESCE($3, world_active_org($1)) AND user_id = $2)",
+                    )
+                    .bind(owner)
+                    .bind(id)
+                    .bind(task_org)
+                    .fetch_one(self.pool())
+                    .await?;
                 if !trusted {
                     bail!(NOT_TRUSTED);
                 }

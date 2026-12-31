@@ -136,7 +136,7 @@ impl Server {
                     .map(|schedule| loka_shared::world::OwnedSchedule { agent: a.name.clone(), agent_slug: a.slug.clone(), schedule })
                     .collect()
             }
-            None => self.store.owner_schedules(self.owner()?).await?,
+            None => self.store.owner_schedules(self.owner()?, self.caller.org_id.ok_or_else(|| anyhow!("agent has no organization"))?).await?,
         };
         let key_lower = key.trim().to_lowercase();
         let by_id: Vec<_> = rows.iter().filter(|r| key_lower.len() >= 4 && r.schedule.id.to_string().starts_with(&key_lower)).collect();
@@ -172,7 +172,7 @@ impl Server {
                             .map(|schedule| loka_shared::world::OwnedSchedule { agent: a.name.clone(), agent_slug: a.slug.clone(), schedule })
                             .collect()
                     }
-                    None => self.store.owner_schedules(self.owner()?).await?,
+                    None => self.store.owner_schedules(self.owner()?, self.caller.org_id.ok_or_else(|| anyhow!("agent has no organization"))?).await?,
                 };
                 if rows.is_empty() {
                     return Ok("No schedules.".into());

@@ -13,6 +13,7 @@ import {
   centerTabsCount,
   closeTab,
   companionForStorage,
+  closeOrgScopedTabs,
   companionKey,
   cycleTab,
   EMPTY_COMPANION,
@@ -90,6 +91,7 @@ export interface CompanionStoreDeps {
   canWrite: boolean;
   cancelPendingNavigation: () => NavigationRequest;
   onStartTerminalTab: (device: string | null) => void;
+  onRequestTerminalClose: () => boolean;
   onMessageJump: (link: LinkedMessage, tabKey: string, request: NavigationRequest) => void;
   onCloseAllWindows: () => void;
   onCloseWindow: () => void;
@@ -110,6 +112,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
 
   const callbacksRef = useRef({
     onStartTerminalTab: deps.onStartTerminalTab,
+    onRequestTerminalClose: deps.onRequestTerminalClose,
     onMessageJump: deps.onMessageJump,
     onCloseAllWindows: deps.onCloseAllWindows,
     onCloseWindow: deps.onCloseWindow,
@@ -118,6 +121,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
   });
   callbacksRef.current = {
     onStartTerminalTab: deps.onStartTerminalTab,
+    onRequestTerminalClose: deps.onRequestTerminalClose,
     onMessageJump: deps.onMessageJump,
     onCloseAllWindows: deps.onCloseAllWindows,
     onCloseWindow: deps.onCloseWindow,
@@ -125,8 +129,9 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
     onClearViewFlag: deps.onClearViewFlag,
   };
 
-  const companionStore = companionKey(me?.id ?? null);
-  const viewStore = viewTabsKey(me?.id ?? null);
+  const companionStore = companionKey(me?.id ?? null, me?.org?.id ?? null);
+  const viewStore = viewTabsKey(me?.id ?? null, me?.org?.id ?? null);
+  const anonStore = !me?.id;
   const [renamingGroup, setRenamingGroup] = useState<number | null>(null);
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const [centerHosted, setCenterHosted] = useState(false);
@@ -192,7 +197,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
   }, []);
 
   const [savedSplits, setSavedSplits] = useState<SavedSplit[]>([]);
-  const splitsStore = splitsKey(initialMe?.id ?? null);
+  const splitsStore = splitsKey(me?.id ?? initialMe?.id ?? null, me?.org?.id ?? initialMe?.org?.id ?? null);
   useEffect(() => {
     try {
       setSavedSplits(readSavedSplits(window.localStorage.getItem(splitsStore)));
@@ -338,8 +343,17 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
     };
   }, [tabScrollSig, restoreSettled]);
   const hydratedStoreRef = useRef<string | null>(null);
+  const hydratedScopeRef = useRef<string | null>(null);
   const lastPersistedRef = useRef<Companion | null>(null);
   useEffect(() => {
+    const switchingStore = hydratedStoreRef.current !== null && hydratedStoreRef.current !== companionStore;
+    if (switchingStore) {
+      resumed.current = false;
+      closedTabs.current = [];
+      setLiveTitles({});
+      setWebStarts({});
+      setPatchPresentations({});
+    }
     try {
       let loaded = readCompanion(window.localStorage.getItem(companionStore));
       const legacy = readViewTabs(window.localStorage.getItem(viewStore));
@@ -360,28 +374,30 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
           if (tab && paneOf(loaded, tab.key) < 0) loaded = openTab(loaded, tab, target);
         }
         loaded = rehomeHiddenMain(loaded);
-        if (!companionStore.endsWith(".anon")) {
+        if (!anonStore) {
           window.localStorage.setItem(companionStore, JSON.stringify(companionForStorage(loaded)));
           window.localStorage.removeItem(viewStore);
         }
       }
       hydratedStoreRef.current = companionStore;
+      hydratedScopeRef.current = activeScope;
       lastPersistedRef.current = loaded;
       setCompanionState(loaded);
-      if (!resumed.current && !companionStore.endsWith(".anon")) {
+      if (!resumed.current && !anonStore) {
         resumed.current = true;
         if (window.matchMedia("(min-width: 768px)").matches && centerTabsCount(loaded) > 0) setCenterHosted(true);
         else resumeMain.current = true;
       }
     } catch {
       hydratedStoreRef.current = companionStore;
+      hydratedScopeRef.current = activeScope;
       lastPersistedRef.current = EMPTY_COMPANION;
       setCompanionState(EMPTY_COMPANION);
     }
-  }, [companionStore, viewStore]);
+  }, [companionStore, viewStore, anonStore, activeScope]);
 
   useEffect(() => {
-    if (hydratedStoreRef.current !== companionStore || companionStore.endsWith(".anon")) return;
+    if (hydratedStoreRef.current !== companionStore || anonStore) return;
     if (lastPersistedRef.current === companion) return;
     const persist = () => {
       if (lastPersistedRef.current === companion) return;
@@ -399,7 +415,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
       window.removeEventListener("blur", persist);
       persist();
     };
-  }, [companion, companionStore]);
+  }, [companion, companionStore, anonStore]);
 
   const changeCompanion = useCallback(
     (change: (current: Companion) => Companion) => setCompanionState(change),
@@ -438,8 +454,21 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
       return entries.length === Object.keys(current).length ? current : Object.fromEntries(entries);
     });
   }, [activeScope, companion]);
+  const prevScopeRef = useRef<string | null>(activeScope);
   useEffect(() => {
+    const prev = prevScopeRef.current;
+    prevScopeRef.current = activeScope;
     setPatchPresentations({});
+    if (prev !== null && prev !== activeScope) {
+      closedTabs.current = [];
+      setLiveTitles({});
+      setWebStarts({});
+      callbacksRef.current.onCloseAllWindows();
+      if (hydratedScopeRef.current !== activeScope) {
+        changeCompanion(closeOrgScopedTabs);
+      }
+      return;
+    }
     changeCompanion((current) => current.panes.flatMap((pane) => pane.tabs).filter((tab) => tab.kind === "patch").reduce((next, tab) => closeTab(next, tab.key), current));
   }, [activeScope, changeCompanion]);
 
@@ -789,6 +818,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
         const slot = webSlot(closing);
         if (slot !== null) void import("@/lib/desktop").then((m) => m.browserApi.close(slot)).catch(() => {});
       }
+      if (closing.kind === "browser" && isDesktopApp()) void import("@/lib/desktop").then((m) => m.browserApi.close(0)).catch(() => {});
       if (closing.key.startsWith("patch:")) {
         const id = closing.key.slice(6);
         setPatchPresentations((cur) => {
@@ -861,8 +891,15 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
       .map((k) => scope.querySelector(`[data-companion-tab="${CSS.escape(k)}"]`)?.closest<HTMLElement>("[data-tab-shell]") ?? null)
       .filter((el): el is HTMLElement => el !== null && el.dataset.closing === undefined);
 
+  const closeTabSet = (keys: string[]) => {
+    const handedOver = keys.includes("terminal") && callbacksRef.current.onRequestTerminalClose();
+    const rest = handedOver ? keys.filter((k) => k !== "terminal") : keys;
+    if (rest.length) animateTabsOut(tabShellsFor(rest), () => closeCompanionTabs(rest));
+  };
+
   const shutTab = (from: Element, key: string) => {
     if (!canCloseTab(companionRef.current, key)) return;
+    if (key === "terminal" && callbacksRef.current.onRequestTerminalClose()) return;
     const shell = from.closest<HTMLElement>("[data-tab-shell]");
     if (!shell || key === MAIN_TAB) {
       if (key === MAIN_TAB) callbacksRef.current.onCloseWindow();
@@ -884,7 +921,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
       shutTab(target, key);
       return;
     }
-    closeCompanionTabs([key]);
+    closeTabSet([key]);
   };
 
   useWorldEvent(
@@ -920,7 +957,8 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
         }
         if (key === MAIN_TAB) return;
         if (command.action === "close") {
-          closeCompanionTab(key);
+          if (key !== "terminal") closeCompanionTab(key);
+          else if (canCloseTab(state, key)) animateTabsOut(tabShellsFor([key]), () => closeCompanionTabs([key]));
           return;
         }
         changeCompanion((current) => moveForPlacement(current, key, command.placement));
@@ -986,7 +1024,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
         callbacksRef.current.onCloseWindow();
         return;
       }
-      animateTabsOut(tabShellsFor(keys), () => closeCompanionTabs(keys));
+      closeTabSet(keys);
     };
     if (keys.length === 1) return shut();
     setConfirmRequest({
@@ -1018,14 +1056,15 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
       if (added.length === 1 && removed.length === 1 && keys.indexOf(added[0]) === prev.keys.indexOf(removed[0])) {
         at = now;
         key = added[0];
+        tabSeenAt.current.set(`${groupKey}:${added[0]}`, 0);
       }
     }
     stripSwap.current.set(groupKey, { at, key, keys });
-    return now - at < TAB_GROW_MS ? key : null;
+    return now - at < TAB_POP_HOLD_MS ? key : null;
   };
   const swappedIn = (groupKey: string | number) => {
     const swap = stripSwap.current.get(groupKey);
-    return swap && performance.now() - swap.at < TAB_GROW_MS ? swap.key : null;
+    return swap && performance.now() - swap.at < TAB_POP_HOLD_MS ? swap.key : null;
   };
 
   const setGroupCollapsed = (id: string, collapsed: boolean, scope: ParentNode = document) => {
@@ -1098,6 +1137,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
     closableTabKeys,
     canCloseAllTabs,
     closeCompanionTabs,
+    closeTabSet,
     animateTabsOut,
     tabShellsFor,
     shutTab,
@@ -1126,6 +1166,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
     closableTabKeys,
     canCloseAllTabs,
     closeCompanionTabs,
+    closeTabSet,
     animateTabsOut,
     tabShellsFor,
     shutTab,
@@ -1155,6 +1196,7 @@ export function useCompanionStore(deps: CompanionStoreDeps) {
       closableTabKeys: (...args: Parameters<typeof closableTabKeys>) => stableMethodsRef.current.closableTabKeys(...args),
       canCloseAllTabs: (...args: Parameters<typeof canCloseAllTabs>) => stableMethodsRef.current.canCloseAllTabs(...args),
       closeCompanionTabs: (...args: Parameters<typeof closeCompanionTabs>) => stableMethodsRef.current.closeCompanionTabs(...args),
+      closeTabSet: (...args: Parameters<typeof closeTabSet>) => stableMethodsRef.current.closeTabSet(...args),
       animateTabsOut: (...args: Parameters<typeof animateTabsOut>) => stableMethodsRef.current.animateTabsOut(...args),
       tabShellsFor: (...args: Parameters<typeof tabShellsFor>) => stableMethodsRef.current.tabShellsFor(...args),
       shutTab: (...args: Parameters<typeof shutTab>) => stableMethodsRef.current.shutTab(...args),

@@ -2,12 +2,13 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { isDesktopApp } from "@/lib/desktop";
+import { orgStorageKey } from "@/lib/org-storage";
 import { layoutKey, loadLayout, publishTerminals, runningTerminals, savedSummaries, terminalSummaries, watchTerminals } from "@/lib/terminal-layout";
 import type { TypedReport } from "@/lib/terminal-type";
 import { sendQuote, type MessageQuote } from "../quote";
 import type { TerminalCloser, TerminalCommand, TerminalReader, TerminalRequest } from "../terminal";
-import { NO_TERMINAL_SUMMARIES, QUOTE_KEEP_MS, SIDE_KEY } from "./types";
-export function useTerminalHost(initialMeId: string | null) {
+import { NO_TERMINAL_SUMMARIES, QUOTE_KEEP_MS } from "./types";
+export function useTerminalHost(meId: string | null, orgId?: string | null) {
   const terminalList = useSyncExternalStore(watchTerminals, terminalSummaries, () => NO_TERMINAL_SUMMARIES);
   const terminalsRunning = runningTerminals(terminalList);
   const terminalCount = terminalList.reduce((n, t) => n + t.panes, 0);
@@ -18,7 +19,7 @@ export function useTerminalHost(initialMeId: string | null) {
   }, []);
 
   useEffect(() => {
-    const saved = loadLayout(window.localStorage, layoutKey(initialMeId));
+    const saved = loadLayout(window.localStorage, layoutKey(meId, orgId));
     if (!saved || !isDesktopApp() || !Object.values(saved.panes).some((pane) => pane.native)) return;
     let gone = false;
     void import("../workbench/bridge")
@@ -30,7 +31,7 @@ export function useTerminalHost(initialMeId: string | null) {
     return () => {
       gone = true;
     };
-  }, [initialMeId]);
+  }, [meId, orgId]);
 
   const [terminalRequest, setTerminalRequest] = useState<TerminalRequest | null>(null);
   const [terminalTalk, setTerminalTalk] = useState<string | null>(null);
@@ -99,34 +100,50 @@ export function useTerminalHost(initialMeId: string | null) {
   );
 }
 
-export function useChatMemory(meId: string | null) {
+export function useChatMemory(meId: string | null, orgId?: string | null) {
+  const sideKey = meId ? orgStorageKey("world.side-agent", meId, orgId) : null;
   const [sideId, setSideId] = useState<string | null>(null);
-  const rememberSide = useCallback((id: string | null) => {
-    setSideId(id);
-    try {
-      window.localStorage.setItem(SIDE_KEY, JSON.stringify({ id, v: 2 }));
-    } catch {}
-  }, []);
+  const rememberSide = useCallback(
+    (id: string | null) => {
+      setSideId(id);
+      if (!sideKey) return;
+      try {
+        window.localStorage.setItem(sideKey, JSON.stringify({ id, v: 2 }));
+      } catch {}
+    },
+    [sideKey],
+  );
   useEffect(() => {
+    if (!sideKey) {
+      setSideId(null);
+      return;
+    }
     try {
-      const saved = JSON.parse(window.localStorage.getItem(SIDE_KEY) ?? "null") as { id?: unknown } | null;
-      if (saved && typeof saved.id === "string") setSideId(saved.id);
-    } catch {}
-  }, []);
+      const saved = JSON.parse(window.localStorage.getItem(sideKey) ?? "null") as { id?: unknown } | null;
+      setSideId(saved && typeof saved.id === "string" ? saved.id : null);
+    } catch {
+      setSideId(null);
+    }
+  }, [sideKey]);
   const sideRef = useRef(sideId);
   sideRef.current = sideId;
 
   const [chatLast, setChatLast] = useState<{ agentId: string | null; channelId: string | null }>({ agentId: null, channelId: null });
-  const chatLastKey = meId ? `world.chatLast.${meId}` : null;
+  const chatLastKey = meId ? orgStorageKey("world.chatLast", meId, orgId) : null;
   useEffect(() => {
-    if (!chatLastKey) return;
+    if (!chatLastKey) {
+      setChatLast({ agentId: null, channelId: null });
+      return;
+    }
     try {
       const saved = JSON.parse(window.localStorage.getItem(chatLastKey) ?? "null") as { agentId?: unknown; channelId?: unknown } | null;
       setChatLast({
         agentId: typeof saved?.agentId === "string" ? saved.agentId : null,
         channelId: typeof saved?.channelId === "string" ? saved.channelId : null,
       });
-    } catch {}
+    } catch {
+      setChatLast({ agentId: null, channelId: null });
+    }
   }, [chatLastKey]);
   const rememberChat = useCallback(
     (selection: { agentId: string | null; channelId: string | null }) => {
@@ -139,13 +156,30 @@ export function useChatMemory(meId: string | null) {
     [chatLastKey],
   );
 
+  const recentTalkKey = meId ? orgStorageKey("world.recentTalk", meId, orgId) : null;
   const recentAgents = useRef<string[]>([]);
   useEffect(() => {
+    if (!recentTalkKey) {
+      recentAgents.current = [];
+      return;
+    }
     try {
-      const saved = JSON.parse(localStorage.getItem("world.recentAgents") ?? "[]");
-      if (Array.isArray(saved)) recentAgents.current = saved.filter((id): id is string => typeof id === "string").slice(0, 6);
-    } catch {}
-  }, []);
+      const saved = JSON.parse(window.localStorage.getItem(recentTalkKey) ?? "[]");
+      recentAgents.current = Array.isArray(saved) ? saved.filter((id): id is string => typeof id === "string").slice(0, 6) : [];
+    } catch {
+      recentAgents.current = [];
+    }
+  }, [recentTalkKey]);
+  const rememberRecentAgent = useCallback(
+    (id: string) => {
+      recentAgents.current = [id, ...recentAgents.current.filter((entry) => entry !== id)].slice(0, 6);
+      if (!recentTalkKey) return;
+      try {
+        window.localStorage.setItem(recentTalkKey, JSON.stringify(recentAgents.current));
+      } catch {}
+    },
+    [recentTalkKey],
+  );
 
   return {
     sideId,
@@ -154,5 +188,6 @@ export function useChatMemory(meId: string | null) {
     chatLast,
     rememberChat,
     recentAgents,
+    rememberRecentAgent,
   };
 }

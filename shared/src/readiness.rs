@@ -79,8 +79,19 @@ pub struct Signals {
 }
 
 pub async fn gather(pool: &PgPool, owner: Uuid) -> Result<Signals> {
+    gather_in(pool, owner, None).await
+}
+
+pub async fn gather_in(pool: &PgPool, owner: Uuid, org: Option<Uuid>) -> Result<Signals> {
     let runners = RunnerStore::new(pool.clone());
-    let own = runners.list(owner).await?;
+    let org: Option<Uuid> = match org {
+        Some(org) => Some(org),
+        None => sqlx::query_scalar("SELECT world_active_org($1)").bind(owner).fetch_one(pool).await.unwrap_or(None),
+    };
+    let own = match org {
+        Some(org) => runners.list_in(owner, org).await?,
+        None => runners.list(owner).await?,
+    };
     let cloud_online = runners.cloud_online().await.unwrap_or(false);
     let slack_recent = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM slack_seen WHERE user_id = $1 AND created_at > NOW() - INTERVAL '14 days')",
@@ -89,13 +100,19 @@ pub async fn gather(pool: &PgPool, owner: Uuid) -> Result<Signals> {
     .fetch_one(pool)
     .await
     .unwrap_or(false);
-    let github_feed = sqlx::query_scalar::<_, bool>("SELECT github_feed FROM users WHERE id = $1")
+    let github_feed = match org {
+        Some(org) => sqlx::query_scalar::<_, bool>(
+            "SELECT github_feed FROM user_org_integrations WHERE user_id = $1 AND org_id = $2",
+        )
         .bind(owner)
+        .bind(org)
         .fetch_optional(pool)
         .await
         .ok()
         .flatten()
-        .unwrap_or(false);
+        .unwrap_or(false),
+        None => false,
+    };
     let opencode = crate::backends::opencode_enabled() || own.iter().any(|r| crate::backends::runner_offers_opencode(&r.capabilities));
     Ok(Signals {
         own,
@@ -180,6 +197,53 @@ fn devices(s: &Signals) -> Feature {
         LABEL,
         "No execution device is connected, so agents have nowhere to run.",
         "Install the Loka desktop app on your Mac and connect it.",
+        Some(Action::Devices),
+    )
+}
+fn t3code(s: &Signals) -> Feature {
+    const KEY: &str = "t3code";
+    const LABEL: &str = "T3 Code servers";
+    let servers: Vec<&RunnerView> = s.own.iter().filter(|r| r.platform == "t3code").collect();
+    let live: Vec<&RunnerView> = servers.iter().copied().filter(|r| online(r)).collect();
+    if !live.is_empty() {
+        return ready(KEY, LABEL, format!("Connected: {}.", names(live.into_iter())));
+    }
+    if !servers.is_empty() {
+        let needs_repair = servers
+            .iter()
+            .any(|r| r.capabilities.get("t3_status").and_then(Value::as_str) == Some("needs_repair"));
+        if needs_repair {
+            return setup(
+                KEY,
+                LABEL,
+                format!("{} needs re-pairing.", names(servers.into_iter())),
+                "Re-pair the expired T3 Code server in Devices or connect another server.",
+                Some(Action::Devices),
+            );
+        }
+        return setup(
+            KEY,
+            LABEL,
+            format!("Offline: {}.", names(servers.into_iter())),
+            "Check Tailscale and your bridge Mac in Devices, or connect another T3 Code server.",
+            Some(Action::Devices),
+        );
+    }
+    let has_bridge = s.own.iter().any(|r| online(r) && r.platform != "t3code");
+    if has_bridge {
+        return setup(
+            KEY,
+            LABEL,
+            "No T3 Code server is connected in this organization yet.",
+            "Run `t3 pair --tailscale` on your remote box and connect it in Loka.",
+            Some(Action::Devices),
+        );
+    }
+    setup(
+        KEY,
+        LABEL,
+        "Connecting a T3 Code server needs an online Tailscale bridge Mac.",
+        "Open Loka on your Mac, then run `t3 pair --tailscale` on your remote box.",
         Some(Action::Devices),
     )
 }
@@ -732,6 +796,7 @@ pub fn evaluate(signals: &Signals) -> Readiness {
     Readiness {
         features: vec![
             devices(signals),
+            t3code(signals),
             coding_clis(signals),
             signing(signals),
             terminal(signals),
@@ -808,6 +873,10 @@ mod tests {
             shared: false,
             screen_access: false,
             app_control: false,
+            org_id: None,
+            bridge_runner_id: None,
+            remote_url: None,
+            remote_environment_id: None,
         }
     }
 
@@ -1031,4 +1100,25 @@ mod tests {
         assert!(feature.reason.contains("off on Air"), "{}", feature.reason);
     }
 
+    #[test]
+    fn t3code_readiness_reflects_connected_repair_and_bridge_states() {
+        let mac = runner("Studio", "macos", "online", json!({}));
+        let no_bridge = evaluate(&Signals::default());
+        assert_eq!(state(&no_bridge, "t3code"), State::NeedsSetup);
+        assert!(find(&no_bridge, "t3code").unwrap().reason.contains("bridge Mac"));
+
+        let with_bridge = evaluate(&Signals { own: vec![mac.clone()], ..Signals::default() });
+        assert_eq!(state(&with_bridge, "t3code"), State::NeedsSetup);
+        assert!(find(&with_bridge, "t3code").unwrap().step.as_deref().unwrap_or("").contains("t3 pair --tailscale"));
+
+        let repair = runner("Devbox", "t3code", "offline", json!({ "t3_status": "needs_repair" }));
+        let repair_r = evaluate(&Signals { own: vec![mac.clone(), repair], ..Signals::default() });
+        assert_eq!(state(&repair_r, "t3code"), State::NeedsSetup);
+        assert!(find(&repair_r, "t3code").unwrap().reason.contains("re-pairing"));
+
+        let live = runner("Devbox", "t3code", "online", json!({ "t3_status": "connected" }));
+        let live_r = evaluate(&Signals { own: vec![mac, live], ..Signals::default() });
+        assert_eq!(state(&live_r, "t3code"), State::Ready);
+        assert!(find(&live_r, "t3code").unwrap().reason.contains("Devbox"));
+    }
 }

@@ -1,9 +1,9 @@
 "use client";
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { qk } from "@/lib/query-keys";
-import { getWorldScopeTag, useInputTagsQuery } from "@/lib/world-queries";
+import { getWorldScopeTag, inputTagsQueryOptions, useInputTagsQuery, useWorldScopeTag } from "@/lib/world-queries";
 import {
   ArrowCounterClockwise,
   ArrowDown,
@@ -30,9 +30,9 @@ import {
   type AnchorRailTick,
 } from "@/lib/chat-input-anchors";
 import { plainExcerpt } from "./message-links";
-import { SettingsCard, SettingsGroup } from "./settings-shell";
+import { Loaded, SettingsCard, SettingsGroup } from "./settings-shell";
 import { SETUP_EVENT } from "./setup-hint";
-import { BTN_PRIMARY_SM, BTN_SECONDARY_SM, FOCUS, INPUT, LIFT } from "./styles";
+import { BTN_PRIMARY, BTN_SECONDARY_SM, FOCUS, INPUT, INPUT_SM, LIFT } from "./styles";
 
 export const INPUT_TAGS_CHANGED = "world:input-tags-changed";
 
@@ -216,11 +216,11 @@ export const ChatAnchorMinimap = memo(function ChatAnchorMinimap({
           >
             <div className="flex items-baseline justify-between gap-2">
               {hoveredTag ? (
-                <span className={cn("font-mono text-w-2xs font-medium", hoveredTone.text)}>
+                <span className={cn("text-w-2xs font-medium", hoveredTone.text)}>
                   {hoveredTag.label}
                 </span>
               ) : (
-                <span className="font-mono text-w-2xs font-medium text-w-warn">Needs you</span>
+                <span className="text-w-2xs font-medium text-w-warn">Needs you</span>
               )}
               <span className="shrink-0 text-w-2xs text-w-muted">
                 {anchorRelativeTime(hoveredTick.anchor.created_at)}
@@ -337,8 +337,10 @@ export function ChatAnchorUndoToast({
 }
 
 export function InputTagsSettingsSection({ canWrite }: { canWrite: boolean }) {
-  const [tags, setTags] = useState<InputTag[]>([]);
-  const [loaded, setLoaded] = useState(false);
+  const queryClient = useQueryClient();
+  const scopeTag = useWorldScopeTag();
+  const tagsQuery = useQuery(inputTagsQueryOptions(scopeTag));
+  const tags = tagsQuery.data ?? [];
   const [newLabel, setNewLabel] = useState("");
   const [newTone, setNewTone] = useState<InputTagTone>("amber");
   const [saving, setSaving] = useState(false);
@@ -346,21 +348,20 @@ export function InputTagsSettingsSection({ canWrite }: { canWrite: boolean }) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editLabel, setEditLabel] = useState("");
 
+  const setCachedTags = useCallback(
+    (updater: InputTag[] | ((cur: InputTag[]) => InputTag[])) => {
+      queryClient.setQueryData<InputTag[]>(qk.scoped(getWorldScopeTag()).inputTags(), (cur) =>
+        typeof updater === "function" ? updater(cur ?? []) : updater,
+      );
+    },
+    [queryClient],
+  );
+
   const notifyChanged = () => window.dispatchEvent(new Event(INPUT_TAGS_CHANGED));
 
   const load = useCallback(() => {
-    void worldApi
-      .inputTags()
-      .then((list) => {
-        setTags(list);
-        setLoaded(true);
-      })
-      .catch(() => setLoaded(true));
-  }, []);
-
-  useEffect(() => {
-    load();
-  }, [load]);
+    void tagsQuery.refetch();
+  }, [tagsQuery]);
 
   const addTag = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -370,7 +371,7 @@ export function InputTagsSettingsSection({ canWrite }: { canWrite: boolean }) {
     setError(null);
     try {
       const created = await worldApi.createInputTag({ label, tone: newTone });
-      setTags((cur) => [...cur, created]);
+      setCachedTags((cur) => [...cur, created]);
       setNewLabel("");
       notifyChanged();
     } catch (err) {
@@ -387,7 +388,7 @@ export function InputTagsSettingsSection({ canWrite }: { canWrite: boolean }) {
     setError(null);
     try {
       const updated = await worldApi.updateInputTag(tag.id, { label });
-      setTags((cur) => cur.map((t) => (t.id === updated.id ? updated : t)));
+      setCachedTags((cur) => cur.map((t) => (t.id === updated.id ? updated : t)));
       notifyChanged();
     } catch {
       setError("Could not rename that tag.");
@@ -397,10 +398,10 @@ export function InputTagsSettingsSection({ canWrite }: { canWrite: boolean }) {
   const changeTone = async (tag: InputTag, tone: InputTagTone) => {
     if (tag.tone === tone) return;
     setError(null);
-    setTags((cur) => cur.map((t) => (t.id === tag.id ? { ...t, tone } : t)));
+    setCachedTags((cur) => cur.map((t) => (t.id === tag.id ? { ...t, tone } : t)));
     try {
       const updated = await worldApi.updateInputTag(tag.id, { tone });
-      setTags((cur) => cur.map((t) => (t.id === updated.id ? updated : t)));
+      setCachedTags((cur) => cur.map((t) => (t.id === updated.id ? updated : t)));
       notifyChanged();
     } catch {
       load();
@@ -414,10 +415,10 @@ export function InputTagsSettingsSection({ canWrite }: { canWrite: boolean }) {
     const next = [...tags];
     const [moved] = next.splice(index, 1);
     next.splice(target, 0, moved);
-    setTags(next);
+    setCachedTags(next);
     try {
       const saved = await worldApi.reorderInputTags(next.map((t) => t.id));
-      setTags(saved);
+      setCachedTags(saved);
       notifyChanged();
     } catch {
       load();
@@ -426,7 +427,7 @@ export function InputTagsSettingsSection({ canWrite }: { canWrite: boolean }) {
 
   const remove = async (id: string) => {
     setError(null);
-    setTags((cur) => cur.filter((t) => t.id !== id));
+    setCachedTags((cur) => cur.filter((t) => t.id !== id));
     try {
       await worldApi.deleteInputTag(id);
       notifyChanged();
@@ -442,8 +443,14 @@ export function InputTagsSettingsSection({ canWrite }: { canWrite: boolean }) {
         title="Needs-you tags"
         description="What agents can flag as needing you."
       >
+        <Loaded
+          ready={tagsQuery.data !== undefined}
+          error={tagsQuery.isError ? "Could not load your tags." : null}
+          onRetry={load}
+          label="Loading tags"
+        >
         <SettingsCard rows>
-          {loaded && tags.length === 0 && (
+          {tags.length === 0 && (
             <div className="px-4 py-3 text-w-sm text-w-muted">
               No tags yet.
             </div>
@@ -468,7 +475,7 @@ export function InputTagsSettingsSection({ canWrite }: { canWrite: boolean }) {
                       onChange={(e) => setEditLabel(e.target.value)}
                       onBlur={() => void commitRename(tag)}
                       aria-label={`Rename ${tag.label}`}
-                      className={cn(INPUT, "h-7 min-w-0 flex-1 py-0 text-w-sm")}
+                      className={cn(INPUT_SM, "min-w-0 flex-1")}
                     />
                   </form>
                 ) : (
@@ -560,7 +567,7 @@ export function InputTagsSettingsSection({ canWrite }: { canWrite: boolean }) {
                 onChange={(e) => setNewLabel(e.target.value)}
                 placeholder="Add a tag (e.g. Slack reply, PR review)"
                 aria-label="New Needs-you tag label"
-                className={cn(INPUT, "h-8 min-w-44 flex-1 py-0 text-w-sm")}
+                className={cn(INPUT, "min-w-44 flex-1")}
               />
               <div role="group" aria-label="New tag tone" className="flex items-center gap-1">
                 {INPUT_TAG_TONE_ORDER.map((candidate) => {
@@ -588,14 +595,15 @@ export function InputTagsSettingsSection({ canWrite }: { canWrite: boolean }) {
               <button
                 type="submit"
                 disabled={!newLabel.trim() || saving}
-                className={cn(BTN_PRIMARY_SM, "h-8! shrink-0")}
+                className={cn(BTN_PRIMARY, "shrink-0")}
               >
-                <Plus size={12} weight="bold" />
+                <Plus size={14} weight="bold" />
                 Add tag
               </button>
             </form>
           )}
         </SettingsCard>
+        </Loaded>
         {error && <p className="mt-1.5 text-w-xs font-medium text-w-danger">{error}</p>}
       </SettingsGroup>
     </div>

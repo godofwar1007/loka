@@ -40,6 +40,19 @@ pub fn held(revoked: &[String]) -> Vec<&'static str> {
     ALL.iter().map(|(p, _)| *p).filter(|p| !revoked.iter().any(|r| r == p)).collect()
 }
 
+pub fn default_revoked() -> Vec<String> {
+    ALL.iter().map(|(p, _)| (*p).to_string()).collect()
+}
+
+pub fn revoked_except(granted: &[String]) -> Vec<String> {
+    let kept = normalize(granted);
+    ALL.iter()
+        .map(|(p, _)| *p)
+        .filter(|p| !kept.iter().any(|g| g == p))
+        .map(String::from)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -55,5 +68,14 @@ mod tests {
         let held = held(&["schedules".into()]);
         assert!(!held.contains(&SCHEDULES));
         assert_eq!(held.len(), ALL.len() - 1);
+    }
+
+    #[test]
+    fn default_revoked_leaves_new_agents_with_minimal_powers() {
+        let revoked = default_revoked();
+        assert_eq!(revoked.len(), ALL.len());
+        assert!(held(&revoked).is_empty());
+        let with_oversee = revoked_except(&["oversee".into(), "unknown".into()]);
+        assert_eq!(held(&with_oversee), vec![OVERSEE]);
     }
 }

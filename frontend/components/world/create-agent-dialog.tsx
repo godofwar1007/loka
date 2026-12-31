@@ -16,6 +16,7 @@ import { escapeTaken } from "@/lib/escape";
 import { LookFields } from "./look-fields";
 import type { Accessory } from "./types";
 import type { NavigationRequest } from "@/lib/exact-world-navigation";
+import { SOLO } from "@/lib/edition";
 
 export function CreateAgentDialog({ onBeginNavigation, onCreated, onClose }: { onBeginNavigation: () => NavigationRequest; onCreated: (agent: WorldAgent, navigation: NavigationRequest) => void; onClose: () => void }) {
   const [backends, setBackends] = useState<Record<string, BackendModels>>({});
@@ -27,6 +28,7 @@ export function CreateAgentDialog({ onBeginNavigation, onCreated, onClose }: { o
   const [species, setSpecies] = useState("");
   const [accessories, setAccessories] = useState<Accessory[]>([]);
   const [gear, setGear] = useState("");
+  const [visibility, setVisibility] = useState<"public" | "private">("private");
   const [tags, setTags] = useState<string[]>([]);
   const [expertise, setExpertise] = useState("");
   const [busy, setBusy] = useState(false);
@@ -97,7 +99,7 @@ export function CreateAgentDialog({ onBeginNavigation, onCreated, onClose }: { o
         role: "worker",
         look: accessories.length ? { species: species.trim() || "human", accessories } : { species: species.trim() || "human" },
         gear: { quest: gear.trim() },
-        visibility: "private",
+        visibility,
         tags,
         expertise: expertise.trim() || undefined,
       });
@@ -174,6 +176,24 @@ export function CreateAgentDialog({ onBeginNavigation, onCreated, onClose }: { o
           <span className="mb-1.5 block text-w-sm font-medium text-w-text2">Task gear</span>
           <VoiceField ariaLabel="Task gear" value={gear} onChange={setGear} placeholder="sword and lantern" />
         </label>
+        {!SOLO && (
+          <label className="block">
+            <span className="mb-1.5 block text-w-sm font-medium text-w-text2">Visibility</span>
+            <WSelect
+              ariaLabel="Visibility"
+              className="w-full"
+              value={visibility}
+              onChange={(value) => setVisibility(value as "public" | "private")}
+              options={[
+                { value: "public", label: "Public", hint: "Everyone can see and use this agent" },
+                { value: "private", label: "Private", hint: "Only you and admins can see this agent" },
+              ]}
+            />
+          </label>
+        )}
+        <p className="text-w-xs leading-relaxed text-w-muted">
+          New agents start with minimal permissions. You can enable admin permissions later in the agent&apos;s Settings.
+        </p>
         {error && <p role="alert" className="rounded-lg border-2 border-w-danger bg-w-rose p-2.5 text-w-sm text-w-danger">{error}</p>}
         </div>
         <div className="flex shrink-0 items-center justify-end gap-2 border-t-2 border-dashed border-w-line2 bg-w-sand/30 px-4 py-3 sm:px-5">

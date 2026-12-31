@@ -5,11 +5,16 @@ use uuid::Uuid;
 use crate::world::{NewEvent, WorldEvent, WorldStore};
 
 pub const CHANNEL: &str = "world_signals";
+pub const ORG_SWITCHED: &str = "org.switched";
 pub const KINDS: [&str; 3] = [crate::typing::EVENT, crate::canvas::PRESENCE_EVENT, "run.live"];
 pub const MAX_BYTES: usize = 7_000;
 
 pub fn ephemeral(event_type: &str) -> bool {
     KINDS.contains(&event_type)
+}
+
+pub fn control(event_type: &str) -> bool {
+    event_type == ORG_SWITCHED
 }
 pub fn owner_only(event: &WorldEvent) -> bool {
     event.event_type == crate::live_stream::EVENT
@@ -32,7 +37,7 @@ pub fn owner_allows(event: &WorldEvent, viewer: Uuid, owned: &std::collections::
 }
 
 pub fn wire(event: NewEvent, org: Option<Uuid>) -> Result<WorldEvent> {
-    ensure!(ephemeral(&event.event_type), "{} is not a live-only signal", event.event_type);
+    ensure!(ephemeral(&event.event_type) || control(&event.event_type), "{} is not a live-only signal", event.event_type);
     Ok(WorldEvent {
         seq: 0,
         event_type: event.event_type,
@@ -56,13 +61,16 @@ pub fn encode(event: &WorldEvent) -> Result<String> {
 
 pub fn decode(raw: &str) -> Option<WorldEvent> {
     let event = serde_json::from_str::<WorldEvent>(raw).ok()?;
-    (ephemeral(&event.event_type) && event.seq == 0).then_some(event)
+    ((ephemeral(&event.event_type) || control(&event.event_type)) && event.seq == 0).then_some(event)
 }
 
 pub fn concerns(event: &WorldEvent, org: Uuid) -> bool {
-    event.org_id.is_none_or(|own| own == org)
+    event.org_id == Some(org)
 }
 
+pub fn switches_viewer(event: &WorldEvent, viewer: Uuid, org: Uuid) -> bool {
+    event.event_type == ORG_SWITCHED && event.actor_user_id == Some(viewer) && event.org_id != Some(org)
+}
 pub fn needs_scope(event: &WorldEvent) -> bool {
     owner_only(event)
         || event.agent_id.is_some()
@@ -74,6 +82,17 @@ pub async fn send<'e>(executor: impl sqlx::PgExecutor<'e>, event: NewEvent, org:
     let text = encode(&wire(event, org)?)?;
     sqlx::query("SELECT pg_notify($1, $2)").bind(CHANNEL).bind(text).execute(executor).await?;
     Ok(())
+}
+
+pub async fn notify_org_switched<'e>(executor: impl sqlx::PgExecutor<'e>, user: Uuid, org: Uuid) -> Result<()> {
+    send(
+        executor,
+        NewEvent::new(ORG_SWITCHED)
+            .actor(Some(user))
+            .payload(serde_json::json!({ "user_id": user, "org_id": org })),
+        Some(org),
+    )
+    .await
 }
 
 impl WorldStore {
@@ -100,7 +119,15 @@ mod tests {
         stored.seq = 9;
         assert!(decode(&serde_json::to_string(&stored).unwrap()).is_none());
         let typing = wire(NewEvent::new(crate::typing::EVENT).agent(Uuid::new_v4()), None).unwrap();
-        assert!(needs_scope(&typing) && concerns(&typing, org));
+        assert!(needs_scope(&typing) && !concerns(&typing, org));
+        let typed_org = wire(NewEvent::new(crate::typing::EVENT).agent(Uuid::new_v4()), Some(org)).unwrap();
+        assert!(needs_scope(&typed_org) && concerns(&typed_org, org) && !concerns(&typed_org, Uuid::new_v4()));
+        let viewer = Uuid::new_v4();
+        let other_org = Uuid::new_v4();
+        let switched = decode(&encode(&wire(NewEvent::new(ORG_SWITCHED).actor(Some(viewer)).payload(json!({ "user_id": viewer, "org_id": other_org })), Some(other_org)).unwrap()).unwrap()).unwrap();
+        assert!(switches_viewer(&switched, viewer, org));
+        assert!(!switches_viewer(&switched, viewer, other_org));
+        assert!(!switches_viewer(&switched, Uuid::new_v4(), org));
         let in_thread = wire(NewEvent::new(crate::typing::EVENT).payload(json!({ "thread_user_id": org })), None).unwrap();
         assert!(needs_scope(&in_thread));
         let huge = wire(NewEvent::new(crate::typing::EVENT).payload(json!({ "agent": "x".repeat(MAX_BYTES) })), None).unwrap();

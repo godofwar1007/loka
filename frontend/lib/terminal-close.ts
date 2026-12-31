@@ -141,3 +141,7 @@ export function nextPresence(at: TerminalPresence, event: PresenceEvent): Termin
 export function presenceMounted(at: TerminalPresence): boolean {
   return at !== "closed";
 }
+
+export function terminalOnScreen(at: { inPane: boolean; tabsShown: boolean; front: boolean }): boolean {
+  return at.inPane || (!at.tabsShown && at.front);
+}

@@ -2,13 +2,14 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { WorldAgent } from "@/lib/world";
+import { orgStorageKey } from "@/lib/org-storage";
 import { openRecentAgentId, parseRecentAgentIds, pruneRecentAgentIds, updateRecentAgentState, type RecentAgentState } from "@/lib/recent-agent-tabs";
 
-export function useRecentAgentTabs(userId: string | undefined, agents: WorldAgent[], rosterReady: boolean) {
+export function useRecentAgentTabs(userId: string | undefined, orgId: string | null | undefined, agents: WorldAgent[], rosterReady: boolean) {
   const [recent, setRecent] = useState<RecentAgentState>({ key: null, ids: [] });
-  const key = userId ? `world.recentAgents.${userId}` : null;
+  const key = userId ? orgStorageKey("world.recentAgents", userId, orgId) : null;
   const visible = useMemo(() => new Set(agents.map((agent) => agent.id)), [agents]);
-  const hiddenKey = userId ? `world.recentAgentsHidden.${userId}` : null;
+  const hiddenKey = userId ? orgStorageKey("world.recentAgentsHidden", userId, orgId) : null;
   const [hidden, setHidden] = useState<string[]>([]);
   useEffect(() => {
     if (!hiddenKey) return setHidden([]);

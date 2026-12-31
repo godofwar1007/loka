@@ -3,13 +3,15 @@
 import { ErrorState, InlineError } from "./error-ui";
 import { TOAST_CARD, TOAST_INNER, TOAST_TILE } from "./toast-kit";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { DndContext, DragOverlay, PointerSensor, pointerWithin, useDraggable, useDroppable, useSensor, useSensors, type DragEndEvent, type DragOverEvent, type DragStartEvent } from "@dnd-kit/core";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
-import { Alarm, ArrowsOut, BellRinging, CalendarBlank, CaretRight, CheckSquare, CircleHalf, Clock, Copy, Flag, LinkSimple, Notepad, Plus, Quotes, Square, UserCircle, X, Check, type Icon } from "@phosphor-icons/react";
+import { Alarm, ArrowsOut, BellRinging, CalendarBlank, CaretRight, CheckCircle, CheckSquare, CircleHalf, Clock, Copy, Flag, LinkSimple, Notepad, Plus, Quotes, Square, UserCircle, X, Check, type Icon } from "@phosphor-icons/react";
 import { MAIN_TARGET, sendQuote } from "./quote";
 import { AnimatePresence, motion } from "motion/react";
 import { BOTTOM_TOAST_MOTION, MODAL_MOTION, scrimMotion, CARD_LAYOUT } from "./motion";
 import { cn } from "@/lib/utils";
+import { scrollWithin } from "@/lib/scroll";
 import { useNow } from "@/lib/clock";
 import { ProposalPanel, ProposalStrip } from "./todo-actions";
 import { matchesQuery, worldApi, type Todo, type WorldAgent } from "@/lib/world";
@@ -17,12 +19,15 @@ import { BTN_PRIMARY_SM, BTN_SECONDARY_SM, CHUNKY, ITEM_CARD, MODAL, PILL_INFO, 
 import { BoardColumn } from "./board-kit";
 import { StatusIcon } from "./quest-ui";
 import { MOVE_FAILED, moveFailureNote, placeOpenTodo, shouldAutoDismissTodoPeek, type TodoPeekOutcome } from "@/lib/todo-board";
-import { createTrailingLoader, latestOnly, type TrailingLoader } from "@/lib/latest";
+import { latestOnly } from "@/lib/latest";
+import { qk } from "@/lib/query-keys";
+import { todosQueryOptions, useWorldScopeTag } from "@/lib/world-queries";
 import { AgentFace } from "./channel-ui";
 import { GHOST_ICON_BTN } from "./settings-shell";
 import { MENU, WSelect } from "./controls";
 import { MeaningIcon } from "@/lib/meaning-icons";
 import { RichText, useAgentHandles } from "./chat-kit";
+import { LoadingState, StateReveal } from "./skeleton";
 
 const PRIORITY = [
   { label: "Urgent", dot: "bg-w-danger", tone: "text-w-danger", bars: 3 },
@@ -46,7 +51,7 @@ const FAILED_MS = 6000;
 type MoveStep = "up" | "down" | "left" | "right";
 const MOVE_KEYS: Record<string, MoveStep> = { ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right" };
 const SAVE_FAILED = "Could not save that change, so it is back as it was.";
-const todoCache: { list: Todo[] | null } = { list: null };
+const EMPTY_TODOS: Todo[] = [];
 const COLUMN_STATUS: Record<string, string> = { todo: "todo", progress: "in_progress", done: "done", cancelled: "cancelled" };
 const columnMark = (column: string, size = 12) => <StatusIcon status={COLUMN_STATUS[column] ?? "todo"} size={size} />;
 
@@ -181,12 +186,15 @@ function TodoCard({
   todo,
   column,
   pending,
+  selected,
+  selecting,
   agent,
   now,
   dragging,
   over,
   overlay = false,
   onOpen,
+  onToggleSelect,
   onMoveKey,
   onStrike,
   onPriority,
@@ -198,12 +206,15 @@ function TodoCard({
   todo: Todo;
   column: Column;
   pending: boolean;
+  selected: boolean;
+  selecting: boolean;
   agent: WorldAgent | undefined;
   now: number;
   dragging: boolean;
   over: boolean;
   overlay?: boolean;
   onOpen: () => void;
+  onToggleSelect: (range: boolean) => void;
   onMoveKey: (step: MoveStep) => void;
   onStrike: () => void;
   onPriority: () => void;
@@ -228,44 +239,85 @@ function TodoCard({
       tabIndex={overlay ? -1 : 0}
       data-todo-id={todo.id}
       aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight"
-      onClick={overlay ? undefined : onOpen}
+      onClick={
+        overlay
+          ? undefined
+          : (e) => {
+              if (e.shiftKey || e.metaKey || e.ctrlKey || selecting) {
+                e.preventDefault();
+                onToggleSelect(e.shiftKey);
+                return;
+              }
+              onOpen();
+            }
+      }
       onKeyDown={(e) => {
         if (overlay || e.target !== e.currentTarget) return;
         const step = e.altKey && !e.metaKey && !e.ctrlKey ? MOVE_KEYS[e.key] : undefined;
         if (step) {
           e.preventDefault();
           onMoveKey(step);
+        } else if (e.key === "x" || e.key === "X") {
+          e.preventDefault();
+          onToggleSelect(e.shiftKey);
         } else if (e.key === "Enter") onOpen();
       }}
       className={cn(
         ITEM_CARD,
-        "group relative flex cursor-pointer select-none items-start gap-2.5 px-3 py-2.5 text-w-sm outline-hidden focus-visible:ring-2 focus-visible:ring-w-teal",
+        "group relative flex cursor-pointer select-none items-start gap-2 px-3 py-2.5 text-w-sm outline-hidden focus-visible:ring-2 focus-visible:ring-w-teal",
+        selected && "border-w-teal! bg-w-aqua/25! ring-1 ring-inset ring-w-teal/40",
         dragging && !overlay && "opacity-40",
         overlay && "cursor-grabbing border-w-ink shadow-[0_8px_20px_-6px_rgb(var(--w-ink)/0.38)] ring-2 ring-w-teal/60",
         (pending || closed) && "opacity-65",
         over && "before:absolute before:-top-1.5 before:inset-x-1 before:h-0.5 before:rounded-md before:bg-w-teal",
       )}
     >
+      {!overlay && (
+        <button
+          type="button"
+          aria-pressed={selected}
+          aria-label={selected ? `Unselect ${todo.text}` : `Select ${todo.text}`}
+          title={selected ? "Unselect (X)" : "Select (X)"}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleSelect(e.shiftKey);
+          }}
+          className={cn(
+            "absolute right-2 top-2 z-1 grid h-5 w-5 place-items-center rounded-[0.3rem] border transition-[opacity,background-color,border-color] duration-150",
+            selected
+              ? "border-w-teal bg-w-teal text-w-strong opacity-100"
+              : selecting
+                ? "border-w-line2 bg-w-paper text-transparent opacity-100 hover:border-w-teal"
+                : "border-w-line2 bg-w-paper text-transparent opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:border-w-teal",
+          )}
+        >
+          <Check size={11} weight="bold" />
+        </button>
+      )}
       {closed ? (
-        <CheckSquare size={17} weight="fill" className={cn("mt-px shrink-0", todo.status === "done" ? "text-w-ok" : "text-w-faint")} />
+        <span className="mt-0.5 shrink-0">{columnMark(column)}</span>
       ) : (
         <button
           type="button"
+          onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => {
             e.stopPropagation();
             onStrike();
           }}
-          aria-label={pending ? `Undo ${todo.text}` : `Done: ${todo.text}`}
-          className="mt-px shrink-0 rounded transition-colors"
+          title={pending ? "Undo complete" : "Mark done"}
+          aria-label={pending ? `Undo ${todo.text}` : `Mark done: ${todo.text}`}
+          className="mt-0.5 shrink-0 rounded-sm text-w-muted transition-colors hover:text-w-ok"
         >
-          {pending ? <CheckSquare size={17} weight="fill" className="text-w-ok" /> : <Square size={17} weight="regular" className="text-w-muted hover:text-w-ok" />}
+          {pending ? <CheckCircle size={15} weight="fill" className="text-w-ok" /> : columnMark(column)}
         </button>
       )}
       <span className="min-w-0 flex-1">
-        <span title={todo.text} data-tip-full className={cn("line-clamp-2 wrap-break-word font-medium leading-snug text-w-strong", (pending || closed) && "font-normal text-w-muted line-through")}>{todo.text}</span>
-        <span className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-w-xs text-w-muted">
+        <span title={todo.text} data-tip-full className={cn("line-clamp-2 wrap-break-word pr-5 font-medium leading-snug text-w-strong", (pending || closed) && "font-normal text-w-muted line-through")}>{todo.text}</span>
+        <span className="mt-2 flex items-center gap-2 text-w-xs text-w-muted">
           <button
             type="button"
+            onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
               onPriority();
@@ -289,20 +341,25 @@ function TodoCard({
           )}
           <TimerChip todo={todo} now={now} onClick={onOpen} />
           {todo.source?.url && <LinkSimple size={11} weight="bold" aria-label="Has a link" />}
-          <span className="ml-auto flex min-w-0 items-center gap-1.5">
+          <span className="ml-auto flex shrink-0 items-center gap-1.5">
             {todo.source?.suggested && (
-              <span className={cn(PILL_INFO, "py-[3px]")} title="Suggested. Nothing starts until you approve.">
+              <span className={PILL_INFO} title="Suggested. Nothing starts until you approve.">
                 <MeaningIcon.suggestion size={10} weight="fill" />
                 Suggested
               </span>
             )}
             {agent ? (
-              <span className="flex min-w-0 items-center gap-1" title={`Added by ${agent.name}`}>
-                <AgentFace agent={agent} size={16} />
-                <span className="truncate">{agent.name}</span>
+              <span className="inline-flex shrink-0 items-center" title={`Added by ${agent.name}`} aria-label={`Added by ${agent.name}`}>
+                <AgentFace agent={agent} size={18} />
               </span>
             ) : (
-              <span className="truncate">You</span>
+              <span
+                className="grid size-4.5 shrink-0 place-items-center rounded-md bg-w-sand text-w-muted ring-1 ring-inset ring-w-line2"
+                title="Added by you"
+                aria-label="Added by you"
+              >
+                <UserCircle size={13} weight="fill" />
+              </span>
             )}
           </span>
         </span>
@@ -323,12 +380,18 @@ function DroppableTodoColumn({ column, ...props }: { column: Column } & React.Co
   return <BoardColumn ref={setNodeRef} {...props} />;
 }
 
-function ColumnAdd({ column, onAdd }: { column: Column; onAdd: (text: string, column: Column) => Promise<void> }) {
+function ColumnAdd({ column, onAdd, openSignal = 0 }: { column: Column; onAdd: (text: string, column: Column) => Promise<void>; openSignal?: number }) {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState("");
   const input = useRef<HTMLInputElement>(null);
   useEffect(() => {
-    if (open) input.current?.focus();
+    if (openSignal > 0) setOpen(true);
+  }, [openSignal]);
+  useEffect(() => {
+    if (open) {
+      input.current?.focus();
+      scrollWithin(input.current, { block: "nearest", smooth: true });
+    }
   }, [open]);
   if (!open)
     return (
@@ -673,25 +736,24 @@ function sortOpen(list: Todo[]): Todo[] {
 }
 
 export function TodoPeek({ id, agents, onClose, onExpand }: { id: string; agents: WorldAgent[]; onClose: () => void; onExpand: () => void }) {
-  const [todo, setTodo] = useState<Todo | null>(() => todoCache.list?.find((t) => t.id === id) ?? null);
-  const [missing, setMissing] = useState(false);
+  const scopeTag = useWorldScopeTag();
+  const queryClient = useQueryClient();
+  const todosKey = useMemo(() => qk.scoped(scopeTag).todos(), [scopeTag]);
+  const todosQuery = useQuery(todosQueryOptions(scopeTag));
+  const todo = useMemo(() => todosQuery.data?.find((t) => t.id === id) ?? null, [todosQuery.data, id]);
+  const missing = (todosQuery.isFetched || todosQuery.isError) && !todo;
   const [error, setError] = useState<string | null>(null);
   const now = useNow(30_000);
   const load = useCallback(() => {
-    void worldApi
-      .todos()
-      .then((list) => {
-        todoCache.list = list;
-        const found = list.find((t) => t.id === id) ?? null;
-        setTodo(found);
-        if (!found) setMissing(true);
-      })
-      .catch(() => setMissing(true));
-  }, [id]);
-  useEffect(load, [load]);
+    void queryClient.invalidateQueries({ queryKey: todosKey });
+  }, [queryClient, todosKey]);
   useEffect(() => {
-    if (missing && !todo) onClose();
-  }, [missing, todo, onClose]);
+    window.addEventListener("world:todos-stale", load);
+    return () => window.removeEventListener("world:todos-stale", load);
+  }, [load]);
+  useEffect(() => {
+    if (missing) onClose();
+  }, [missing, onClose]);
   const patch = (
     change: Partial<Todo>,
     send: Parameters<typeof worldApi.updateTodo>[1],
@@ -699,11 +761,11 @@ export function TodoPeek({ id, agents, onClose, onExpand }: { id: string; agents
     failureMessage = SAVE_FAILED,
   ) => {
     setError(null);
-    setTodo((current) => (current ? { ...current, ...change } : current));
+    queryClient.setQueryData<Todo[]>(todosKey, (prev) => (prev ? prev.map((t) => (t.id === id ? { ...t, ...change } : t)) : prev));
     void worldApi
       .updateTodo(id, send)
       .then((saved) => {
-        setTodo(saved);
+        queryClient.setQueryData<Todo[]>(todosKey, (prev) => (prev ? prev.map((t) => (t.id === id ? saved : t)) : [saved]));
         window.dispatchEvent(new Event("world:todos-stale"));
         if (shouldAutoDismissTodoPeek(outcome, true)) onClose();
       })
@@ -744,18 +806,27 @@ export function focusTodo(id: string, full = false) {
   window.dispatchEvent(new CustomEvent("world:todo-focus", { detail: { id, full } }));
 }
 
-export function TodoBoard({ active = true, agents, filter = "", focus, onNavigate, onFailed }: { active?: boolean; agents: WorldAgent[]; filter?: string; focus?: { todo: Todo; nonce: number } | null; onNavigate?: (todo: Todo) => void; onFailed?: (failed: boolean) => void }) {
-  const [todos, setTodos] = useState<Todo[]>(() => todoCache.list ?? []);
-  const [loaded, setLoaded] = useState(() => todoCache.list !== null);
-  const [loadFailed, setLoadFailed] = useState(false);
+export function TodoBoard({ active = true, agents, filter = "", focus, createSignal = 0, onNavigate, onFailed }: { active?: boolean; agents: WorldAgent[]; filter?: string; focus?: { todo: Todo; nonce: number } | null; createSignal?: number; onNavigate?: (todo: Todo) => void; onFailed?: (failed: boolean) => void }) {
+  const scopeTag = useWorldScopeTag();
+  const queryClient = useQueryClient();
+  const todosKey = useMemo(() => qk.scoped(scopeTag).todos(), [scopeTag]);
+  const todosQuery = useQuery(todosQueryOptions(scopeTag));
+  const todos = todosQuery.data ?? EMPTY_TODOS;
+  const loaded = todosQuery.isFetched || todosQuery.data !== undefined;
+  const loadFailed = todosQuery.isError && todosQuery.data === undefined;
   const failedShown = loadFailed && !todos.length;
   useEffect(() => {
     onFailed?.(failedShown);
   }, [failedShown, onFailed]);
-  useEffect(() => {
-    if (loaded) todoCache.list = todos;
-  }, [todos, loaded]);
+  const setTodos = useCallback(
+    (update: (prev: Todo[]) => Todo[]) => {
+      queryClient.setQueryData<Todo[]>(todosKey, (prev) => update(prev ?? []));
+    },
+    [queryClient, todosKey],
+  );
   const [pending, setPending] = useState<Record<string, number>>({});
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const lastSelected = useRef<string | null>(null);
   const [dragging, setDragging] = useState<string | null>(null);
   const [over, setOver] = useState<{ column: Column; before: string | null } | null>(null);
   const [opened, setOpened] = useState<string | null>(null);
@@ -766,12 +837,11 @@ export function TodoBoard({ active = true, agents, filter = "", focus, onNavigat
   const boardRef = useRef<HTMLElement>(null);
   const [now, setNow] = useState(() => Date.now());
   const pendingRef = useRef(pending);
-  const loader = useRef<TrailingLoader | null>(null);
   pendingRef.current = pending;
 
   const load = useCallback(() => {
-    loader.current?.request();
-  }, []);
+    void queryClient.invalidateQueries({ queryKey: todosKey });
+  }, [queryClient, todosKey]);
 
   const focusedNonce = useRef(0);
   useEffect(() => {
@@ -794,21 +864,9 @@ export function TodoBoard({ active = true, agents, filter = "", focus, onNavigat
   };
 
   useEffect(() => {
-    const current = createTrailingLoader(worldApi.todos, (next) => {
-      setTodos(next);
-      setLoaded(true);
-      setLoadFailed(false);
-    }, () => {
-      setLoadFailed(todoCache.list === null);
-      setLoaded(true);
-    });
-    loader.current = current;
-    current.request();
     window.addEventListener("world:todos-stale", load);
     const tick = window.setInterval(() => setNow(Date.now()), 60_000);
     return () => {
-      current.stop();
-      if (loader.current === current) loader.current = null;
       window.removeEventListener("world:todos-stale", load);
       window.clearInterval(tick);
     };
@@ -928,6 +986,7 @@ export function TodoBoard({ active = true, agents, filter = "", focus, onNavigat
     const base: Todo = {
       id: tempId,
       owner_user_id: "",
+      org_id: "",
       text,
       status: "open",
       priority: 2,
@@ -1014,23 +1073,84 @@ export function TodoBoard({ active = true, agents, filter = "", focus, onNavigat
     if (over?.column !== next.column || over.before !== next.before) setOver(next);
   };
 
+  useEffect(() => {
+    if (!selected.size) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSelected(new Set());
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selected.size]);
+
+  const toggleSelect = useCallback(
+    (id: string, range: boolean) => {
+      setSelected((prev) => {
+        const next = new Set(prev);
+        if (range && lastSelected.current) {
+          const ordered = COLUMNS.flatMap((c) => byColumn[c.id].map((t) => t.id));
+          const a = ordered.indexOf(lastSelected.current);
+          const b = ordered.indexOf(id);
+          if (a >= 0 && b >= 0) {
+            const [lo, hi] = a < b ? [a, b] : [b, a];
+            for (let i = lo; i <= hi; i++) next.add(ordered[i]);
+            return next;
+          }
+        }
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      });
+      lastSelected.current = id;
+    },
+    [byColumn],
+  );
+
+  const moveSelected = useCallback(
+    (column: Column) => {
+      const ids = [...selected];
+      if (!ids.length) return;
+      const send = columnPatch(column);
+      setTodos((prev) => prev.map((t) => (selected.has(t.id) ? { ...t, ...columnChange(column, t) } : t)));
+      setSelected(new Set());
+      void Promise.allSettled(ids.map((id) => worldApi.updateTodo(id, send))).then((res) => {
+        if (res.some((r) => r.status === "rejected")) setFailed("Some to-dos could not move. Try again.");
+        load();
+      });
+    },
+    [selected, setTodos, load],
+  );
+
   const handleDragEnd = (event: DragEndEvent) => {
     const id = String(event.active.id);
     const target = targetFromOver(event.over) ?? over;
     setDragging(null);
     setOver(null);
-    if (target) move(id, target.column, target.before);
+    if (!target) return;
+    if (selected.has(id) && selected.size > 1) {
+      moveSelected(target.column);
+      return;
+    }
+    move(id, target.column, target.before);
   };
 
-  if (loadFailed && !todos.length)
-    return (
-      <section className="grid min-h-0 flex-1 place-items-center">
-        <ErrorState size="lg" title="Your to-dos could not load" description="Check your connection and try again." onRetry={() => loader.current?.request()} />
-      </section>
-    );
-
   return (
-    <section ref={boardRef} className="@container/board relative flex min-h-0 flex-1 flex-col">
+    <StateReveal
+      stateKey={loadFailed && !todos.length ? "error" : !loaded ? "loading" : "ready"}
+      className="flex min-h-0 flex-1 flex-col"
+    >
+      {loadFailed && !todos.length ? (
+        <section className="grid min-h-0 flex-1 place-items-center">
+          <ErrorState size="lg" title="Your to-dos could not load" description="Check your connection and try again." onRetry={load} />
+        </section>
+      ) : !loaded ? (
+        <section className="flex min-h-0 flex-1 flex-col">
+          <LoadingState label="Loading to-dos" variant="cards" rows={3} />
+        </section>
+      ) : (
+        <section ref={boardRef} className="@container/board relative flex min-h-0 flex-1 flex-col">
       <DndContext
         sensors={sensors}
         collisionDetection={pointerWithin}
@@ -1062,11 +1182,14 @@ export function TodoBoard({ active = true, agents, filter = "", focus, onNavigat
                     todo={t}
                     column={col.id}
                     pending={Boolean(pending[t.id])}
+                    selected={selected.has(t.id)}
+                    selecting={selected.size > 0}
                     agent={by(t.added_by_agent)}
                     now={now}
-                    dragging={dragging === t.id}
+                    dragging={dragging === t.id || (Boolean(dragging) && selected.has(dragging!) && selected.has(t.id))}
                     over={over?.before === t.id}
                     onOpen={() => openCard(t.id)}
+                    onToggleSelect={(range) => toggleSelect(t.id, range)}
                     onMoveKey={(step) => moveByKey(t.id, col.id, items, step)}
                     onStrike={() => strike(t.id)}
                     agents={agents}
@@ -1079,7 +1202,7 @@ export function TodoBoard({ active = true, agents, filter = "", focus, onNavigat
                 ))}
                 {!closed && (
                   <li>
-                    <ColumnAdd column={col.id} onAdd={add} />
+                    <ColumnAdd column={col.id} onAdd={add} openSignal={col.id === "todo" ? createSignal : 0} />
                   </li>
                 )}
             </DroppableTodoColumn>
@@ -1093,12 +1216,15 @@ export function TodoBoard({ active = true, agents, filter = "", focus, onNavigat
               todo={draggedTodo}
               column={columnOf(draggedTodo)}
               pending={Boolean(pending[draggedTodo.id])}
+              selected={selected.has(draggedTodo.id)}
+              selecting={selected.size > 0}
               agent={by(draggedTodo.added_by_agent)}
               now={now}
               dragging={false}
               over={false}
               overlay
               onOpen={() => {}}
+              onToggleSelect={() => {}}
               onMoveKey={() => {}}
               onStrike={() => {}}
               agents={agents}
@@ -1112,6 +1238,29 @@ export function TodoBoard({ active = true, agents, filter = "", focus, onNavigat
       {failed && (
         <InlineError className="mt-2">{failed}</InlineError>
       )}
+      <AnimatePresence>
+        {selected.size > 0 && (
+          <motion.div
+            key="todo-selection-bar"
+            role="toolbar"
+            aria-label="Bulk to-do actions"
+            {...BOTTOM_TOAST_MOTION}
+            className="pointer-events-auto sticky bottom-2 z-20 mx-auto mt-2 flex w-fit max-w-full flex-wrap items-center gap-1.5 rounded-xl border-2 border-w-ink bg-w-paper px-2.5 py-1.5 shadow-[0_3px_0_rgb(var(--w-ink))]"
+          >
+            <span className="px-1.5 text-w-xs font-semibold tabular-nums text-w-strong">{selected.size} selected</span>
+            <span aria-hidden className="h-4 w-px bg-w-line2" />
+            {COLUMNS.map((col) => (
+              <button key={col.id} type="button" onClick={() => moveSelected(col.id)} className={BTN_SECONDARY_SM}>
+                {columnMark(col.id)}
+                {col.label}
+              </button>
+            ))}
+            <button type="button" onClick={() => setSelected(new Set())} aria-label="Clear selection" className="grid h-7 w-7 place-items-center rounded-md text-w-muted hover:bg-w-sand hover:text-w-strong">
+              <X size={13} weight="bold" />
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
       <AnimatePresence>
         {struck > 0 && (
           <motion.div
@@ -1155,7 +1304,9 @@ export function TodoBoard({ active = true, agents, filter = "", focus, onNavigat
         />
       )}
       </AnimatePresence>
-    </section>
+        </section>
+      )}
+    </StateReveal>
   );
 }
 

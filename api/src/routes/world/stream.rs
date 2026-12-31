@@ -101,7 +101,7 @@ pub async fn stream(
     let mut cursor = match last_seen(q.after, &headers) {
         Some(after) => match state.world.replay_gap(org, after, loka_shared::world::REPLAY_MAX_EVENTS).await.map_err(internal)?.resume_from(after) {
             loka_shared::world::Resume::Replay(from) => {
-                replay_until = state.world.recent_events(None, 1).await.map_err(internal)?.last().map(|e| e.seq);
+                replay_until = state.world.recent_events_in(Some(org), None, 1).await.map_err(internal)?.last().map(|e| e.seq);
                 from
             }
             loka_shared::world::Resume::Resync(head) => {
@@ -111,7 +111,7 @@ pub async fn stream(
         },
         None => state
             .world
-            .recent_events(None, 1)
+            .recent_events_in(Some(org), None, 1)
             .await
             .map_err(internal)?
             .last()
@@ -133,18 +133,25 @@ pub async fn stream(
                 Ok(events) => {
                     let room_ids: Vec<Uuid> = events.iter().filter_map(loka_shared::rooms::scoped_room).collect();
                     let part_ids: Vec<Uuid> = events.iter().filter_map(loka_shared::rooms::scoped_part).collect();
-                    let (role, channels, owned) = tokio::join!(
+                    let (role, active_org, channels, owned) = tokio::join!(
                         store.role_in_org(viewer, Some(org)),
+                        store.active_org_of(viewer),
                         store.hidden_channels_among(Some(viewer), None, &events),
                         store.owned_agent_ids(viewer),
                     );
-                    let current = match role {
-                        Ok(Some(role)) => {
+                    let current = match (role, active_org) {
+                        (Ok(Some(role)), Ok(active)) if active == Some(org) => {
                             member_checked = tokio::time::Instant::now();
                             Viewer { role: role.ladder(), org_role: Some(role), ..scope.clone() }
                         }
-                        Ok(None) => break,
-                        Err(e) => {
+                        (Ok(Some(_)), Ok(_)) => {
+                            yield Ok::<Event, Infallible>(
+                                Event::default().event("resync").data(json!({ "head": 0, "reason": "org_switched" }).to_string()),
+                            );
+                            break;
+                        }
+                        (Ok(None), _) => break,
+                        (Err(e), _) | (_, Err(e)) => {
                             warn!(error = %e, "world stream membership check failed");
                             tokio::time::sleep(Duration::from_secs(2)).await;
                             continue;
@@ -196,6 +203,7 @@ pub async fn stream(
                         _ => Waited::Woke,
                     },
                     signal = signals.recv() => match signal {
+                        Ok(event) if loka_shared::signals::switches_viewer(&event, viewer, org) => Waited::OrgSwitched,
                         Ok(event) if loka_shared::signals::concerns(&event, org) => Waited::Signal(event),
                         Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => Waited::Closed,
@@ -204,9 +212,21 @@ pub async fn stream(
                 match next {
                     Waited::Closed => break true,
                     Waited::Woke => break false,
+                    Waited::OrgSwitched => {
+                        yield Ok::<Event, Infallible>(
+                            Event::default().event("resync").data(json!({ "head": 0, "reason": "org_switched" }).to_string()),
+                        );
+                        break true;
+                    }
                     Waited::Signal(event) => match live_signal(&store, &event, viewer, org, &scope, &mut member_checked).await {
                         Live::Send(data) => yield Ok::<Event, Infallible>(Event::default().event("world").data(data)),
                         Live::Skip => {}
+                        Live::OrgSwitched => {
+                            yield Ok::<Event, Infallible>(
+                                Event::default().event("resync").data(json!({ "head": 0, "reason": "org_switched" }).to_string()),
+                            );
+                            break true;
+                        }
                         Live::Gone => break true,
                     },
                 }
@@ -229,12 +249,14 @@ pub async fn stream(
 pub(super) enum Waited {
     Closed,
     Woke,
+    OrgSwitched,
     Signal(std::sync::Arc<WorldEvent>),
 }
 
 pub(super) enum Live {
     Send(String),
     Skip,
+    OrgSwitched,
     Gone,
 }
 
@@ -252,14 +274,25 @@ pub(super) async fn live_signal(
     let sensitive = loka_shared::signals::owner_only(event);
     let mut current = None;
     let mut send = event.clone();
+    if loka_shared::signals::switches_viewer(event, viewer, org) {
+        return Live::OrgSwitched;
+    }
+    if !loka_shared::signals::concerns(event, org) {
+        return Live::Skip;
+    }
     if scoped || sensitive || member_checked.elapsed() > MEMBER_RECHECK {
-        match store.role_in_org(viewer, Some(org)).await {
-            Ok(Some(role)) => {
+        let (role, active_org) = tokio::join!(
+            store.role_in_org(viewer, Some(org)),
+            store.active_org_of(viewer),
+        );
+        match (role, active_org) {
+            (Ok(Some(role)), Ok(active)) if active == Some(org) => {
                 *member_checked = tokio::time::Instant::now();
                 current = Some(Viewer { role: role.ladder(), org_role: Some(role), ..scope.clone() });
             }
-            Ok(None) => return Live::Gone,
-            Err(_) => return Live::Skip,
+            (Ok(Some(_)), Ok(_)) => return Live::OrgSwitched,
+            (Ok(None), _) => return Live::Gone,
+            (Err(_), _) | (_, Err(_)) => return Live::Skip,
         }
     }
     if loka_shared::slack::hidden_from(event, viewer) || loka_shared::loka::hidden_from(event, viewer) {

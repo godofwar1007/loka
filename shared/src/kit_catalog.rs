@@ -555,6 +555,18 @@ pub const CATALOG: &[CatalogSpec] = &[
         payload: CatalogPayload::BuiltinSkill("eval-hillclimb"),
     },
     CatalogSpec {
+        slug: "formal-verify",
+        name: "Formal Verify & Spec Audit",
+        kind: CatalogItemKind::Skill,
+        category: CatalogCategory::Engineering,
+        summary: "Opt-in invariant checks, exhaustive state-machine tests, Z3 guards, and behavioral spec audits for risky stateful or security work.",
+        tags: &["verification", "invariants", "state-machine", "z3", "model-check", "pdd", "review", "correctness", "safety"],
+        auth_kind: CatalogAuthKind::None,
+        required_keys: &[],
+        connector_provider: None,
+        payload: CatalogPayload::BuiltinSkill("formal-verify"),
+    },
+    CatalogSpec {
         slug: "code-review",
         name: "Code Review Playbook",
         kind: CatalogItemKind::Skill,
@@ -820,8 +832,9 @@ fn spec_matches_installed_mcp(spec: &CatalogSpec, server_name: &str, definition:
 impl WorldStore {
     async fn configured_key_names(&self, user_id: Option<Uuid>, org_id: Option<Uuid>) -> Result<BTreeSet<String>> {
         let mut names = BTreeSet::new();
+        let org = org_id.unwrap_or(crate::orgs::DEFAULT_ORG);
         if let Some(uid) = user_id {
-            for entry in self.list_environment(uid).await? {
+            for entry in self.list_environment(uid, org).await? {
                 names.insert(entry.name);
             }
         }
@@ -1112,13 +1125,14 @@ impl WorldStore {
                         .cloned()
                         .collect();
                     if !ungranted.is_empty() && auto_grant_own_keys {
-                        let own_entries = self.list_environment(user_id).await?;
+                        let agent_org = agent.org_id.unwrap_or(crate::orgs::DEFAULT_ORG);
+                        let own_entries = self.list_environment(user_id, agent_org).await?;
                         for key_name in &ungranted {
                             if let Some(entry) = own_entries.iter().find(|e| e.name == *key_name) {
                                 let mut ids = entry.agent_ids.clone();
                                 if !ids.contains(&aid) {
                                     ids.push(aid);
-                                    self.set_environment_agents(user_id, key_name, &ids).await?;
+                                    self.set_environment_agents(user_id, agent_org, key_name, &ids).await?;
                                 }
                                 granted.insert(key_name.clone());
                             }
@@ -1274,6 +1288,17 @@ mod tests {
         assert_eq!(evals.first().map(|s| s.slug), Some("eval-hillclimb"));
         assert!(builtin_skill("eval-hillclimb").is_some());
 
+        let fv = search_specs(Some("formal verify"), None, Some(CatalogItemKind::Skill));
+        assert_eq!(fv.first().map(|s| s.slug), Some("formal-verify"));
+        let fv_z3 = search_specs(Some("z3 invariants"), Some(CatalogCategory::Engineering), Some(CatalogItemKind::Skill));
+        assert_eq!(fv_z3.first().map(|s| s.slug), Some("formal-verify"));
+        let raw_fv = builtin_skill("formal-verify").expect("formal-verify builtin skill must exist");
+        let (fv_name, fv_desc, fv_body) = parse_skill_markdown(raw_fv);
+        assert_eq!(fv_name.as_deref(), Some("formal-verify"));
+        assert!(fv_desc.as_deref().is_some_and(|d| !d.trim().is_empty()));
+        assert!(fv_body.contains("Proven") && fv_body.contains("Tested") && fv_body.contains("Trusted") && fv_body.contains("Not applicable"));
+        assert!(!raw_fv.contains('\u{2014}') && !raw_fv.contains('\u{2728}'));
+
         let none = search_specs(Some("zzzzzzzz"), None, None);
         assert!(none.is_empty());
     }
@@ -1311,6 +1336,7 @@ mod tests {
                 org_id: Some(org_id),
                 look: Value::Null,
                 gear: Value::Null,
+                revoked_powers: None,
             })
             .await?;
         let before = store

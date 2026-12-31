@@ -431,10 +431,12 @@ export function EnvironmentPanel({ ownerId, embedded = false }: { ownerId: strin
               onChanged={refresh}
               onError={setError}
             />
-            <InfoNote className="mt-3">Handing an agent to someone else revokes its access. A process that is already running may keep the value.</InfoNote>
           </li>
         ))}
       </ul>
+      {(environment?.entries.length ?? 0) > 0 && (
+        <InfoNote className="mt-3">Handing an agent to someone else revokes its access. Running processes keep the previous value until restarted.</InfoNote>
+      )}
       {error && <p role="alert" className="mt-3 text-w-xs text-w-danger">{error}</p>}
       <AnimatePresence>
         {importing && (

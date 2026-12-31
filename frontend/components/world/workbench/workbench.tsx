@@ -174,42 +174,61 @@ function QuickOpen({
   onPick: (path: string, line?: number, column?: number) => void;
   onClose: () => void;
 }) {
-  const [files, setFiles] = useState<string[]>([]);
+  const [files, setFiles] = useState<string[] | null>(null);
   const [query, setQuery] = useState("");
   const [matches, setMatches] = useState<WbMatch[]>([]);
   const [searching, setSearching] = useState(false);
+  const [searchedQuery, setSearchedQuery] = useState("");
   const [index, setIndex] = useState(0);
   const list = useRef<HTMLUListElement>(null);
 
   useEffect(() => {
-    void wb.files(sessionKey).then(setFiles).catch(() => {});
+    void wb.files(sessionKey).then(setFiles).catch(() => setFiles([]));
   }, [sessionKey]);
 
   useEffect(() => {
     if (mode !== "text") return;
-    if (query.trim().length < 2) {
+    const trimmed = query.trim();
+    if (trimmed.length < 2) {
       setMatches([]);
+      setSearching(false);
+      setSearchedQuery("");
       return;
     }
     setSearching(true);
+    let active = true;
     const id = window.setTimeout(() => {
       wb.find(sessionKey, query)
-        .then(setMatches)
-        .catch(() => setMatches([]))
-        .finally(() => setSearching(false));
+        .then((found) => {
+          if (!active) return;
+          setMatches(found);
+          setSearchedQuery(trimmed);
+        })
+        .catch(() => {
+          if (!active) return;
+          setMatches([]);
+          setSearchedQuery(trimmed);
+        })
+        .finally(() => {
+          if (active) setSearching(false);
+        });
     }, 220);
-    return () => window.clearTimeout(id);
+    return () => {
+      active = false;
+      window.clearTimeout(id);
+    };
   }, [mode, query, sessionKey]);
 
   const ranked = useMemo(
     () =>
-      files
+      (files ?? [])
         .map((path) => ({ path, s: score(path, query.trim()) }))
         .filter((item) => item.s >= 0)
         .sort((a, b) => b.s - a.s)
         .slice(0, 60),
     [files, query],
   );
+  const textPending = mode === "text" && query.trim().length >= 2 && (searching || searchedQuery !== query.trim());
   const count = mode === "files" ? ranked.length : matches.length;
   useEffect(() => setIndex(0), [query, mode]);
   useEffect(() => {
@@ -299,7 +318,7 @@ function QuickOpen({
               ))}
           {count === 0 && (
             <li className="px-3 py-4 text-center text-w-xs text-w-term-dim">
-              {mode === "text" ? (searching ? <Shimmer>Searching</Shimmer> : query.trim().length < 2 ? "Type at least two characters." : "No matches.") : "No files match."}
+              {mode === "text" ? (textPending ? <Shimmer>Searching</Shimmer> : query.trim().length < 2 ? "Type at least two characters." : "No matches.") : files === null ? <Shimmer>Loading files</Shimmer> : "No files match."}
             </li>
           )}
         </ul>
@@ -947,6 +966,7 @@ export function Workbench({
                 sessionKey={wkey}
                 rootEntries={info.root_entries}
                 changes={changes}
+                changesReady={changesLoadedFor === session.id}
                 active={layout.active}
                 refresh={refresh}
                 expanded={layout.expanded}
@@ -1049,15 +1069,15 @@ export function Workbench({
                     return (
                       <span
                         key={pane}
-                        className={cn("relative isolate flex h-7 max-w-44 shrink-0 items-center rounded-md text-w-xs font-semibold", layout.pane === pane ? "text-w-strong" : "text-w-text2 hover:bg-w-card/60")}
+                        className={cn("relative isolate flex h-7 max-w-44 shrink-0 items-center overflow-hidden rounded-md text-w-xs font-semibold", layout.pane === pane ? "text-w-strong" : "text-w-text2 hover:bg-w-card/60")}
                       >
                         {layout.pane === pane && <span aria-hidden className="absolute inset-0 -z-10 rounded-md border-2 border-w-ink bg-w-card shadow-[0_2px_0_rgb(var(--w-ink))]" />}
-                        <button type="button" role="tab" aria-selected={layout.pane === pane} onClick={() => patch({ pane })} className={cn("flex h-full min-w-0 items-center gap-1.5", extra ? "pl-2.5 pr-1" : "px-2.5")}>
+                        <button type="button" role="tab" aria-selected={layout.pane === pane} onClick={() => patch({ pane })} className={cn("flex h-full min-w-0 flex-1 items-center gap-1.5 overflow-hidden", extra ? "pl-2.5 pr-1" : "px-2.5")}>
                           {pane === "agent" && agent ? <AgentFace agent={agent} size={14} /> : <FolderSimple size={12} weight={layout.pane === pane ? "fill" : "bold"} className="shrink-0" />}
                           <span className="truncate">{extra?.running ? <Shimmer>{label}</Shimmer> : label}</span>
                         </button>
                         {extra && (
-                          <button type="button" aria-label={`Close ${label}`} onClick={() => closeTab(extra.id)} className="mr-1 grid h-5 w-5 shrink-0 place-items-center rounded text-w-muted hover:bg-w-paper hover:text-w-text touch:h-7 touch:w-7">
+                          <button type="button" aria-label={`Close ${label}`} onClick={() => closeTab(extra.id)} className="mr-1.5 grid h-5 w-5 shrink-0 place-items-center rounded text-w-muted hover:bg-w-paper hover:text-w-text touch:h-7 touch:w-7">
                             <X size={10} weight="bold" />
                           </button>
                         )}

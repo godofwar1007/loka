@@ -2029,8 +2029,8 @@ mod tests {
         let ungranted = arm_report_pr_action(&store, &agent, Some(&task), &merge_report(head), None, false).await;
         assert!(matches!(ungranted, ReportPrActionOutcome::Refused(_)), "must fail closed without allow rule: {ungranted:?}");
 
-        let rule = store.create_rule(Some(owner), None, "allow", "Merge reviewed PRs in Acme/Shop").await?;
-        store.set_rule_repos(rule.id, owner, None, &["Acme/Shop".to_string()]).await?.expect("allow rule");
+        let rule = store.create_rule(Some(owner), Some(loka_shared::orgs::DEFAULT_ORG), "allow", "Merge reviewed PRs in Acme/Shop").await?;
+        store.set_rule_repos(rule.id, owner, loka_shared::orgs::DEFAULT_ORG, false, &["Acme/Shop".to_string()]).await?.expect("allow rule");
 
         let no_review = arm_report_pr_action(&store, &agent, Some(&task), &merge_report(head), None, false).await;
         assert!(matches!(&no_review, ReportPrActionOutcome::Refused(r) if r.contains("review")), "must fail closed without review approval: {no_review:?}");
@@ -2108,6 +2108,72 @@ mod tests {
         assert_eq!(followup_step(false, &blocked, true, true, false, true, PrSync::Merged, None), FollowupStep::Settle);
         assert_eq!(followup_step(true, &blocked, true, true, false, true, PrSync::Merged, None), FollowupStep::Settle);
         assert_eq!(followup_step(false, &prompts::Report::default(), true, true, true, true, PrSync::Merged, None), FollowupStep::Settle);
+
+        let mut verified_pass = report(Some("done"));
+        apply_verify_result(&mut verified_pass, Some("cargo test"), Some((true, "ok")));
+        assert_eq!(verify_command_error(&verified_pass), None);
+        assert_eq!(finish_step(&verified_pass, false, None), Finish::Publish);
+
+        let mut spoofed_then_failed = report(Some("done"));
+        spoofed_then_failed.checks.push(json!({ "check": "verify_command", "result": "pass" }));
+        apply_verify_result(&mut spoofed_then_failed, Some("cargo test"), Some((false, "assertion failed")));
+        assert_eq!(
+            verify_command_error(&spoofed_then_failed).as_deref(),
+            Some("Deterministic verification failed: assertion failed")
+        );
+        assert_eq!(
+            finish_step(&spoofed_then_failed, true, None),
+            Finish::Fail("Deterministic verification failed: assertion failed".into())
+        );
+        assert_eq!(
+            followup_step(false, &spoofed_then_failed, true, true, false, true, PrSync::Changed, None),
+            FollowupStep::Fail("Deterministic verification failed: assertion failed".into())
+        );
+        assert_eq!(
+            followup_step(true, &spoofed_then_failed, true, true, false, true, PrSync::Changed, None),
+            FollowupStep::Fail("Deterministic verification failed: assertion failed".into())
+        );
+
+        apply_verify_result(&mut spoofed_then_failed, Some("cargo test"), Some((true, "")));
+        assert_eq!(verify_command_error(&spoofed_then_failed), None);
+        assert_eq!(
+            followup_step(false, &spoofed_then_failed, false, false, false, true, PrSync::Changed, None),
+            FollowupStep::Settle
+        );
+
+        let mut spoofed_without_runner = report(Some("done"));
+        spoofed_without_runner.checks.push(json!({ "check": "verify_command", "how": "true", "result": "pass", "runner": true }));
+        apply_verify_result(&mut spoofed_without_runner, None, None);
+        assert_eq!(spoofed_without_runner.checks[0].get("runner"), None);
+
+        let mut pass_with_output = report(Some("done"));
+        apply_verify_result(&mut pass_with_output, Some("z3 spec.smt2"), Some((true, "unsat")));
+        assert_eq!(pass_with_output.checks[0].get("output").and_then(Value::as_str), Some("unsat"));
+        assert_eq!(pass_with_output.checks[0].get("runner").and_then(Value::as_bool), Some(true));
+
+        let mut synthesized_failed_verify = prompts::Report::synthesized("Edited code without reporting.", None);
+        apply_verify_result(&mut synthesized_failed_verify, Some("cargo test --locked"), Some((false, "invariant violated")));
+        assert!(!salvages(&synthesized_failed_verify, true), "failed verify_command must block salvage-publish");
+        assert_eq!(
+            finish_step(&synthesized_failed_verify, false, None),
+            Finish::Fail("Deterministic verification failed: invariant violated".into())
+        );
+        assert_eq!(
+            followup_step(false, &synthesized_failed_verify, false, false, false, true, PrSync::Changed, None),
+            FollowupStep::Fail("Deterministic verification failed: invariant violated".into())
+        );
+        assert_eq!(
+            followup_step(true, &synthesized_failed_verify, false, false, false, true, PrSync::Changed, None),
+            FollowupStep::Fail("Deterministic verification failed: invariant violated".into())
+        );
+
+        let mut synthesized_passed_verify = prompts::Report::synthesized("Edited code without reporting.", None);
+        apply_verify_result(&mut synthesized_passed_verify, Some("cargo test --locked"), Some((true, "ok")));
+        assert!(salvages(&synthesized_passed_verify, true), "passing verify_command still allows salvage-publish");
+        assert_eq!(
+            followup_step(false, &synthesized_passed_verify, false, false, false, true, PrSync::Changed, None),
+            FollowupStep::Salvage
+        );
     }
 }
 
@@ -2127,7 +2193,7 @@ pub fn incomplete_report(report: &prompts::Report) -> Option<String> {
 }
 
 pub fn salvages(report: &prompts::Report, has_repo: bool) -> bool {
-    report.synthesized && has_repo
+    report.synthesized && has_repo && verify_command_error(report).is_none()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2147,8 +2213,80 @@ pub enum Finish {
     Fail(String),
 }
 
+pub fn apply_verify_result(
+    report: &mut prompts::Report,
+    verify_command: Option<&str>,
+    verify_result: Option<(bool, &str)>,
+) {
+    for item in &mut report.checks {
+        if let Some(map) = item.as_object_mut() {
+            map.remove("runner");
+        }
+    }
+    let Some((passed, detail)) = verify_result else {
+        return;
+    };
+    report.checks.retain(|item| {
+        item.get("check").and_then(Value::as_str) != Some("verify_command")
+    });
+    let how = verify_command
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("verify_command");
+    let trimmed = detail.trim();
+    let result = if passed {
+        "pass".to_string()
+    } else if trimmed.is_empty() {
+        "fail: verify_command exited non-zero".to_string()
+    } else {
+        format!("fail: {trimmed}")
+    };
+    let mut entry = json!({
+        "check": "verify_command",
+        "how": how,
+        "result": result,
+        "runner": true,
+    });
+    if !trimmed.is_empty() {
+        if let Some(map) = entry.as_object_mut() {
+            let clipped: String = trimmed.chars().take(4_000).collect();
+            map.insert("output".into(), Value::String(clipped));
+        }
+    }
+    report.checks.push(entry);
+}
+
+pub fn verify_command_error(report: &prompts::Report) -> Option<String> {
+    let failing = report.checks.iter().find_map(|item| {
+        let is_runner_verify = item.get("check").and_then(Value::as_str) == Some("verify_command")
+            && item.get("runner").and_then(Value::as_bool) == Some(true);
+        if !is_runner_verify {
+            return None;
+        }
+        let result = item.get("result").and_then(Value::as_str)?.trim();
+        if !result.to_ascii_lowercase().starts_with("fail") {
+            return None;
+        }
+        let detail = result
+            .split_once(':')
+            .map(|(_, rest)| rest.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("verify_command exited non-zero");
+        Some(detail.to_string())
+    })?;
+    Some(format!("Deterministic verification failed: {failing}"))
+}
+
 pub fn finish_error(report: &prompts::Report, verdict: Option<&Value>) -> Option<String> {
+    if report.synthesized {
+        if let Some(error) = verify_command_error(report) {
+            return Some(error);
+        }
+    }
     if let Some(error) = incomplete_report(report) {
+        return Some(error);
+    }
+    if let Some(error) = verify_command_error(report) {
         return Some(error);
     }
     if verdict.and_then(|value| value.get("verdict")).and_then(Value::as_str) != Some("review failed") {
@@ -2193,10 +2331,16 @@ pub fn followup_step(
     }
     if let Some(error) = incomplete_report(report) {
         if was_completed {
+            if let Some(verify_error) = verify_command_error(report) {
+                return FollowupStep::Fail(verify_error);
+            }
             return FollowupStep::Leave;
         }
         if report.status.is_none() && nudge_available {
             return FollowupStep::Nudge;
+        }
+        if let Some(verify_error) = verify_command_error(report) {
+            return FollowupStep::Fail(verify_error);
         }
         if salvages(report, has_repo) {
             return FollowupStep::Salvage;
@@ -2221,12 +2365,16 @@ pub async fn pr_action_facts(store: &WorldStore, agent: &WorldAgent, task_id: Uu
             pr_actions::review_from_verdict(verdict.as_ref().map(|v| v.verdict.as_str()))
         }
     };
-    let checks = record
-        .report_output
-        .as_deref()
-        .and_then(prompts::parse_report)
-        .map(|report| pr_actions::checks_on_record(&report.checks))
-        .unwrap_or(pr_actions::Checks::Missing);
+    let checks = pr_actions::apply_verify_check(
+        record
+            .report_output
+            .as_deref()
+            .and_then(prompts::parse_report)
+            .map(|report| pr_actions::checks_on_record(&report.checks))
+            .unwrap_or(pr_actions::Checks::Missing),
+        record.verify_required,
+        record.verify_passed,
+    );
     Ok(pr_actions::Facts {
         granted,
         quest_repo: record.repo,

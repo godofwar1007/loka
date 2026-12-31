@@ -3,12 +3,13 @@
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
-import { ArrowLineDown, XSquare } from "@phosphor-icons/react";
+import { ArrowLineDown, TerminalWindow, XSquare } from "@phosphor-icons/react";
 import { cn } from "@/lib/utils";
 import { closeChoiceKey, loadCloseChoice, saveCloseChoice, type CloseChoice, type ClosePlan } from "@/lib/terminal-close";
 import { MODAL_MOTION, SCRIM_MOTION } from "./motion";
-import { BTN_GHOST, CHUNKY, MODAL, PIXEL, SCRIM } from "./styles";
+import { BTN_SECONDARY, FOCUS, MODAL, SCRIM } from "./styles";
 import { Checkbox } from "./controls";
+import { CloseButton } from "./settings-shell";
 
 const choiceListeners = new Set<() => void>();
 
@@ -40,7 +41,10 @@ export function useCloseChoice(userId: string | null): [CloseChoice, (next: Clos
 
 export type ClosePick = { choice: Exclude<CloseChoice, "ask">; remember: boolean };
 
-const CHOICE_BTN = cn(CHUNKY, "flex w-full items-start gap-3 px-3.5 py-3 text-left");
+const CHOICE_BTN = cn(
+  "group flex w-full items-start gap-3 rounded-xl border-2 px-3.5 py-3 text-left transition-[transform,translate,border-color,background-color,box-shadow] duration-150 ease-w-press active:translate-y-0.5 motion-reduce:translate-none motion-reduce:transition-colors",
+  FOCUS,
+);
 
 const FOCUSABLE = "button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex='-1'])";
 
@@ -111,38 +115,62 @@ function CloseDialog({ plan, onPick, onCancel }: { plan: ClosePlan; onPick: (pic
 
   return (
     <motion.div {...SCRIM_MOTION} className={cn(SCRIM, "z-90", closing && "pointer-events-none")} onPointerDown={(e) => e.target === e.currentTarget && cancel()}>
-      <motion.div ref={box} {...MODAL_MOTION} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={textId} className={cn(MODAL, "max-w-md p-5")}>
-        <h2 id={titleId} className={cn(PIXEL, "text-balance text-w-xl leading-tight text-w-strong")}>
-          Close the terminal?
-        </h2>
-        <p id={textId} className="mt-1.5 text-pretty text-w-sm leading-relaxed text-w-text2">
-          {plan.where} {one ? "is" : "are"} still running.
-        </p>
-        <div className="mt-4 flex flex-col gap-2.5">
-          <button ref={minimize} type="button" aria-keyshortcuts="Enter" onClick={() => pick({ choice: "minimize", remember })} className={cn(CHOICE_BTN, "bg-w-teal text-w-strong hover:bg-w-teal2")}>
-            <ArrowLineDown size={18} weight="bold" className="mt-0.5 shrink-0" />
-            <span className="flex min-w-0 flex-col gap-0.5">
-              <span className="text-w-sm font-semibold">Minimize</span>
-              <span className="text-w-xs">{one ? "Keep it running. It comes back just as it was." : "Keep them running. They come back just as they were."}</span>
+      <motion.div ref={box} {...MODAL_MOTION} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={textId} className={cn(MODAL, "flex max-w-md flex-col overflow-hidden")}>
+        <header className="flex shrink-0 items-start gap-3 border-b border-w-line px-5 py-4">
+          <span aria-hidden className="grid size-10 shrink-0 place-items-center rounded-xl border-2 border-w-ink bg-w-aqua text-w-link shadow-[0_2px_0_rgb(var(--w-ink))]">
+            <TerminalWindow size={19} weight="duotone" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <h2 id={titleId} className="text-balance text-w-lg font-semibold leading-tight text-w-strong">
+              Close terminal?
+            </h2>
+            <p id={textId} className="mt-0.5 text-pretty text-w-xs leading-relaxed text-w-muted">
+              {plan.where} {one ? "is" : "are"} still running.
+            </p>
+          </div>
+          <CloseButton onClose={cancel} />
+        </header>
+        <div className="flex flex-col gap-2.5 p-5">
+          <button
+            ref={minimize}
+            type="button"
+            aria-keyshortcuts="Enter"
+            onClick={() => pick({ choice: "minimize", remember })}
+            className={cn(CHOICE_BTN, "border-w-ink bg-w-action/14 text-w-strong shadow-[0_2px_0_rgb(var(--w-ink))] hover:bg-w-action/22 active:shadow-none")}
+          >
+            <span aria-hidden className="grid size-8 shrink-0 place-items-center rounded-lg border-2 border-w-ink bg-w-action text-w-onaction shadow-[0_1.5px_0_rgb(var(--w-ink))]">
+              <ArrowLineDown size={15} weight="bold" />
+            </span>
+            <span className="flex min-w-0 flex-1 flex-col gap-0.5 pt-0.5">
+              <span className="text-w-sm font-semibold leading-snug text-w-strong">Minimize</span>
+              <span className="text-pretty text-w-xs leading-relaxed text-w-text2">
+                {one ? "Keep it running in the background. It comes back right where you left off." : "Keep them running in the background. They come back right where you left off."}
+              </span>
             </span>
           </button>
-          <button type="button" onClick={() => pick({ choice: "close_all", remember })} className={cn(CHOICE_BTN, "bg-w-card text-w-text hover:bg-w-rose")}>
-            <XSquare size={18} weight="bold" className="mt-0.5 shrink-0 text-w-danger" />
-            <span className="flex min-w-0 flex-col gap-0.5">
-              <span className="text-w-sm font-semibold text-w-danger">Close all</span>
-              <span className="text-w-xs text-w-text2">Ends {plan.where}.</span>
+          <button
+            type="button"
+            onClick={() => pick({ choice: "close_all", remember })}
+            className={cn(CHOICE_BTN, "border-w-line2 bg-w-card/85 text-w-text shadow-[0_2px_0_rgb(var(--w-line2))] hover:border-w-danger/70 hover:bg-w-rose/65 hover:shadow-[0_2px_0_rgb(var(--w-danger)/0.35)] active:shadow-none")}
+          >
+            <span aria-hidden className="grid size-8 shrink-0 place-items-center rounded-lg border border-w-danger/45 bg-w-rose text-w-danger">
+              <XSquare size={15} weight="bold" />
+            </span>
+            <span className="flex min-w-0 flex-1 flex-col gap-0.5 pt-0.5">
+              <span className="text-w-sm font-semibold leading-snug text-w-danger">Close all</span>
+              <span className="text-pretty text-w-xs leading-relaxed text-w-muted">Ends {plan.where}.</span>
             </span>
           </button>
         </div>
-        <div className="mt-4 flex items-center justify-between gap-3">
-          <label className="flex min-w-0 cursor-pointer items-start gap-2 text-w-sm text-w-text">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t-2 border-dashed border-w-line2 bg-w-sand/30 px-5 py-3.5">
+          <label className="flex min-w-0 cursor-pointer items-start gap-2.5 text-w-xs text-w-text">
             <Checkbox checked={remember} onChange={(e) => setRemember(e.target.checked)} className="mt-0.5" />
-            <span className="flex flex-col">
-              <span>Don&apos;t ask again</span>
-              <span className="text-w-xs text-w-muted">You can change it in Settings</span>
+            <span className="flex min-w-0 flex-col">
+              <span className="font-medium text-w-strong">Don&apos;t ask again</span>
+              <span className="text-w-2xs text-w-muted">You can change this later in Settings</span>
             </span>
           </label>
-          <button type="button" onClick={cancel} className={BTN_GHOST}>
+          <button type="button" onClick={cancel} className={BTN_SECONDARY}>
             Cancel
           </button>
         </div>

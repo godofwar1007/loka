@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { qk } from "@/lib/query-keys";
-import { AppWindow, Power, ComputerTower, Desktop, DeviceTablet, FolderOpen, Monitor, Pause, Play, Plug, SignOut, TerminalWindow, Cloud } from "@phosphor-icons/react";
+import { AppWindow, ArrowClockwise, Power, ComputerTower, Desktop, DeviceTablet, FolderOpen, LinkSimple, Monitor, Pause, Play, Plug, SignOut, TerminalWindow, Cloud, Warning } from "@phosphor-icons/react";
 import { SlackMark } from "../brand-marks";
 import { desktopApi, isDesktopApp, type DesktopSlack, type DesktopStatus } from "@/lib/desktop";
 import { cn } from "@/lib/utils";
@@ -16,6 +16,10 @@ import { VoiceField } from "./voice-ui";
 import { pollWhileVisible } from "@/lib/visible-poll";
 import { EmptyState, Loaded, SEARCH_ROW_FOCUS, SEARCH_ROW_RING, Switch } from "./settings-shell";
 import { ConnectionMark, deviceConnection, planeConnection } from "./connection-mark";
+import { Shimmer } from "./shimmer";
+import { quoteProps } from "./quote";
+import { notifyDevicesStale, requestT3Pair } from "./t3-device-modal";
+import { t3DeviceSummary } from "@/lib/t3-devices";
 
 function age(value: string | null): string {
   if (!value) return "Never connected";
@@ -193,6 +197,20 @@ export function DevicesPanel({ controlPlane, embedded = false, focusId }: { cont
             </li>
           )}
           {runners.map((runner) => (
+            runner.platform === "t3code" ? (
+              <T3DeviceRow
+                key={runner.id}
+                runner={runner}
+                allRunners={runners}
+                agentNames={agents.filter((agent) => agent.runner_id === runner.id).map((agent) => agent.name)}
+                focused={focusId === runner.id}
+                onChanged={() => {
+                  void worldApi.runners().then(setRunners).catch(() => {});
+                  refreshReadiness();
+                  notifyDevicesStale();
+                }}
+              />
+            ) : (
             <li key={runner.id} {...(focusId === runner.id ? SEARCH_ROW_FOCUS : {})} className={cn("flex flex-wrap items-center gap-3 rounded-lg border-2 border-w-line bg-w-card p-3", SEARCH_ROW_RING)}>
               <ComputerTower size={20} weight="bold" className="text-w-link" />
               <span className="min-w-0 flex-1">
@@ -211,6 +229,7 @@ export function DevicesPanel({ controlPlane, embedded = false, focusId }: { cont
                 />
               )}
             </li>
+            )
           ))}
         </ul>
       )}
@@ -268,9 +287,186 @@ export function DevicesPanel({ controlPlane, embedded = false, focusId }: { cont
       ) : !desktop ? (
         <p className="mt-4 border-t-2 border-w-line pt-3 text-w-xs text-w-muted">Open the Loka desktop app to connect this computer and manage its coding tools.</p>
       ) : null}
+      {(
+        <div className="mt-4 border-t-2 border-w-line pt-4">
+          <div className="flex items-center gap-3">
+            <div className="min-w-0 flex-1">
+              <p className="text-w-sm font-semibold text-w-strong">T3 Code servers</p>
+              <p className="mt-0.5 text-w-xs text-w-muted">Pair a remote T3 Code box over Tailscale through your bridge Mac.</p>
+            </div>
+            <button type="button" onClick={() => requestT3Pair()} className={BTN_PRIMARY_SM}>
+              <LinkSimple size={14} weight="bold" />
+              Connect T3 Code server
+            </button>
+          </div>
+        </div>
+      )}
       {error && <p role="alert" className="mt-3 text-w-xs text-w-danger">{error}</p>}
     </section>
     </Loaded>
+  );
+}
+
+function T3DeviceRow({
+  runner,
+  allRunners,
+  agentNames,
+  focused,
+  onChanged,
+}: {
+  runner: RunnerView;
+  allRunners: RunnerView[];
+  agentNames: string[];
+  focused: boolean;
+  onChanged: () => void;
+}) {
+  const summary = t3DeviceSummary(runner, allRunners);
+  const [retrying, setRetrying] = useState(false);
+  const [revoking, setRevoking] = useState(false);
+  const [armed, setArmed] = useState(false);
+  const [rowError, setRowError] = useState<string | null>(null);
+
+  const retry = async () => {
+    if (retrying || revoking) return;
+    setRetrying(true);
+    setRowError(null);
+    try {
+      await worldApi.t3Retry(runner.id);
+      onChanged();
+    } catch (reason) {
+      setRowError(reason instanceof WorldApiError ? reason.message : "Could not retry T3 Code connection.");
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  const disconnect = async () => {
+    if (revoking || retrying) return;
+    setRevoking(true);
+    setArmed(false);
+    setRowError(null);
+    try {
+      await worldApi.revokeRunner(runner.id);
+      onChanged();
+    } catch (reason) {
+      setRowError(reason instanceof WorldApiError ? reason.message : "Could not disconnect T3 Code server.");
+    } finally {
+      setRevoking(false);
+    }
+  };
+
+  const projectLabel = summary.projectsCount === 1 ? "1 project" : `${summary.projectsCount} projects`;
+  const statusState = summary.status === "connected" ? "ok" : deviceConnection(runner.status);
+
+  return (
+    <li
+      {...(focused ? SEARCH_ROW_FOCUS : {})}
+      {...quoteProps(`device:${runner.id}`, runner.name)}
+      className={cn("space-y-2.5 rounded-lg border-2 border-w-line bg-w-card p-3 select-text", SEARCH_ROW_RING)}
+    >
+      <div className="flex flex-wrap items-start gap-3">
+        <LinkSimple size={20} weight="bold" className="mt-0.5 shrink-0 text-w-link" />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="truncate text-w-base font-semibold text-w-strong">{runner.name}</span>
+            <span className="text-w-2xs font-medium text-w-muted">T3 Code</span>
+          </div>
+          <p className="mt-0.5 truncate text-w-xs text-w-muted">
+            {summary.host ?? runner.remote_url ?? "Remote server"}
+            {summary.bridgeName ? ` · via ${summary.bridgeName}` : ""}
+            {` · ${age(runner.last_seen_at)}`}
+            {summary.serverVersion ? ` · v${summary.serverVersion}` : ""}
+          </p>
+          <p className="mt-0.5 truncate text-w-xs text-w-text2">
+            {summary.providers.length > 0 ? summary.providers.join(", ") : "No providers discovered yet"}
+            {` · ${projectLabel}`}
+          </p>
+          <p className="mt-0.5 truncate text-w-xs text-w-text2">
+            Agents: {agentNames.join(", ") || "none"}
+          </p>
+        </div>
+        <span className="inline-flex items-center gap-1.5 text-w-xs font-medium capitalize text-w-text2">
+          <ConnectionMark state={statusState} />
+          {summary.status === "connected" ? "online" : "offline"}
+        </span>
+      </div>
+
+      {summary.status !== "connected" && (
+        <div
+          role="status"
+          className={cn(
+            "flex flex-wrap items-start justify-between gap-2.5 rounded-md border px-3 py-2 text-w-xs",
+            summary.needsRepair || summary.protocolMismatch
+              ? "border-w-coral bg-w-rose/60 text-w-danger"
+              : "border-w-line2 bg-w-sand/60 text-w-text2",
+          )}
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <Warning size={15} weight="bold" className="mt-0.5 shrink-0" />
+            <div className="min-w-0">
+              <p className="font-semibold text-w-strong">{summary.statusTitle}</p>
+              {summary.statusDetail && summary.statusDetail !== summary.statusTitle && (
+                <p className="mt-0.5 break-words">{summary.statusDetail}</p>
+              )}
+            </div>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {summary.canRetry && (
+              <button
+                type="button"
+                disabled={retrying || revoking}
+                onClick={() => void retry()}
+                className={BTN_SECONDARY_SM}
+              >
+                <ArrowClockwise size={13} weight="bold" />
+                {retrying ? <Shimmer>Retrying</Shimmer> : "Retry connection"}
+              </button>
+            )}
+            {summary.needsRepair && (
+              <button
+                type="button"
+                disabled={revoking}
+                onClick={() => requestT3Pair(runner.id)}
+                className={BTN_PRIMARY_SM}
+              >
+                <ArrowClockwise size={13} weight="bold" />
+                Re-pair
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        {!summary.needsRepair && (
+          <button
+            type="button"
+            disabled={revoking || retrying}
+            onClick={() => requestT3Pair(runner.id)}
+            className={BTN_SECONDARY_SM}
+          >
+            <ArrowClockwise size={13} weight="bold" />
+            Re-pair
+          </button>
+        )}
+        <button
+          type="button"
+          disabled={revoking || retrying}
+          onBlur={() => setArmed(false)}
+          onClick={() => (armed ? void disconnect() : setArmed(true))}
+          className={cn(BTN_SECONDARY_SM, armed && "bg-w-alert text-w-onalert hover:bg-w-alert")}
+        >
+          <SignOut size={13} weight="bold" />
+          {revoking ? <Shimmer>Disconnecting</Shimmer> : armed ? `Disconnect ${runner.name}?` : "Disconnect"}
+        </button>
+      </div>
+
+      {rowError && (
+        <p role="alert" className="text-w-xs text-w-danger">
+          {rowError}
+        </p>
+      )}
+    </li>
   );
 }
 

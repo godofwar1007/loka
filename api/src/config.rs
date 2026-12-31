@@ -15,6 +15,16 @@ impl ApiConfig {
     pub fn default_cli(&self) -> &str {
         self.backends.keys().next().map(String::as_str).unwrap_or("claude")
     }
+
+    pub fn default_backend(&self) -> (&str, &str) {
+        let cli = self.default_cli();
+        let model = self
+            .backends
+            .get(cli)
+            .and_then(|backend| backend.default_model.as_deref())
+            .unwrap_or_else(|| loka_shared::starter_team::default_model_for(cli));
+        (cli, model)
+    }
 }
 
 #[derive(Clone, Debug)]

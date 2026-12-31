@@ -296,23 +296,29 @@ impl WorldStore {
         sqlx::query("DELETE FROM world_todos WHERE org_id = $1").bind(org).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM world_input_tags WHERE org_id = $1").bind(org).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM world_rules WHERE org_id = $1").bind(org).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM world_command_rules WHERE owner_user_id = $1 AND agent_id IS NULL")
-            .bind(user)
+        sqlx::query("DELETE FROM world_skills WHERE org_id = $1").bind(org).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM world_command_rules WHERE org_id = $1")
+            .bind(org)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM world_practice_coach_prefs WHERE org_id = $1")
+            .bind(org)
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM world_host_grants WHERE org_id = $1").bind(org).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM world_skills WHERE org_id = $1").bind(org).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM world_kit_installs WHERE org_id = $1").bind(org).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM world_kits WHERE org_id = $1").bind(org).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM world_cleanups WHERE org_id = $1").bind(org).execute(&mut *tx).await?;
 
         sqlx::query("DELETE FROM world_uploads WHERE org_id = $1").bind(org).execute(&mut *tx).await?;
 
-        sqlx::query("DELETE FROM user_progress WHERE user_id = $1").bind(user).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM user_progress WHERE org_id = $1").bind(org).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM challenge_attempts WHERE org_id = $1").bind(org).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM academy_offers WHERE org_id = $1").bind(org).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM notification_reads WHERE user_id = $1").bind(user).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM github_seen WHERE user_id = $1").bind(user).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM github_seen WHERE org_id = $1").bind(org).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM slack_seen WHERE user_id = $1").bind(user).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM repo_profiles WHERE user_id = $1").bind(user).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM repo_profiles WHERE org_id = $1").bind(org).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM schedules WHERE user_id = $1 AND agent_id IS NULL AND task_id IS NULL")
             .bind(user)
             .execute(&mut *tx)
@@ -321,12 +327,12 @@ impl WorldStore {
             .bind(user)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM world_trusted WHERE owner_user_id = $1").bind(user).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM world_trusted WHERE org_id = $1").bind(org).execute(&mut *tx).await?;
 
         let mut oauth_tokens_to_revoke = Vec::new();
         if wipe_connections_and_keys {
-            sqlx::query("DELETE FROM world_environment WHERE owner_user_id = $1")
-                .bind(user)
+            sqlx::query("DELETE FROM world_environment WHERE org_id = $1")
+                .bind(org)
                 .execute(&mut *tx)
                 .await?;
             sqlx::query("DELETE FROM world_shared_environment WHERE org_id = $1")
@@ -338,26 +344,26 @@ impl WorldStore {
                 .bind(org)
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query("DELETE FROM slack_identities WHERE user_id = $1")
-                .bind(user)
+            sqlx::query("DELETE FROM slack_identities WHERE org_id = $1")
+                .bind(org)
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query("DELETE FROM slack_link_codes WHERE user_id = $1")
-                .bind(user)
+            sqlx::query("DELETE FROM slack_link_codes WHERE org_id = $1")
+                .bind(org)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM slack_bot_threads WHERE org_id = $1")
+                .bind(org)
                 .execute(&mut *tx)
                 .await?;
             sqlx::query("DELETE FROM api_tokens WHERE org_id = $1")
                 .bind(org)
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query(
-                "UPDATE users
-                 SET slack_source = 'both', github_feed = FALSE, github_feed_primed_at = NULL, github_feed_seen_at = NULL
-                 WHERE id = $1",
-            )
-            .bind(user)
-            .execute(&mut *tx)
-            .await?;
+            sqlx::query("DELETE FROM user_org_integrations WHERE org_id = $1")
+                .bind(org)
+                .execute(&mut *tx)
+                .await?;
         }
 
         let general_id: Uuid = sqlx::query_scalar(
@@ -605,8 +611,9 @@ mod tests {
             .bind(org)
             .execute(pool)
             .await?;
-        sqlx::query("INSERT INTO world_command_rules (owner_user_id, kind, rule) VALUES ($1, 'allow', 'cargo test')")
+        sqlx::query("INSERT INTO world_command_rules (owner_user_id, org_id, kind, rule) VALUES ($1, $2, 'allow', 'cargo test')")
             .bind(owner)
+            .bind(org)
             .execute(pool)
             .await?;
         sqlx::query("INSERT INTO world_skills (name, description, body, scope, created_by, org_id) VALUES ($1, 'd', 'b', 'agent', $2, $3)")
@@ -643,13 +650,24 @@ mod tests {
             .bind(org)
             .execute(pool)
             .await?;
-        sqlx::query("INSERT INTO user_progress (user_id, xp, level) VALUES ($1, 120, 3)")
+        sqlx::query("INSERT INTO user_progress (user_id, org_id, xp, level) VALUES ($1, $2, 120, 3)")
             .bind(owner)
+            .bind(org)
             .execute(pool)
             .await?;
+        sqlx::query(
+            "INSERT INTO user_org_integrations (user_id, org_id, slack_source, github_feed, academy_on)
+             VALUES ($1, $2, 'desktop', TRUE, TRUE)
+             ON CONFLICT (user_id, org_id) DO UPDATE SET slack_source = 'desktop', github_feed = TRUE, academy_on = TRUE",
+        )
+        .bind(owner)
+        .bind(org)
+        .execute(pool)
+        .await?;
         let nonce = vec![3u8; 12];
-        sqlx::query("INSERT INTO world_environment (owner_user_id, name, ciphertext, nonce) VALUES ($1, 'OPENAI_API_KEY', '\\x0102'::bytea, $2)")
+        sqlx::query("INSERT INTO world_environment (owner_user_id, org_id, name, ciphertext, nonce) VALUES ($1, $2, 'OPENAI_API_KEY', '\\x0102'::bytea, $3)")
             .bind(owner)
+            .bind(org)
             .bind(&nonce)
             .execute(pool)
             .await?;
@@ -670,10 +688,11 @@ mod tests {
             .bind(org)
             .execute(pool)
             .await?;
-        sqlx::query("INSERT INTO slack_identities (team_id, slack_user_id, user_id, linked_by) VALUES ($1, $2, $3, 'code')")
+        sqlx::query("INSERT INTO slack_identities (team_id, slack_user_id, user_id, org_id, linked_by) VALUES ($1, $2, $3, $4, 'code')")
             .bind(format!("T{tag}"))
             .bind(format!("U{tag}"))
             .bind(owner)
+            .bind(org)
             .execute(pool)
             .await?;
         sqlx::query("INSERT INTO api_tokens (user_id, org_id, name, token_hash, prefix, scope) VALUES ($1, $2, 'cli', $3, 'loka_', 'read')")
@@ -905,15 +924,12 @@ mod tests {
         assert_eq!(count_by(&pool, "SELECT COUNT(*) FROM world_shared_environment WHERE org_id = $1", org_a.id).await?, 0);
         assert_eq!(count_by(&pool, "SELECT COUNT(*) FROM world_connections WHERE org_id = $1", org_a.id).await?, 0);
         assert_eq!(count_by(&pool, "SELECT COUNT(*) FROM world_mcp_servers WHERE org_id = $1", org_a.id).await?, 0);
-        assert_eq!(count_by(&pool, "SELECT COUNT(*) FROM slack_identities WHERE user_id = $1", alice).await?, 0);
+        assert_eq!(count_by(&pool, "SELECT COUNT(*) FROM slack_identities WHERE org_id = $1", org_a.id).await?, 0);
         assert_eq!(count_by(&pool, "SELECT COUNT(*) FROM api_tokens WHERE org_id = $1", org_a.id).await?, 0);
-        let (gh_feed, slack_src): (bool, String) = sqlx::query_as("SELECT github_feed, slack_source FROM users WHERE id = $1")
-            .bind(alice)
-            .fetch_one(&pool)
-            .await?;
-        assert!(!gh_feed);
-        assert_eq!(slack_src, "both");
-
+        assert!(!store.github_feed_settings(alice, org_a.id).await?.enabled);
+        assert_eq!(store.slack_source(alice, org_a.id).await?, "both");
+        assert!(store.github_feed_settings(bob, org_b.id).await?.enabled);
+        assert_eq!(store.slack_source(bob, org_b.id).await?, "desktop");
         assert_eq!(count_by(&pool, "SELECT COUNT(*) FROM users WHERE id = $1", alice).await?, 1);
         assert_eq!(count_by(&pool, "SELECT COUNT(*) FROM world_runners WHERE owner_user_id = $1", alice).await?, 1);
 

@@ -495,6 +495,7 @@ impl WorldStore {
                 meta: json!({
                     "kind": "rule_offer",
                     "rule_offer": offer,
+                    "card_state": crate::world::CardState::for_rule_offer(&text, target),
                 }),
             })
             .await?;
@@ -555,15 +556,19 @@ impl WorldStore {
                     target: None,
                     domain: None,
                 };
+                let mut card_state = crate::world::CardState::for_rule_offer(&offer.body, &offer.target);
+                card_state.apply_settlement("Dismiss", true, None, chrono::Utc::now());
                 let updated: Option<AgentMessage> = sqlx::query_as(
                     "UPDATE agent_messages
-                     SET meta = meta || jsonb_build_object('rule_offer_answered', $3::jsonb)
+                     SET meta = meta || jsonb_build_object('rule_offer_answered', $3::jsonb, 'card_state', $4::jsonb),
+                         edited_at = NOW()
                      WHERE id = $1 AND agent_id = $2 AND NOT meta ? 'rule_offer_answered'
                      RETURNING *",
                 )
                 .bind(message_id)
                 .bind(agent.id)
                 .bind(serde_json::to_value(&answer)?)
+                .bind(serde_json::to_value(&card_state)?)
                 .fetch_optional(self.pool())
                 .await?;
                 let Some(message) = updated else {
@@ -573,7 +578,14 @@ impl WorldStore {
                     NewEvent::new("message.edited")
                         .agent(agent.id)
                         .actor(Some(owner))
-                        .payload(json!({ "message_id": message.id, "thread": owner })),
+                        .payload(json!({
+                            "message_id": message.id,
+                            "body": message.body,
+                            "meta": message.meta,
+                            "edited_at": message.edited_at,
+                            "quiet": true,
+                            "thread": owner,
+                        })),
                     None,
                 )
                 .await?;
@@ -590,17 +602,18 @@ impl WorldStore {
                     Some(raw) => crate::world::clean_rule_domain(Some(raw))?,
                     None => offer.domain.clone(),
                 };
+                let org_id = org.unwrap_or(crate::orgs::DEFAULT_ORG);
                 let org_wide = final_target == "org" && admin && org.is_some();
                 let rule_owner = if org_wide { None } else { Some(owner) };
-                let mut rule = self.create_rule(rule_owner, org, final_scope, &final_body).await?;
+                let mut rule = self.create_rule(rule_owner, Some(org_id), final_scope, &final_body).await?;
                 if let Some(slug) = final_domain.as_deref() {
-                    if let Some(saved) = self.set_rule_domain(rule.id, owner, org.filter(|_| org_wide), Some(slug)).await? {
+                    if let Some(saved) = self.set_rule_domain(rule.id, owner, org_id, org_wide, Some(slug)).await? {
                         rule = saved;
                     }
                 }
                 if final_target == "agent" {
                     let ids = [agent.id];
-                    match self.set_rule_targets(rule.id, owner, None, Some(&ids), None).await? {
+                    match self.set_rule_targets(rule.id, owner, org_id, org_wide, Some(&ids), None).await? {
                         RuleTargets::Saved(saved) => rule = *saved,
                         RuleTargets::Missing | RuleTargets::Refused(_) => {}
                     }
@@ -613,19 +626,23 @@ impl WorldStore {
                     target: Some(if org_wide { "org" } else if final_target == "agent" { "agent" } else { "all" }.to_string()),
                     domain: rule.domain.clone(),
                 };
+                let mut card_state = crate::world::CardState::for_rule_offer(&final_body, final_target);
+                card_state.apply_settlement("Save as rule", false, None, chrono::Utc::now());
                 let updated: Option<AgentMessage> = sqlx::query_as(
                     "UPDATE agent_messages
-                     SET meta = meta || jsonb_build_object('rule_offer_answered', $3::jsonb)
+                     SET meta = meta || jsonb_build_object('rule_offer_answered', $3::jsonb, 'card_state', $4::jsonb),
+                         edited_at = NOW()
                      WHERE id = $1 AND agent_id = $2 AND NOT meta ? 'rule_offer_answered'
                      RETURNING *",
                 )
                 .bind(message_id)
                 .bind(agent.id)
                 .bind(serde_json::to_value(&answer)?)
+                .bind(serde_json::to_value(&card_state)?)
                 .fetch_optional(self.pool())
                 .await?;
                 let Some(message) = updated else {
-                    self.delete_rule(rule.id, owner, org.filter(|_| org_wide)).await?;
+                    self.delete_rule(rule.id, owner, org_id, org_wide).await?;
                     return Ok(None);
                 };
                 let _ = self.record_tried_feature(owner, "rules").await;
@@ -633,7 +650,14 @@ impl WorldStore {
                     NewEvent::new("message.edited")
                         .agent(agent.id)
                         .actor(Some(owner))
-                        .payload(json!({ "message_id": message.id, "thread": owner })),
+                        .payload(json!({
+                            "message_id": message.id,
+                            "body": message.body,
+                            "meta": message.meta,
+                            "edited_at": message.edited_at,
+                            "quiet": true,
+                            "thread": owner,
+                        })),
                     None,
                 )
                 .await?;
@@ -685,6 +709,7 @@ impl WorldStore {
                 meta: json!({
                     "kind": "outcome_offer",
                     "outcome_offer": offer,
+                    "card_state": crate::world::CardState::for_outcome_offer(&offer.title),
                 }),
             })
             .await?;
@@ -738,15 +763,24 @@ impl WorldStore {
             status: status.to_string(),
             key: offer.key.clone(),
         };
+        let mut card_state = crate::world::CardState::for_outcome_offer(&offer.title);
+        card_state.apply_settlement(
+            if action == "accept" { &offer.accept_label } else { "Not now" },
+            action == "dismiss",
+            None,
+            chrono::Utc::now(),
+        );
         let updated: Option<AgentMessage> = sqlx::query_as(
             "UPDATE agent_messages
-             SET meta = meta || jsonb_build_object('outcome_offer_answered', $3::jsonb)
+             SET meta = meta || jsonb_build_object('outcome_offer_answered', $3::jsonb, 'card_state', $4::jsonb),
+                 edited_at = NOW()
              WHERE id = $1 AND agent_id = $2 AND NOT meta ? 'outcome_offer_answered'
              RETURNING *",
         )
         .bind(message_id)
         .bind(agent.id)
         .bind(serde_json::to_value(&answer)?)
+        .bind(serde_json::to_value(&card_state)?)
         .fetch_optional(self.pool())
         .await?;
         let Some(message) = updated else {
@@ -757,7 +791,14 @@ impl WorldStore {
             NewEvent::new("message.edited")
                 .agent(agent.id)
                 .actor(Some(owner))
-                .payload(json!({ "message_id": message.id, "thread": owner })),
+                .payload(json!({
+                    "message_id": message.id,
+                    "body": message.body,
+                    "meta": message.meta,
+                    "edited_at": message.edited_at,
+                    "quiet": true,
+                    "thread": owner,
+                })),
             None,
         )
         .await?;

@@ -1,6 +1,10 @@
 import { cleanAnchorLabel, messageApprovalChoice } from "./chat-input-anchors.ts";
 import type { AgentMessage, ChatInputAnchor } from "./generated/world-contracts";
+import type { MessageMeta } from "./world";
 
+export function askAllowsReply(meta: MessageMeta | null | undefined): boolean {
+  return !!(meta?.clarify_request || meta?.clarification || meta?.t3_runtime_request?.allow_reply);
+}
 export interface NeedsYouItem {
   id: string;
   label: string;
@@ -182,10 +186,19 @@ export function needsYouItems(
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const message = messages[i];
     if (message.author_kind === "user") break;
-    const asks = message.meta?.kind === "ask" ? !!message.meta.choices?.length : message.meta?.kind === "ui" && message.author_kind === "agent" && uiReplyChoices(message.meta.ui).length > 0;
+    const asks = message.meta?.kind === "ask" ? (!!message.meta.choices?.length || askAllowsReply(message.meta)) : message.meta?.kind === "ui" && message.author_kind === "agent" && uiReplyChoices(message.meta.ui).length > 0;
     if (!asks || message.reply_to) continue;
     if (message.session_role === "quick" || message.session_role === "aside") continue;
-    if (items.has(message.id) || pending.has(message.id) || answered.has(message.id) || message.input_resolved_at) continue;
+    if (
+      items.has(message.id) ||
+      pending.has(message.id) ||
+      answered.has(message.id) ||
+      message.input_resolved_at ||
+      message.meta?.card_state?.status === "settled" ||
+      message.meta?.card_state?.status === "dismissed"
+    ) {
+      continue;
+    }
     items.set(message.id, itemFor(message.id, message, null));
   }
   return [...items.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));

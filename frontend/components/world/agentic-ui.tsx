@@ -223,11 +223,11 @@ export function PhaseText({
           key={text}
           initial={reduced ? { opacity: 0 } : { opacity: 0, y: 4 }}
           animate={reduced ? { opacity: 1 } : { opacity: 1, y: 0 }}
-          exit={reduced ? { opacity: 0 } : { opacity: 0, y: -4 }}
-          transition={{ duration: 0.18, ease: EASE_SMOOTH }}
+          exit={reduced ? { opacity: 0, transition: { duration: 0.08 } } : { opacity: 0, y: -3, transition: { duration: 0.08 } }}
+          transition={{ duration: 0.18, delay: 0.08, ease: EASE_SMOOTH }}
           className="col-start-1 row-start-1 truncate"
         >
-          {live ? <Shimmer>{text}</Shimmer> : text}
+          {live ? <Shimmer className="block truncate">{text}</Shimmer> : text}
         </motion.span>
       </AnimatePresence>
     </span>
@@ -253,10 +253,10 @@ export function ActivityPhasePill({
           done ? "border-w-ok/65 bg-w-mint text-w-ok" : "border-w-teal bg-w-aqua/75 text-w-link",
         )}
       >
-        {done ? <Check size={11} weight="bold" /> : <RaySpinner size={12} className="size-3" />}
+        {done ? <Check size={12} weight="bold" /> : <RaySpinner size={12} className="size-3" />}
       </span>
       <PhaseText text={text} live={!done} className="min-w-0 flex-1 font-medium text-w-strong" />
-      {elapsed && <span className="shrink-0 font-mono text-w-2xs tabular-nums text-w-muted">{elapsed}</span>}
+      {elapsed && <span className="shrink-0 tabular-nums text-w-muted">{elapsed}</span>}
     </span>
   );
 }
@@ -421,8 +421,8 @@ export function RunActivitySummary({
           const meta = TOOL_META[item.kind];
           return (
             <span key={item.kind} className="inline-flex items-center gap-1.5 text-w-text2">
-              <ToolKindIcon kind={item.kind} size={13} />
-              <span className="font-mono font-semibold tabular-nums text-w-strong">{item.count}</span>
+              <ToolKindIcon kind={item.kind} size={12} />
+              <span className="font-semibold tabular-nums text-w-strong">{item.count}</span>
               <span className="text-w-muted">{item.count === 1 ? meta.singular : meta.plural}</span>
             </span>
           );

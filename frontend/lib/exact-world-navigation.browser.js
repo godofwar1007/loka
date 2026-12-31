@@ -355,7 +355,7 @@
     author_kind: 'agent',
     author_user_id: null,
     author_agent_id: mainAgent,
-    body: `The changes are ready.\n\n${location.origin}/world?workbench=${workshopSession}&diff=${workshopSession}`,
+    body: `The changes are ready.\n\n${location.origin}/app?workbench=${workshopSession}&diff=${workshopSession}`,
     created_at: '2035-01-02T03:04:08.000Z',
     session_role: 'task',
     meta: null,
@@ -368,7 +368,7 @@
     author_kind: 'agent',
     author_user_id: null,
     author_agent_id: mainAgent,
-    body: `Open the focused workspace.\n\n${location.origin}/world?report=${workspaceCanvas.toUpperCase()}&workspace=1&item=${workspaceItem}`,
+    body: `Open the focused workspace.\n\n${location.origin}/app?report=${workspaceCanvas.toUpperCase()}&workspace=1&item=${workspaceItem}`,
     created_at: '2035-01-02T03:04:09.000Z',
     session_role: 'main',
     meta: null,
@@ -383,7 +383,7 @@
     payload: {
       report: {
         status: 'done',
-        summary: `Completion workspace fixture\n\n[Open workspace](${location.origin}/world?report=${workspaceCanvas.toUpperCase()}&workspace=1&item=${workspaceItem})`,
+        summary: `Completion workspace fixture\n\n[Open workspace](${location.origin}/app?report=${workspaceCanvas.toUpperCase()}&workspace=1&item=${workspaceItem})`,
         findings: [{ severity: 'note', issue: 'The focused note remains available in the completion details.' }],
       },
       review: { verdict: 'approve', summary: 'The completion evidence is clear.' },

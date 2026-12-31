@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ClockCounterClockwise, Desktop, FolderOpen, FolderPlus, Info, Plus, Trash, UsersThree, WifiSlash } from "@phosphor-icons/react";
 import { escapeTaken } from "@/lib/escape";
 import { cn } from "@/lib/utils";
@@ -11,7 +11,7 @@ import { FilterField } from "./filter-field";
 import Glide from "./glide";
 import { AgentFace } from "./channel-ui";
 import { WSelect, TextArea } from "./controls";
-import { requestWorkshop, workbenchSupport } from "./workbench/bridge";
+import { requestWorkshop, workbenchSupport, type PickedFolder } from "./workbench/bridge";
 import { Shimmer } from "./work-ui";
 import { EmptyStage, EmptyState, ListEmpty, Loaded, SidebarEdgeToggle, WindowHeader } from "./settings-shell";
 import { PaneResizer, usePaneWidth } from "./pane-resizer";
@@ -53,19 +53,39 @@ function saveLast(last: Last) {
   } catch {}
 }
 
+function isT3Device(runner: RunnerView | undefined): boolean {
+  return !!runner && runner.platform === "t3code";
+}
+
 function onMac(runner: RunnerView | undefined): boolean {
   return !!runner && (runner.platform === "macos" || runner.capabilities?.platform === "macos");
 }
 
+
 interface PlacedFolder extends SharedFolder {
   runner: RunnerView;
+  projectId?: string;
+  remotePath?: string;
+  picked?: boolean;
 }
 
-function runnerFolders(runner: RunnerView | undefined): SharedFolder[] {
-  const list = runner?.capabilities?.folders;
+function runnerFolders(runner: RunnerView | undefined): (SharedFolder & { projectId?: string; remotePath?: string })[] {
+  if (!runner) return [];
+  if (isT3Device(runner)) {
+    const projects = runner.capabilities?.projects;
+    if (!Array.isArray(projects)) return [];
+    return (projects as { id?: unknown; name?: unknown; cwd?: unknown }[])
+      .filter((p) => typeof p?.id === "string" && typeof p?.cwd === "string")
+      .map((p) => ({
+        id: `t3:${runner.id}:${p.id as string}`,
+        name: typeof p.name === "string" && p.name.trim() ? p.name : (p.cwd as string).split("/").filter(Boolean).pop() ?? (p.id as string),
+        path: p.cwd as string,
+        projectId: p.id as string,
+      }));
+  }
+  const list = runner.capabilities?.folders;
   return Array.isArray(list) ? (list as SharedFolder[]).filter((f) => typeof f?.id === "string") : [];
 }
-
 function ago(iso: string): string {
   const mins = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
   if (mins < 60) return mins <= 1 ? "just now" : `${mins} min ago`;
@@ -112,13 +132,21 @@ export function FolderWorkshop({
   const [filter, setFilter] = useState("");
   const sessionsPane = usePaneWidth("folders.sessions", 18, 13, 34);
   const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [sidebarMoving, setSidebarMoving] = useState(false);
+  const sidebarMoveTimer = useRef<number | null>(null);
   useEffect(() => {
     try {
       setSidebarHidden(window.localStorage.getItem("world.folders.sidebar") === "hidden");
     } catch {}
+    return () => {
+      if (sidebarMoveTimer.current !== null) window.clearTimeout(sidebarMoveTimer.current);
+    };
   }, []);
   const toggleSidebar = () => {
     if (sidebarHidden) sessionsPane.set(null);
+    setSidebarMoving(true);
+    if (sidebarMoveTimer.current !== null) window.clearTimeout(sidebarMoveTimer.current);
+    sidebarMoveTimer.current = window.setTimeout(() => setSidebarMoving(false), 360);
     setSidebarHidden((hidden) => {
       try {
         window.localStorage.setItem("world.folders.sidebar", hidden ? "shown" : "hidden");
@@ -126,6 +154,7 @@ export function FolderWorkshop({
       return !hidden;
     });
   };
+  const [added, setAdded] = useState<Record<string, PickedFolder[]>>({});
   const [dropped, setDropped] = useState<Set<string>>(() => new Set());
   const desktop = isDesktopApp();
 
@@ -181,7 +210,7 @@ export function FolderWorkshop({
   }, [loadLocal]);
 
   const mine = useMemo(() => agents.filter((a) => !meId || a.owner_user_id === meId), [agents, meId]);
-  const macs = useMemo(() => (runners ?? []).filter((r) => onMac(r) && (!meId || r.owner_user_id === meId)), [runners, meId]);
+  const macs = useMemo(() => (runners ?? []).filter((r) => (onMac(r) || isT3Device(r)) && (!meId || r.owner_user_id === meId)), [runners, meId]);
 
   useEffect(() => {
     if (agentId || mine.length === 0) return;
@@ -194,7 +223,13 @@ export function FolderWorkshop({
     const seen = new Map<string, PlacedFolder>();
     for (const runner of macs) {
       const own = local && local.runner === runner.id ? local.folders : [];
-      for (const f of [...own, ...runnerFolders(runner)]) {
+      for (const f of own) {
+        if (!seen.has(f.id) && !dropped.has(f.id)) seen.set(f.id, { ...f, runner });
+      }
+      for (const f of added[runner.id] ?? []) {
+        if (!seen.has(f.id) && !dropped.has(f.id)) seen.set(f.id, { ...f, runner, picked: true });
+      }
+      for (const f of runnerFolders(runner)) {
         if (!seen.has(f.id) && !dropped.has(f.id)) seen.set(f.id, { ...f, runner });
       }
     }
@@ -217,13 +252,29 @@ export function FolderWorkshop({
   };
 
   const start = async () => {
-    if (!agent || !folderId || busy) return;
+    if (!agent || !folderId || !folder || busy) return;
     setBusy(true);
     setProblem(null);
     try {
-      const made = await worldApi.startDirect(agent.id, { folder_id: folderId, folder_name: folder?.name, text: text.trim() || undefined });
+      const isT3 = isT3Device(folder.runner);
+      const made = await worldApi.startDirect(
+        agent.id,
+        isT3
+          ? {
+              runner_id: folder.runner.id,
+              project_id: folder.projectId,
+              remote_path: folder.remotePath,
+              folder_name: folder.name,
+              text: text.trim() || undefined,
+            }
+          : { folder_id: folderId, folder_name: folder.name, text: text.trim() || undefined },
+      );
       saveLast({ agent: agent.id, folder: folderId });
-      await open({ sessionId: made.session_id, agentId: agent.id });
+      if (isT3) {
+        onHistory();
+      } else {
+        await open({ sessionId: made.session_id, agentId: agent.id });
+      }
     } catch (error) {
       setProblem(error instanceof Error ? error.message : "Could not start the session.");
     } finally {
@@ -245,8 +296,15 @@ export function FolderWorkshop({
   const removeFolder = async (f: PlacedFolder) => {
     setProblem(null);
     try {
-      const left = await desktopApi.removeFolder(f.id);
-      setLocal((current) => (current ? { ...current, folders: left } : current));
+      if (isT3Device(f.runner)) {
+        setAdded((current) => ({
+          ...current,
+          [f.runner.id]: (current[f.runner.id] ?? []).filter((item) => item.id !== f.id),
+        }));
+      } else {
+        const left = await desktopApi.removeFolder(f.id);
+        setLocal((current) => (current ? { ...current, folders: left } : current));
+      }
       setDropped((current) => new Set(current).add(f.id));
       if (folderId === f.id) setFolderId(null);
     } catch (error) {
@@ -298,17 +356,24 @@ export function FolderWorkshop({
               className={cn(
                 SIDEBAR,
                 "flex min-h-0 w-full flex-col overflow-hidden",
-                sidebarHidden ? "@2xl:invisible @2xl:w-0! @2xl:opacity-0" : cn("@2xl:border-r @2xl:border-w-line", sessionsPane.custom ? "@2xl:w-(--pane-w)" : "@2xl:w-72 @5xl:w-80"),
+                sidebarMoving && "transition-[width,opacity,padding,visibility] duration-300 ease-w-drawer motion-reduce:transition-none",
+                sidebarHidden ? "@2xl:invisible @2xl:w-0! @2xl:border-r-0 @2xl:opacity-0" : cn("@2xl:border-r @2xl:border-w-line", sessionsPane.custom ? "@2xl:w-(--pane-w)" : "@2xl:w-72 @5xl:w-80"),
               )}
             >
               <div className={cn(SIDEBAR_BAR, "border-w-line @max-2xl:border-b @2xl:min-w-52")}>
-                <FilterField value={filter} onChange={setFilter} placeholder="Search folders" className={cn(BAR_SEARCH, "@2xl:w-auto @2xl:flex-1")} />
+                <span className="hidden min-w-0 items-center gap-2 text-w-sm font-semibold text-w-strong @2xl:inline-flex">
+                  <span className="truncate">Recent folders</span>
+                  <span className="inline-grid h-5 min-w-5 place-items-center rounded-[0.3rem] bg-w-paper px-1.5 text-w-3xs font-semibold tabular-nums text-w-text2 ring-1 ring-inset ring-w-line">
+                    {shownRecent.length}
+                  </span>
+                </span>
+                <FilterField value={filter} onChange={setFilter} placeholder="Search folders" className={cn(BAR_SEARCH, "flex-1 @2xl:hidden")} />
                 <button type="button" onClick={() => setMode("new")} aria-label="New folder" title="New folder" className={cn(BTN_PRIMARY, "ml-auto w-8 shrink-0 px-0! touch:w-10 @lg:w-auto @lg:px-3! @2xl:hidden")}>
                   <Plus size={14} weight="bold" />
                   <span className="sr-only @lg:not-sr-only">New folder</span>
                 </button>
               </div>
-              <div className="relative min-h-0 flex-1 overflow-y-auto px-2 py-2 @2xl:min-w-52">
+              <div className="relative min-h-0 flex-1 overflow-y-auto scrollbar-gutter-stable px-2 py-2 @2xl:min-w-52">
                 <Glide hover=".folder-row" className="rounded-md bg-w-paper/70" />
                 {shownRecent.length === 0 ? (
                   <ListEmpty search className="m-1">No folders match.</ListEmpty>
@@ -355,6 +420,11 @@ export function FolderWorkshop({
               </button>
             )}
             <h2 className="min-w-0 truncate text-w-sm font-semibold text-w-strong">New folder session</h2>
+            {hasRecent && (
+              <div className="ml-auto hidden items-center gap-2 @2xl:flex">
+                <FilterField value={filter} onChange={setFilter} placeholder="Search folders" className={BAR_SEARCH} />
+              </div>
+            )}
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto">
             <Loaded ready={ready} label="Opening Folders" className="mx-auto grid w-full max-w-3xl gap-7 px-4 py-6 @lg:px-6">
@@ -448,12 +518,12 @@ export function FolderWorkshop({
                           </span>
                         </span>
                       </button>
-                      {local?.runner === f.runner.id && nativeAdd && (
+                      {((!isT3Device(f.runner) && local?.runner === f.runner.id && nativeAdd) || (isT3Device(f.runner) && f.picked)) && (
                         <button
                           type="button"
                           onClick={() => void removeFolder(f)}
-                          aria-label={`Stop sharing ${f.name}`}
-                          title="Stop sharing"
+                          aria-label={isT3Device(f.runner) ? `Remove ${f.name}` : `Stop sharing ${f.name}`}
+                          title={isT3Device(f.runner) ? "Remove folder" : "Stop sharing"}
                           className={cn(FOCUS, "absolute right-2 top-1/2 grid size-7 -translate-y-1/2 place-items-center rounded-md text-w-muted transition-colors hover:bg-w-rose hover:text-w-danger")}
                         >
                           <Trash size={14} weight="bold" />

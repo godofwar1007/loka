@@ -51,6 +51,7 @@ pub fn min_role(method: &Method, path: &str) -> Role {
         ["world", "input-tags", ..] => Role::Write,
         ["world", "readiness"] => Role::View,
         ["world", "notifications"] | ["world", "notifications", "seen"] => Role::View,
+        ["world", "runners", "t3", "pair"] => Role::Admin,
         ["world", "runners", ..] => Role::Write,
         ["world", "storage", ..] => Role::Write,
         ["world", "factory-reset"] => Role::Admin,
@@ -66,7 +67,7 @@ pub fn min_role(method: &Method, path: &str) -> Role {
         ["world", "kit", "catalog"] if get => Role::Read,
         ["world", "kit", "catalog", ..] if !get => Role::Admin,
         ["world", "agents", _] if get => Role::Read,
-        ["world", "agents", _, "messages"] | ["world", "agents", _, "needs-input"] | ["world", "agents", _, "dismiss-all-input"] | ["world", "agents", _, "asides"] | ["world", "agents", _, "quick"] => Role::Write,
+        ["world", "agents", _, "messages"] | ["world", "agents", _, "needs-input"] | ["world", "agents", _, "dismiss-all-input"] | ["world", "agents", _, "asides"] | ["world", "agents", _, "quick"] | ["world", "agents", _, "stop"] => Role::Write,
         ["world", "quick", ..] => Role::Write,
         ["world", "agents", _, "messages", _, "replies"] => Role::Write,
         ["world", "agents", _, "sessions"] | ["world", "agents", _, "runs"] | ["world", "agents", _, "kit"] => Role::Write,
@@ -265,6 +266,7 @@ mod agent_need_tests {
         assert_eq!(world_agent_need(&["skills"], false), Need::Manage);
         assert_eq!(world_agent_need(&["messages", "m", "rewind"], false), Need::Manage);
         assert_eq!(world_agent_need(&["dismiss-all-input"], false), Need::Use);
+        assert_eq!(world_agent_need(&["stop"], false), Need::Manage, "only the owner cuts an agent off");
         assert_eq!(min_role(&Method::POST, "/api/world/agents/00000000-0000-0000-0000-000000000001/dismiss-all-input"), Role::Write);
         let owner = Uuid::new_v4();
         let org = Uuid::new_v4();

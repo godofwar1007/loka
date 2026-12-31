@@ -849,6 +849,176 @@ impl RunnerTransport for HttpRunnerTransport {
     }
 }
 
+pub(crate) struct HttpBridgeApi {
+    http: HttpRunnerTransport,
+}
+
+impl HttpBridgeApi {
+    pub(crate) fn new(http: HttpRunnerTransport) -> Self {
+        Self { http }
+    }
+}
+
+impl loka_agent::t3::bridge::BridgeApi for HttpBridgeApi {
+    fn list_bridged_devices(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<loka_shared::runners::T3BridgedDevice>>> {
+        Box::pin(async move {
+            let response = self
+                .http
+                .authorized(self.http.client.get(self.http.runner_url("/t3/devices")))
+                .send()
+                .await
+                .context("list bridged T3 devices failed")?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Ok(Vec::new());
+            }
+            ensure_success(response.status(), "list bridged T3 devices")?;
+            response.json().await.context("invalid bridged T3 device list")
+        })
+    }
+
+    fn heartbeat_virtual_device(
+        &self,
+        device_id: Uuid,
+        beat: loka_shared::runners::T3VirtualHeartbeat,
+    ) -> BoxFuture<'_, Result<loka_shared::runners::RunnerView>> {
+        Box::pin(async move {
+            let url = self.http.runner_url(&format!("/t3/{device_id}/heartbeat"));
+            let response = send_json(
+                || self.http.authorized(self.http.client.post(&url)),
+                &beat,
+            )
+            .await
+            .context("T3 virtual heartbeat failed")?;
+            ensure_success(response.status(), "T3 virtual heartbeat")?;
+            response.json().await.context("invalid T3 virtual heartbeat response")
+        })
+    }
+
+    fn poll_virtual_device(
+        &self,
+        device_id: Uuid,
+        kinds: Vec<String>,
+    ) -> BoxFuture<'_, Result<RunnerPolled>> {
+        Box::pin(async move {
+            let url = self.http.runner_url(&format!("/t3/{device_id}/poll"));
+            let body = loka_shared::runners::T3VirtualPoll { kinds };
+            let response = send_json(
+                || self.http.authorized(self.http.client.post(&url)),
+                &body,
+            )
+            .await
+            .context("T3 virtual poll failed")?;
+            ensure_success(response.status(), "T3 virtual poll")?;
+            let polled: RunnerPolled = response.json().await.context("invalid T3 virtual poll response")?;
+            if polled
+                .job
+                .as_ref()
+                .is_some_and(|job| job.runner_id != device_id)
+            {
+                bail!("claimed T3 job belongs to another device");
+            }
+            Ok(polled)
+        })
+    }
+
+    fn heartbeat_lease(
+        &self,
+        lease_id: Uuid,
+        beat: Option<LeaseBeat>,
+    ) -> BoxFuture<'_, Result<Option<LeaseSteers>>> {
+        Box::pin(async move {
+            RunnerTransport::heartbeat_lease(&self.http, lease_id, beat.as_ref()).await
+        })
+    }
+
+    fn send_events(&self, lease_id: Uuid, events: Vec<RunnerEvent>) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            let status = RunnerTransport::events(&self.http, lease_id, &events).await?;
+            match status {
+                s if s.is_success() => Ok(true),
+                StatusCode::CONFLICT | StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND => Ok(false),
+                s => Err(anyhow!("T3 runner events returned {s}")),
+            }
+        })
+    }
+
+    fn send_live(
+        &self,
+        lease_id: Uuid,
+        frames: Vec<loka_shared::live_stream::LiveFrame>,
+    ) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            let status = RunnerTransport::send_live(&self.http, lease_id, &frames).await?;
+            match status {
+                s if s.is_success() => Ok(true),
+                StatusCode::CONFLICT | StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND => Ok(false),
+                s => Err(anyhow!("T3 runner live frames returned {s}")),
+            }
+        })
+    }
+
+    fn complete(
+        &self,
+        lease_id: Uuid,
+        completion: RunnerCompletion,
+    ) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            match RunnerTransport::complete(&self.http, lease_id, &completion).await? {
+                CompletionState::Accepted => Ok(true),
+                CompletionState::Stale | CompletionState::Blocked(_) => Ok(false),
+            }
+        })
+    }
+
+    fn report_runtime_request(
+        &self,
+        lease_id: Uuid,
+        report: loka_shared::runners::T3RuntimeRequestReport,
+    ) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            let url = self
+                .http
+                .runner_url(&format!("/leases/{lease_id}/runtime-request"));
+            let response = send_json(
+                || self.http.authorized(self.http.client.post(&url)),
+                &report,
+            )
+            .await
+            .context("T3 runtime request report failed")?;
+            match response.status() {
+                s if s.is_success() => Ok(true),
+                StatusCode::CONFLICT | StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND => Ok(false),
+                s => Err(anyhow!("T3 runtime request report returned {s}")),
+            }
+        })
+    }
+
+    fn clear_runtime_requests(
+        &self,
+        lease_id: Uuid,
+        clear: loka_shared::runners::T3RuntimeRequestClear,
+    ) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            let url = self
+                .http
+                .runner_url(&format!("/leases/{lease_id}/runtime-request/clear"));
+            let response = send_json(
+                || self.http.authorized(self.http.client.post(&url)),
+                &clear,
+            )
+            .await
+            .context("T3 runtime request clear failed")?;
+            match response.status() {
+                s if s.is_success() => Ok(true),
+                StatusCode::CONFLICT | StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND => Ok(false),
+                s => Err(anyhow!("T3 runtime request clear returned {s}")),
+            }
+        })
+    }
+}
+
 pub(crate) struct DirectRunnerTransport {
     store: WorldStore,
     runners: RunnerStore,

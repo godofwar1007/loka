@@ -5,7 +5,8 @@ import { TerminalWindow } from "@phosphor-icons/react";
 import { SEND_RETRY_DELAYS, notSent, sendFailure } from "@/lib/send-failure";
 import { attachesByDefault } from "@/lib/terminal-context";
 import { OFFLINE_WAIT_MS, SLOW_SEND_MS, browserOnline, waitForOnline } from "@/lib/use-online";
-import { useLiveChatDraft } from "@/lib/live-stream";
+import { useFailedReply, useLiveChatDraft } from "@/lib/live-stream";
+import { FINISHED, failureOutcome } from "@/lib/reply-outcome";
 import type { AgentProgressStore } from "@/lib/agent-chat";
 import { INPUTS_CLEARED_EVENT, type InputsClearedDetail } from "@/lib/chat-input-anchors";
 import { cn } from "@/lib/utils";
@@ -28,14 +29,14 @@ import {
 } from "../chat-kit";
 import { CollapsibleContent } from "../controls";
 import { saveDraft, useDraft } from "../drafts";
-import { InlineError } from "../error-ui";
-import { LiveThinkingBlock } from "../live-thinking";
+import { InlineError, parseStatusError } from "../error-ui";
+import { LiveThinkingBlock, OutcomeRow } from "../live-thinking";
 import { LocalPathContext } from "../local-path";
 import { buildMentionCandidates, useMentionPicker } from "../mention-picker";
 import { MessageAuthor, MessageRow } from "../message-row";
-import { openQuickChat } from "../quick-chat";
 import { QuotePreview, useQuote, type MessageQuote } from "../quote";
 import { FOCUS, PILL_INFO, PILL_NEUTRAL } from "../styles";
+import { MidReplyHint, OutcomeNote } from "../stop-reply";
 import { VoiceField } from "../voice-ui";
 import { LiveProgressLine, LiveTurnStatus, useTurnStart } from "./agent-dialog-parts";
 
@@ -64,10 +65,14 @@ export const LiveDraftRow = memo(function LiveDraftRow({
   liveText,
   progress,
 }: LiveDraftRowProps) {
-  const liveDraft = useLiveChatDraft(enabled ? agent.id : "", {
+  const running = useLiveChatDraft(enabled ? agent.id : "", {
     surface,
     persistedRunIds,
   });
+  const failed = useFailedReply(enabled && surface === "main" ? agent.id : "");
+  const liveDraft = running ?? failed;
+  const outcome = liveDraft?.failure ? failureOutcome(liveDraft.failure) : FINISHED;
+  const hint = outcome.hint ?? (agent.status === "error" && agent.status_detail ? parseStatusError(agent.status_detail).detail : null);
   const draftStart = liveDraft ? Date.parse(liveDraft.startedAt) : NaN;
   const since = useTurnStart(agent.id, progress, Number.isFinite(draftStart) ? draftStart : null);
   if (!enabled || !liveDraft) return null;
@@ -92,15 +97,17 @@ export const LiveDraftRow = memo(function LiveDraftRow({
         }
         header={<MessageAuthor name={agent.name} createdAt={liveDraft.startedAt} />}
       >
-        {liveDraft.thinking && <LiveThinkingBlock block={liveDraft.thinking} answerStarted={Boolean(liveDraft.text)} since={since} />}
-        {surface === "main" && liveDraft.thinking?.done && !liveDraft.text && <LiveProgressLine agentId={agent.id} progress={progress} />}
+        {liveDraft.thinking && <LiveThinkingBlock block={liveDraft.thinking} answerStarted={Boolean(liveDraft.text)} since={since} outcome={outcome} hint={hint} />}
+        {liveDraft.failure && !liveDraft.thinking && !liveDraft.text && <OutcomeRow outcome={outcome} hint={hint} seed={liveDraft.runId} />}
+        {surface === "main" && liveDraft.thinking?.done && !liveDraft.text && !liveDraft.failure && <LiveProgressLine agentId={agent.id} progress={progress} />}
         {liveDraft.text ? (
           <LocalPathContext.Provider value={localPathAgent}>
             <RichText text={liveDraft.text} handles={handles} onOpenAgent={onOpenAgent} className="text-w-text" />
           </LocalPathContext.Provider>
-        ) : !liveDraft.thinking ? (
+        ) : !liveDraft.thinking && !liveDraft.failure ? (
           <LiveTurnStatus agentId={agent.id} progress={progress} fallback={liveText ?? "Thinking"} since={since} />
         ) : null}
+        {liveDraft.failure && liveDraft.text && <OutcomeNote outcome={outcome} hint={hint} className="mt-1" />}
       </MessageRow>
     </Fragment>
   );
@@ -135,6 +142,10 @@ export interface AgentComposerProps {
   attach?: { on: string; off: string; read: () => MessageQuote | null };
   injected: { text: string; nonce: number; agentId: string } | null;
   busy: boolean;
+  replying: boolean;
+  hasQueued: boolean;
+  stopping: boolean;
+  onStop: () => Promise<void>;
   error: string | null;
   retryable: boolean;
   turnOptions: TurnOptions;
@@ -168,6 +179,10 @@ export const AgentComposer = memo(function AgentComposer({
   attach,
   injected,
   busy,
+  replying,
+  hasQueued,
+  stopping,
+  onStop,
   error,
   retryable,
   turnOptions,
@@ -389,6 +404,11 @@ export const AgentComposer = memo(function AgentComposer({
     [send],
   );
 
+  const empty = !input.trim() && !(tab === "talk" && files.pending.length);
+  const stopAndSend = async () => {
+    await onStop();
+    await send();
+  };
   const composerBoxRef = useRef<HTMLDivElement>(null);
   const composerFocus = useComposerFocus(composerBoxRef);
 
@@ -424,6 +444,11 @@ export const AgentComposer = memo(function AgentComposer({
                 {tab === "talk" && <TurnControls compact={compact} agent={agent} options={turnOptions} onChange={onTurnChange} onAgentUpdated={accessManage ? onAgentUpdated : undefined} />}
                 {tab === "aside" && <AsideControls agent={agent} choice={asideChoice.choice} onChange={asideChoice.update} />}
               </CollapsibleContent>
+              <MidReplyHint
+                open={replying && !stopping && !busy && !empty}
+                busy={files.uploading}
+                onStopAndSend={hasQueued ? undefined : () => void stopAndSend()}
+              />
             </div>
             {quote && (tab === "talk" || tab === "aside") && <QuotePreview quote={quote} onClear={() => setQuote(null)} />}
             {attach && !quote && tab === "talk" && (
@@ -442,29 +467,22 @@ export const AgentComposer = memo(function AgentComposer({
             )}
             {tab === "talk" && <PendingStrip pending={files.pending} onRemove={files.remove} onRetry={files.retry} notice={files.notice} />}
             {tab === "talk" && <DropHint show={files.dragging} />}
-            {tab === "talk" && ownsAgent && agent.status === "thinking" && input.trim().length > 0 && (
-              <p className="mx-3 mt-2 text-w-xs text-w-text2">
-                {agent.name} is mid-reply, so this waits for the next turn.{" "}
-                <button
-                  type="button"
-                  onClick={() => {
-                    saveDraft(`quick:new:${agent.id}`, input);
-                    setInput("");
-                    openQuickChat({ agentId: agent.id });
-                  }}
-                  className="font-semibold text-w-text underline decoration-w-text/30 underline-offset-4 hover:decoration-w-text"
-                >
-                  Ask in a quick chat
-                </button>{" "}
-                for an answer now.
-              </p>
-            )}
             <form onSubmit={(e) => void send(e)} className="flex">
               <VoiceField
                 composer
                 tools={{
                   start: tab === "talk" ? <AttachButton onFiles={files.add} /> : undefined,
-                  end: <SendButton label={tab === "aside" ? "Ask" : "Send"} busy={busy} disabled={busy || files.uploading || (!input.trim() && !(tab === "talk" && files.ready.length))} />,
+                  end: (
+                    <SendButton
+                      label={tab === "aside" ? "Ask" : "Send"}
+                      busy={busy}
+                      disabled={busy || files.uploading || (!input.trim() && !(tab === "talk" && files.ready.length))}
+                      empty={empty}
+                      replying={replying}
+                      stopping={stopping}
+                      onStop={tab === "talk" && ownsAgent ? () => void onStop() : undefined}
+                    />
+                  ),
                 }}
                 mention={picker}
                 value={input}
@@ -473,6 +491,7 @@ export const AgentComposer = memo(function AgentComposer({
                   if (!v) setDictated(false);
                 }}
                 onDictated={() => setDictated(true)}
+                onEscape={replying && !stopping ? () => void onStop() : undefined}
                 placeholder={tab === "aside" ? `Ask ${agent.name} on the side` : answerTo ? "Or type your own answer" : `Message ${agent.name}`}
                 ariaLabel={tab === "aside" ? "Aside question" : "Message"}
                 inputRef={composerRef}

@@ -3,7 +3,7 @@ export const TEXT_SCALE_EVENT = "world:text-scale";
 
 const STEPS = [0.75, 0.8125, 0.875, 0.9375, 1, 1.0625, 1.125, 1.25, 1.375, 1.5];
 
-export const TEXT_SCALE_SCRIPT = `(function(){try{if(location.pathname.indexOf("/world")!==0)return;var v=parseFloat(localStorage.getItem("${TEXT_SCALE_KEY}")||"");if(v>=${STEPS[0]}&&v<=${STEPS[STEPS.length - 1]})document.documentElement.style.setProperty("--w-text-scale",String(v))}catch(e){}})();`;
+export const TEXT_SCALE_SCRIPT = `(function(){try{var p=location.pathname;if(p!=="/app"&&p.indexOf("/app/")!==0)return;var v=parseFloat(localStorage.getItem("${TEXT_SCALE_KEY}")||"");if(v>=${STEPS[0]}&&v<=${STEPS[STEPS.length - 1]})document.documentElement.style.setProperty("--w-text-scale",String(v))}catch(e){}})();`;
 
 export function textScale(): number {
   const v = parseFloat(document.documentElement.style.getPropertyValue("--w-text-scale"));

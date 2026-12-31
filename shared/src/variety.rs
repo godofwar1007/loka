@@ -100,10 +100,10 @@ pub fn pick(role: Role, slot: usize, pins: &Pins, base: &Pick, available: &[CliM
 impl WorldStore {
     pub async fn rule_model_pin(&self, owner: Option<Uuid>, org: Option<Uuid>) -> Result<Option<ReviewerChoice>> {
         let Some(owner) = owner else { return Ok(None) };
+        let org = org.unwrap_or(crate::orgs::DEFAULT_ORG);
         let pin = sqlx::query_scalar::<_, Value>(
             "SELECT model FROM world_rules
-             WHERE user_id = $1 AND enabled AND model IS NOT NULL
-               AND (org_id IS NULL OR $2::uuid IS NULL OR org_id = $2)
+             WHERE user_id = $1 AND org_id = $2 AND enabled AND model IS NOT NULL
              ORDER BY position, created_at LIMIT 1",
         )
         .bind(owner)
@@ -113,16 +113,17 @@ impl WorldStore {
         Ok(pin.as_ref().and_then(ReviewerChoice::from_value))
     }
 
-    pub async fn set_rule_model(&self, id: Uuid, user_id: Uuid, global_org: Option<Uuid>, model: Option<&ReviewerChoice>) -> Result<Option<crate::world::WorldRule>> {
-        self.materialize_default(id, user_id).await?;
+    pub async fn set_rule_model(&self, id: Uuid, user_id: Uuid, org: Uuid, admin: bool, model: Option<&ReviewerChoice>) -> Result<Option<crate::world::WorldRule>> {
+        self.materialize_default(id, user_id, org).await?;
         Ok(sqlx::query_as::<_, crate::world::WorldRule>(
-            "UPDATE world_rules SET model = $4, updated_at = NOW()
-             WHERE id = $1 AND scope <> 'allow' AND (user_id = $2 OR (user_id IS NULL AND org_id = $3))
+            "UPDATE world_rules SET model = $5, updated_at = NOW()
+             WHERE id = $1 AND scope <> 'allow' AND org_id = $3 AND (user_id = $2 OR ($4 AND user_id IS NULL))
              RETURNING *",
         )
         .bind(id)
         .bind(user_id)
-        .bind(global_org)
+        .bind(org)
+        .bind(admin)
         .bind(model.map(ReviewerChoice::to_value))
         .fetch_optional(self.pool())
         .await?)
@@ -349,15 +350,15 @@ mod db_tests {
         let clis = store.signed_in_clis(Some(owner), Some(mac), &only_codex).await.unwrap();
         assert!(clis.iter().all(|c| c.cli != "cursor"), "signed out CLIs are never picked");
         assert!(clis.iter().all(|c| c.cli != "omp"), "CLIs on another device are never picked");
-        let rule: Uuid = sqlx::query_scalar("INSERT INTO world_rules (user_id, scope, body) VALUES ($1, 'work', 'Use sonnet for side work') RETURNING id").bind(owner).fetch_one(&pool).await.unwrap();
+        let rule: Uuid = sqlx::query_scalar("INSERT INTO world_rules (user_id, org_id, scope, body) VALUES ($1, $2, 'work', 'Use sonnet for side work') RETURNING id").bind(owner).bind(crate::orgs::DEFAULT_ORG).fetch_one(&pool).await.unwrap();
         let pin = rule_model(&json!({ "cli": "claude", "model": "sonnet" })).unwrap();
-        store.set_rule_model(rule, owner, None, pin.as_ref()).await.unwrap().unwrap();
+        store.set_rule_model(rule, owner, crate::orgs::DEFAULT_ORG, false, pin.as_ref()).await.unwrap().unwrap();
         assert_eq!(store.reviewer_for(&profile, &session).await.unwrap(), ("claude".to_string(), "sonnet".to_string()), "a rule pinning a model wins over the mix");
         sqlx::query("UPDATE agent_profiles SET reviewer = $2 WHERE id = $1").bind(agent).bind(json!({ "cli": "codex", "model": "gpt-5.5-mini" })).execute(&pool).await.unwrap();
         let profile = store.get_agent(agent).await.unwrap().unwrap();
         assert_eq!(store.reviewer_for(&profile, &session).await.unwrap(), ("codex".to_string(), "gpt-5.5-mini".to_string()), "the agent's own reviewer choice wins over the rule");
-        let allow: Uuid = sqlx::query_scalar("INSERT INTO world_rules (user_id, scope, body) VALUES ($1, 'allow', 'merge') RETURNING id").bind(owner).fetch_one(&pool).await.unwrap();
-        assert!(store.set_rule_model(allow, owner, None, pin.as_ref()).await.unwrap().is_none(), "approved actions never pin a model");
+        let allow: Uuid = sqlx::query_scalar("INSERT INTO world_rules (user_id, org_id, scope, body) VALUES ($1, $2, 'allow', 'merge') RETURNING id").bind(owner).bind(crate::orgs::DEFAULT_ORG).fetch_one(&pool).await.unwrap();
+        assert!(store.set_rule_model(allow, owner, crate::orgs::DEFAULT_ORG, false, pin.as_ref()).await.unwrap().is_none(), "approved actions never pin a model");
     }
 }
 
@@ -418,8 +419,8 @@ mod preview_tests {
         assert_eq!(labels(store.crew_preview(&on_asleep).await.unwrap()), vec!["claude opus"; 4], "an offline device gives the base picks, not an error");
         let homeless = agent(None).await;
         assert_eq!(labels(store.crew_preview(&homeless).await.unwrap()), vec!["claude opus"; 4], "no device gives the base picks");
-        let rule: Uuid = sqlx::query_scalar("INSERT INTO world_rules (user_id, scope, body) VALUES ($1, 'all', 'One model') RETURNING id").bind(owner).fetch_one(&pool).await.unwrap();
-        store.set_rule_model(rule, owner, None, rule_model(&json!({ "cli": "codex", "model": "gpt-5.5-mini" })).unwrap().as_ref()).await.unwrap().unwrap();
+        let rule: Uuid = sqlx::query_scalar("INSERT INTO world_rules (user_id, org_id, scope, body) VALUES ($1, $2, 'all', 'One model') RETURNING id").bind(owner).bind(crate::orgs::DEFAULT_ORG).fetch_one(&pool).await.unwrap();
+        store.set_rule_model(rule, owner, crate::orgs::DEFAULT_ORG, false, rule_model(&json!({ "cli": "codex", "model": "gpt-5.5-mini" })).unwrap().as_ref()).await.unwrap().unwrap();
         assert_eq!(labels(store.crew_preview(&on_mixed).await.unwrap()), vec!["codex gpt-5.5-mini"; 4], "a rule pinning a model wins");
     }
 }

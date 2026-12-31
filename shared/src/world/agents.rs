@@ -40,10 +40,14 @@ pub(super) fn event_type_patterns(types: &[String]) -> Vec<String> {
 
 impl WorldStore {
     pub async fn create_agent(&self, new: NewAgent<'_>) -> Result<WorldAgent> {
+        let revoked_powers = match new.revoked_powers {
+            Some(list) => crate::powers::normalize(&list),
+            None => crate::powers::default_revoked(),
+        };
         let sql = format!(
             "INSERT INTO agent_profiles
-               (slug, name, avatar_emoji, cli, model, persona, role, look, gear, visibility, owner_user_id, org_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+               (slug, name, avatar_emoji, cli, model, persona, role, look, gear, visibility, owner_user_id, org_id, revoked_powers)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              RETURNING {AGENT_COLUMNS}"
         );
         let mut agent = sqlx::query_as::<_, WorldAgent>(&sql)
@@ -59,6 +63,7 @@ impl WorldStore {
             .bind(new.visibility)
             .bind(new.owner_user_id)
             .bind(new.org_id)
+            .bind(&revoked_powers)
             .fetch_one(&self.pool)
             .await?;
         match crate::runners::RunnerStore::new(self.pool.clone()).assign_default_runner(agent.id).await {
@@ -282,6 +287,16 @@ impl WorldStore {
                (SELECT u.main_agent_id FROM users u WHERE u.id = $1 AND world_active_org($1) IS NULL))"
         );
         Ok(sqlx::query_as::<_, WorldAgent>(&sql).bind(owner).fetch_optional(&self.pool).await?)
+    }
+
+    pub async fn main_agent_for_in_org(&self, owner: Uuid, org: Uuid) -> Result<Option<WorldAgent>> {
+        let sql = format!(
+            "SELECT {AGENT_COLUMNS} FROM agent_profiles
+             WHERE org_id = $2 AND id = COALESCE(
+               (SELECT m.main_agent_id FROM org_members m WHERE m.user_id = $1 AND m.org_id = $2),
+               (SELECT u.main_agent_id FROM users u WHERE u.id = $1))"
+        );
+        Ok(sqlx::query_as::<_, WorldAgent>(&sql).bind(owner).bind(org).fetch_optional(&self.pool).await?)
     }
 
     pub async fn set_main_agent(&self, owner: Uuid, agent_id: Uuid) -> Result<()> {

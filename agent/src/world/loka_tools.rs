@@ -254,13 +254,15 @@ Attempts:");
             Ok(out)
         }
         "progress_of" => {
-            let p = store.progress(owner).await?;
+            let org = caller.org_id.ok_or_else(|| anyhow!("agent has no organization"))?;
+            let p = store.progress(owner, org).await?;
             let unlocks: Vec<String> = p.unlocks.as_array().map(|a| a.iter().filter_map(|u| u.get("name").and_then(Value::as_str).map(String::from)).collect()).unwrap_or_default();
             let recent: Vec<String> = sqlx::query_as::<_, (String, String, Option<i32>)>(
                 "SELECT i.name, a.status, a.score FROM challenge_attempts a JOIN world_items i ON i.id = a.challenge_id
-                 WHERE a.user_id = $1 ORDER BY a.created_at DESC LIMIT 8",
+                 WHERE a.user_id = $1 AND a.org_id = $2 ORDER BY a.created_at DESC LIMIT 8",
             )
             .bind(owner)
+            .bind(org)
             .fetch_all(store.pool())
             .await?
             .into_iter()

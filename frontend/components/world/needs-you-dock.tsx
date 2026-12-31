@@ -11,7 +11,8 @@ import type { InputTag } from "@/lib/world";
 import { CollapsibleContent } from "./controls";
 import { ChoiceRow } from "./choice-row";
 import { isMac } from "./keycap";
-import { COUNT_SPRING, EASE_SMOOTH, STEP_ENTER, STEP_EXIT, STEP_FADE, STEP_HEIGHT, STEP_SHIFT } from "./motion";
+import { EASE_SMOOTH, STEP_ENTER, STEP_EXIT, STEP_FADE, STEP_HEIGHT, STEP_SHIFT } from "./motion";
+import { RollingNumber } from "./rolling-number";
 import { useShortcutBindings } from "./shortcuts";
 import { BTN_PRIMARY_SM, BTN_SECONDARY_SM, FOCUS } from "./styles";
 
@@ -121,29 +122,6 @@ function StepSwap({ activeKey, dir, children }: { activeKey: string; dir: Dir; c
         </AnimatePresence>
       </div>
     </div>
-  );
-}
-
-function RollingNumber({ value }: { value: number }) {
-  const reduced = useReducedMotion();
-  const prev = useRef(value);
-  const dir: Dir = value >= prev.current ? 1 : -1;
-  useEffect(() => {
-    prev.current = value;
-  }, [value]);
-  const variants: Variants = {
-    enter: (d: Dir) => (reduced ? { opacity: 0 } : { opacity: 0, y: `${d * 0.6}em` }),
-    center: { opacity: 1, y: 0, transition: COUNT_SPRING },
-    exit: (d: Dir) => (reduced ? { opacity: 0 } : { opacity: 0, y: `${-d * 0.6}em`, transition: COUNT_SPRING }),
-  };
-  return (
-    <span className="relative inline-grid overflow-hidden align-bottom tabular-nums">
-      <AnimatePresence initial={false} custom={dir} mode="popLayout">
-        <motion.span key={value} custom={dir} variants={variants} initial="enter" animate="center" exit="exit" className="[grid-area:1/1]">
-          {value}
-        </motion.span>
-      </AnimatePresence>
-    </span>
   );
 }
 
@@ -308,8 +286,8 @@ export function NeedsYouDock({
             <span className="inline-flex shrink-0 items-baseline gap-1.5 text-w-2xs font-semibold">
               <span className={tone.text}>{tag ? tag.label : "Needs you"}</span>
               {many && (
-                <span className="font-mono font-medium text-w-muted">
-                  <RollingNumber value={index + 1} /> of {items.length}
+                <span className="font-medium tabular-nums text-w-muted">
+                  <RollingNumber value={String(index + 1)} /> of {items.length}
                 </span>
               )}
             </span>
@@ -414,7 +392,7 @@ export function NeedsYouDock({
                             FOCUS,
                           )}
                         >
-                          <span className="w-4 shrink-0 text-right font-mono text-w-2xs text-w-faint tabular-nums">{i + 1}</span>
+                          <span className="w-4 shrink-0 text-right text-w-2xs text-w-faint tabular-nums">{i + 1}</span>
                           {itemTag && itemTone && <span className={cn("shrink-0 text-w-2xs font-semibold", itemTone.text)}>{itemTag.label}</span>}
                           <span className="min-w-0 flex-1 truncate text-w-xs font-medium text-w-strong">{item.label}</span>
                           {staged[item.id] && (
@@ -482,7 +460,7 @@ export function NeedsYouDock({
                     <span className="min-w-0 flex-1 truncate text-w-2xs text-w-muted">
                       {active.ask && !active.review && (
                         <span className="hidden items-center gap-1.5 @md/needs:inline-flex">
-                          <ArrowDown size={11} weight="bold" className="shrink-0" />
+                          <ArrowDown size={12} weight="bold" className="shrink-0" />
                           {active.choices.length ? "Or type your own answer below" : "Type your answer below"}
                         </span>
                       )}
@@ -556,7 +534,7 @@ function ListFooter({
     <div className="flex flex-wrap items-center gap-1 border-t border-w-line/60 px-1.5 py-1">
       {stale.length > 0 && stale.length < items.length && (
         <button type="button" onClick={() => onDismissOlder(stale.map((item) => item.id))} className={LINK_BTN}>
-          <ClockCounterClockwise size={11} weight="bold" />
+          <ClockCounterClockwise size={12} weight="bold" />
           Clear older than a week ({stale.length})
         </button>
       )}
@@ -568,12 +546,12 @@ function ListFooter({
         }}
         className={LINK_BTN}
       >
-        <X size={11} weight="bold" />
+        <X size={12} weight="bold" />
         Dismiss all
       </button>
       <span className="min-w-0 flex-1" />
       <button type="button" onClick={onManageTags} className={LINK_BTN}>
-        <SlidersHorizontal size={11} weight="bold" />
+        <SlidersHorizontal size={12} weight="bold" />
         Manage tags
       </button>
     </div>

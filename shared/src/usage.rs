@@ -79,7 +79,7 @@ pub struct UsageReport {
     pub scaffold_ab: Vec<crate::ledgers::ScaffoldComparisonRow>,
 }
 impl WorldStore {
-    pub async fn usage_report(&self, owner: Uuid, agent: Option<Uuid>, days: i32) -> Result<UsageReport> {
+    pub async fn usage_report(&self, owner: Uuid, org: Uuid, agent: Option<Uuid>, days: i32) -> Result<UsageReport> {
         let days = days.clamp(1, MAX_DAYS);
         let rows = sqlx::query_as::<_, UsageRow>(
             "SELECT a.id AS agent_id, a.name AS agent, a.cli AS agent_cli, a.model AS agent_model,
@@ -101,12 +101,14 @@ impl WorldStore {
              JOIN agent_sessions s ON s.id = r.session_id
              JOIN agent_profiles a ON a.id = r.agent_id
              WHERE a.owner_user_id = $1
-               AND ($2::uuid IS NULL OR a.id = $2)
-               AND r.created_at >= NOW() - make_interval(days => $3)
+               AND a.org_id = $2
+               AND ($3::uuid IS NULL OR a.id = $3)
+               AND r.created_at >= NOW() - make_interval(days => $4)
              GROUP BY a.id, a.name, a.cli, a.model, s.backend, s.model, 7
              ORDER BY cost_usd DESC, runs DESC",
         )
         .bind(owner)
+        .bind(org)
         .bind(agent)
         .bind(days)
         .fetch_all(self.pool())
@@ -122,13 +124,15 @@ impl WorldStore {
              JOIN agent_tasks t ON t.id = r.task_id
              JOIN agent_profiles a ON a.id = r.agent_id
              WHERE a.owner_user_id = $1
-               AND ($2::uuid IS NULL OR a.id = $2)
-               AND r.created_at >= NOW() - make_interval(days => $3)
+               AND a.org_id = $2
+               AND ($3::uuid IS NULL OR a.id = $3)
+               AND r.created_at >= NOW() - make_interval(days => $4)
              GROUP BY t.id, t.title, t.status, a.name, t.time_limit_secs
              ORDER BY cost_usd DESC
              LIMIT 10",
         )
         .bind(owner)
+        .bind(org)
         .bind(agent)
         .bind(days)
         .fetch_all(self.pool())
@@ -138,19 +142,21 @@ impl WorldStore {
              FROM session_runs r
              JOIN agent_profiles a ON a.id = r.agent_id
              WHERE a.owner_user_id = $1
-               AND ($2::uuid IS NULL OR a.id = $2)
-               AND r.created_at >= NOW() - make_interval(days => $3)
+               AND a.org_id = $2
+               AND ($3::uuid IS NULL OR a.id = $3)
+               AND r.created_at >= NOW() - make_interval(days => $4)
                AND r.status IN ('failed', 'timed_out')
              ORDER BY r.created_at DESC
-             LIMIT $4",
+             LIMIT $5",
         )
         .bind(owner)
+        .bind(org)
         .bind(agent)
         .bind(days)
         .bind(FAILURE_SAMPLES)
         .fetch_all(self.pool())
         .await?;
-        let ledgers = self.ledger_summary(owner, agent, days).await?;
+        let ledgers = self.ledger_summary(owner, org, agent, days).await?;
         Ok(UsageReport { days, rows, quests, failures: group_failures(samples), prefix: ledgers.prefix, wakes: ledgers.wakes, scaffold_ab: ledgers.scaffold_ab })
     }
 }

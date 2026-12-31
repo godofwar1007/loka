@@ -213,10 +213,11 @@ impl RunnerStore {
                JOIN agent_profiles a ON a.id = s.agent_id
                JOIN world_runners w ON w.id = s.runner_id
                JOIN users u ON u.id = w.owner_user_id
-               WHERE s.status = 'queued' AND s.runner_id = $1
-                 AND a.owner_user_id = w.owner_user_id AND s.owner_user_id = w.owner_user_id
-                 AND w.status IN ('online', 'offline') AND u.world_role IN ('write', 'admin')
-               ORDER BY s.created_at LIMIT 1 FOR UPDATE OF s SKIP LOCKED
+              WHERE s.status = 'queued' AND s.runner_id = $1
+                AND a.owner_user_id = w.owner_user_id AND s.owner_user_id = w.owner_user_id
+                AND (w.org_id IS NULL OR w.org_id = a.org_id)
+                AND w.status IN ('online', 'offline') AND u.world_role IN ('write', 'admin')
+                ORDER BY s.created_at LIMIT 1 FOR UPDATE OF s SKIP LOCKED
              ),
              claimed AS (
                UPDATE shell_runs s SET status = 'running', started_at = NOW(), heartbeat_at = NOW()

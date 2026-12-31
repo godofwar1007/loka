@@ -170,7 +170,7 @@ pub async fn start(
         if let Some(env_name) = connector.api_key_env {
             state
                 .world
-                .environment_value(viewer.user, env_name)
+                .environment_value(viewer.user, org, env_name)
                 .await
                 .ok()
                 .flatten()
@@ -223,7 +223,7 @@ pub async fn oauth_callback(
     Query(query): Query<OAuthCallbackQuery>,
 ) -> Response {
     let fallback_redirect = |err_msg: &str| {
-        Redirect::to(&append_query("/world", "connect_error", err_msg)).into_response()
+        Redirect::to(&append_query("/app", "connect_error", err_msg)).into_response()
     };
     if let Some(error) = query.error.as_deref().filter(|e| !e.is_empty()) {
         return fallback_redirect(error);
@@ -462,7 +462,7 @@ mod tests {
 
     #[test]
     fn appends_query_params_cleanly() {
-        assert_eq!(append_query("/world", "connected", "gmail"), "/world?connected=gmail");
-        assert_eq!(append_query("/world?tab=1", "connected", "google_calendar"), "/world?tab=1&connected=google_calendar");
+        assert_eq!(append_query("/app", "connected", "gmail"), "/app?connected=gmail");
+        assert_eq!(append_query("/app?tab=1", "connected", "google_calendar"), "/app?tab=1&connected=google_calendar");
     }
 }

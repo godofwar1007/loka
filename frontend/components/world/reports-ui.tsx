@@ -74,7 +74,7 @@ import { openAcademy } from "@/lib/loka";
 import { PRACTICE_THIS_HINT, usePracticeThis } from "./practice-this";
 import { fixedRefresh, type FixedRefresh } from "@/lib/fixed-refresh";
 import { confirmAction } from "./confirm-dialog";
-import { ListSkeleton, PageSkeleton, WorkspaceSkeleton } from "./skeleton";
+import { ListSkeleton, PageSkeleton, StateReveal, WorkspaceSkeleton } from "./skeleton";
 
 const ReportCanvas = dynamic(() => import("./report-canvas"), {
   ssr: false,
@@ -2472,7 +2472,7 @@ export function ReportsPanel({
       <div key={collection} className="flex min-h-0 flex-1 animate-w-fade motion-reduce:animate-none">
         {workspaceMode && workspace && !workspaceList && (
           <div className="relative hidden min-h-0 shrink-0 @3xl:flex">
-            <aside style={channelsPane.style} aria-label="This workspace" aria-hidden={roomHidden || undefined} className={cn("flex min-h-0 shrink-0 flex-col overflow-hidden border-r border-w-line *:min-w-[16rem]", roomMoving && "transition-opacity duration-150 ease-w-out motion-reduce:transition-none", SIDEBAR, roomHidden ? "invisible w-0! border-r-0 opacity-0" : channelsPane.custom ? "w-(--pane-w)" : "w-[18rem] 2xl:w-[20rem]")}>
+            <aside style={channelsPane.style} aria-label="This workspace" aria-hidden={roomHidden || undefined} className={cn("flex min-h-0 shrink-0 flex-col overflow-hidden border-r border-w-line *:min-w-[16rem]", roomMoving && "transition-[width,opacity,padding,visibility] duration-300 ease-w-drawer motion-reduce:transition-none", SIDEBAR, roomHidden ? "invisible w-0! border-r-0 opacity-0" : channelsPane.custom ? "w-(--pane-w)" : "w-[18rem] 2xl:w-[20rem]")}>
               {workspace.summary}
             </aside>
             {!roomHidden && <PaneResizer pane={channelsPane} edge="right" label="Resize the side" onCollapse={toggleRoom} />}
@@ -2498,7 +2498,7 @@ export function ReportsPanel({
           style={libraryPane.style}
           className={cn(
             "flex min-h-0 w-full flex-1 flex-col overflow-hidden border-w-line @2xl:flex-initial @2xl:shrink-0",
-            libraryMoving && "transition-opacity duration-150 ease-w-out motion-reduce:transition-none",
+            libraryMoving && "transition-[width,opacity,padding,visibility] duration-300 ease-w-drawer motion-reduce:transition-none",
             libraryShut && !workspaceMode ? "@2xl:invisible @2xl:w-0! @2xl:border-r-0 @2xl:opacity-0" : cn("@2xl:border-r", libraryPane.custom ? "@2xl:w-(--pane-w)" : "@2xl:w-72 @5xl:w-80"),
             SIDEBAR,
           )}
@@ -2510,19 +2510,34 @@ export function ReportsPanel({
             )}
           >
             {!(libraryEmpty || firstLoadFailed) && (
-              <FilterField
-                value={query}
-                onChange={(value) => {
-                  setQuery(value);
-                  setSearchError(false);
-                  setSearching(Boolean(value.trim()));
-                }}
-                placeholder={collection === "workspaces" ? "Search workspaces" : "Search pages"}
-                className={cn(BAR_SEARCH, "@2xl:w-auto @2xl:flex-1")}
-                findTarget={!readerOpen}
-                onEnter={() => shown[0] && requestSelection({ id: shown[0].id })}
-                onArrowDown={() => listRef.current?.querySelector<HTMLButtonElement>("button[data-report]")?.focus()}
-              />
+              <>
+                {!pane && !canvasChrome && !pageChrome && !(workspaceMode && workspace && report) && (
+                  <span className="hidden min-w-0 items-center gap-2 text-w-sm font-semibold text-w-strong group-data-tabs/app:@2xl:inline-flex">
+                    <span className="truncate">{collection === "workspaces" ? "Workspaces" : "Pages"}</span>
+                    <span className="inline-grid h-5 min-w-5 place-items-center rounded-[0.3rem] bg-w-paper px-1.5 text-w-3xs font-semibold tabular-nums text-w-text2 ring-1 ring-inset ring-w-line">
+                      {shown.length}
+                    </span>
+                  </span>
+                )}
+                <FilterField
+                  value={query}
+                  onChange={(value) => {
+                    setQuery(value);
+                    setSearchError(false);
+                    setSearching(Boolean(value.trim()));
+                  }}
+                  placeholder={collection === "workspaces" ? "Search workspaces" : "Search pages"}
+                  className={cn(
+                    BAR_SEARCH,
+                    !pane && !canvasChrome && !pageChrome && !(workspaceMode && workspace && report)
+                      ? "flex-1 group-data-tabs/app:@2xl:hidden"
+                      : "@2xl:w-auto @2xl:flex-1",
+                  )}
+                  findTarget={!readerOpen}
+                  onEnter={() => shown[0] && requestSelection({ id: shown[0].id })}
+                  onArrowDown={() => listRef.current?.querySelector<HTMLButtonElement>("button[data-report]")?.focus()}
+                />
+              </>
             )}
             {!pane && !canvasChrome && !pageChrome && (
               <div className="ml-auto hidden shrink-0 items-center gap-2 group-data-tabs/app:flex @2xl:hidden!">
@@ -2531,7 +2546,7 @@ export function ReportsPanel({
               </div>
             )}
           </div>
-          <div className={cn("min-h-0 flex-1 overflow-y-auto px-3 pb-4 pt-1 @2xl:min-w-[16rem]", NAV_GLIDE)}>
+          <div className={cn("min-h-0 flex-1 overflow-y-auto scrollbar-gutter-stable px-3 pb-4 pt-1 @2xl:min-w-[16rem]", NAV_GLIDE)}>
             <Glide hover=".nav-off" className={NAV_PILL} />
             {libraryEmpty ? (
               <p className="px-2.5 py-2 text-w-sm leading-relaxed text-w-muted">{collection === "workspaces" ? "Workspaces you or your agents make show up here." : "Reports you or your agents write show up here."}</p>
@@ -2566,8 +2581,23 @@ export function ReportsPanel({
               ) : (
                 <>
                   {readerOpen && backButton}
-                  <div className="ml-auto flex items-center gap-2">
+                  <div className="ml-auto flex min-w-0 flex-1 items-center justify-end gap-2">
                     <ScopeToggle view="pages" others={othersCount} labelClassName="sr-only @2xl/reader:not-sr-only" />
+                    {!(libraryEmpty || firstLoadFailed) && (
+                      <FilterField
+                        value={query}
+                        onChange={(value) => {
+                          setQuery(value);
+                          setSearchError(false);
+                          setSearching(Boolean(value.trim()));
+                        }}
+                        placeholder={collection === "workspaces" ? "Search workspaces" : "Search pages"}
+                        className={cn(BAR_SEARCH, "hidden @2xl:flex")}
+                        findTarget={!readerOpen}
+                        onEnter={() => shown[0] && requestSelection({ id: shown[0].id })}
+                        onArrowDown={() => listRef.current?.querySelector<HTMLButtonElement>("button[data-report]")?.focus()}
+                      />
+                    )}
                     {createAction}
                   </div>
                 </>
@@ -2576,6 +2606,34 @@ export function ReportsPanel({
           )}
           {pageBar}
           <div ref={readerRef} data-report-reader className={cn("min-h-0 flex-1", report?.kind === "canvas" && mode === "read" ? "overflow-hidden" : "overflow-y-auto")}>
+          <StateReveal
+            stateKey={
+              mode === "edit"
+                ? "edit"
+                : lessonRedirect
+                  ? "redirect"
+                  : detail && report?.practice && mode !== "history"
+                    ? "practice"
+                    : detail && report?.kind === "canvas" && mode !== "history"
+                      ? "canvas"
+                      : reader
+                        ? "reader"
+                        : !selected && query.trim()
+                          ? "search"
+                          : !selected && all === null && !listError && lastLibraryEmpty[collection] !== true
+                            ? "loading:library"
+                            : !selected && all === null && listError
+                              ? "error:library"
+                              : missing
+                                ? "missing"
+                                : selected && panelFailure?.kind !== "detail"
+                                  ? "loading:detail"
+                                  : selected
+                                    ? "detail-failed"
+                                    : "empty"
+            }
+            className="h-full"
+          >
           {mode === "edit" ? (
             editor
           ) : lessonRedirect ? (
@@ -2711,6 +2769,7 @@ export function ReportsPanel({
               </div>
             </EmptyStage>
           )}
+          </StateReveal>
         </div>
         </div>
       </div>

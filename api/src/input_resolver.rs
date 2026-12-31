@@ -249,6 +249,7 @@ fn provider_env_name(provider: &str) -> Option<&'static str> {
 async fn pick_model(
     store: &WorldStore,
     key_owner: Uuid,
+    org: Uuid,
     spec: &ModelSpec,
     override_key: Option<&str>,
 ) -> Option<ResolvedModel> {
@@ -259,7 +260,7 @@ async fn pick_model(
                 Some(k) if !k.trim().is_empty() => k.trim().to_string(),
                 _ => {
                     let env_name = provider_env_name(provider)?;
-                    store.provider_key(key_owner, env_name).await.ok().flatten()?
+                    store.provider_key(key_owner, org, env_name).await.ok().flatten()?
                 }
             };
             Some(ResolvedModel { provider: provider.clone(), model: model.clone(), api_key })
@@ -276,7 +277,7 @@ async fn pick_model(
                 let Some(env_name) = provider_env_name(provider) else {
                     continue;
                 };
-                if let Ok(Some(api_key)) = store.provider_key(key_owner, env_name).await {
+                if let Ok(Some(api_key)) = store.provider_key(key_owner, org, env_name).await {
                     if !api_key.trim().is_empty() {
                         return Some(ResolvedModel {
                             provider: (*provider).to_string(),
@@ -310,8 +311,10 @@ async fn run_resolution(
     if anchors.is_empty() {
         return Ok(Vec::new());
     }
-    let key_owner = store.get_agent(agent_id).await?.and_then(|a| a.owner_user_id).unwrap_or(viewer);
-    let Some(chosen) = pick_model(store, key_owner, spec, override_key).await else {
+    let agent = store.get_agent(agent_id).await?;
+    let key_owner = agent.as_ref().and_then(|a| a.owner_user_id).unwrap_or(viewer);
+    let org = agent.as_ref().and_then(|a| a.org_id).unwrap_or(loka_shared::orgs::DEFAULT_ORG);
+    let Some(chosen) = pick_model(store, key_owner, org, spec, override_key).await else {
         return Ok(Vec::new());
     };
     let context = store

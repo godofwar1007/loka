@@ -3,10 +3,11 @@
 import { useEffect, useState } from "react";
 import { cn } from "@/lib/utils";
 
+const ROW = { height: "round(1.2em, 1px)", lineHeight: "round(1.2em, 1px)" };
 const DIGITS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
-export function RollingNumber({ value, className }: { value: string; className?: string }) {
-  const [shown, setShown] = useState(() => value.replace(/\d/g, "0"));
+export function RollingNumber({ value, intro = false, className }: { value: string; intro?: boolean; className?: string }) {
+  const [shown, setShown] = useState(() => (intro ? value.replace(/\d/g, "0") : value));
   useEffect(() => {
     const frame = requestAnimationFrame(() => setShown(value));
     return () => cancelAnimationFrame(frame);
@@ -25,14 +26,14 @@ export function RollingNumber({ value, className }: { value: string; className?:
               </span>
             );
           return (
-            <span key={`d${key}`} className="relative inline-block h-[1.15em] overflow-hidden leading-[1.15em]">
+            <span key={`d${key}`} className="relative inline-block overflow-hidden" style={ROW}>
               <span className="invisible">0</span>
               <span
-                className="absolute inset-x-0 top-0 flex flex-col transition-transform duration-700 ease-w-out motion-reduce:transition-none"
-                style={{ transform: `translateY(-${Number(c) * 1.15}em)` }}
+                className={cn("absolute inset-x-0 top-0 flex flex-col transition-transform ease-w-out motion-reduce:transition-none", intro ? "duration-700" : "duration-300")}
+                style={{ transform: `translateY(-${Number(c) * 10}%)` }}
               >
                 {DIGITS.map((d) => (
-                  <span key={d} className="block h-[1.15em] text-center">
+                  <span key={d} className="block text-center" style={ROW}>
                     {d}
                   </span>
                 ))}

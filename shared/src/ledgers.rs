@@ -714,7 +714,7 @@ impl WorldStore {
         Ok(())
     }
 
-    pub async fn ledger_summary(&self, owner: Uuid, agent: Option<Uuid>, days: i32) -> Result<LedgerSummary> {
+    pub async fn ledger_summary(&self, owner: Uuid, org: Uuid, agent: Option<Uuid>, days: i32) -> Result<LedgerSummary> {
         let days = days.clamp(1, MAX_DAYS);
         let prefix = sqlx::query_as::<_, PrefixSummaryRow>(
             "SELECT l.role, l.cli, l.model,
@@ -730,12 +730,14 @@ impl WorldStore {
              FROM run_prefix_ledgers l
              JOIN agent_profiles a ON a.id = l.agent_id
              WHERE a.owner_user_id = $1
-               AND ($2::uuid IS NULL OR a.id = $2)
-               AND l.created_at >= NOW() - make_interval(days => $3)
+               AND a.org_id = $2
+               AND ($3::uuid IS NULL OR a.id = $3)
+               AND l.created_at >= NOW() - make_interval(days => $4)
              GROUP BY l.role, l.cli, l.model
              ORDER BY avg_total_tokens DESC, runs DESC",
         )
         .bind(owner)
+        .bind(org)
         .bind(agent)
         .bind(days)
         .fetch_all(self.pool())
@@ -751,23 +753,26 @@ impl WorldStore {
              FROM agent_wake_ledgers w
              JOIN agent_profiles a ON a.id = w.agent_id
              WHERE a.owner_user_id = $1
-               AND ($2::uuid IS NULL OR a.id = $2)
-               AND w.created_at >= NOW() - make_interval(days => $3)
+               AND a.org_id = $2
+               AND ($3::uuid IS NULL OR a.id = $3)
+               AND w.created_at >= NOW() - make_interval(days => $4)
              GROUP BY w.role, w.cause, w.outcome
              ORDER BY cost_usd DESC, wakes DESC",
         )
         .bind(owner)
+        .bind(org)
         .bind(agent)
         .bind(days)
         .fetch_all(self.pool())
         .await?;
-        let scaffold_ab = self.scaffold_comparison(owner, agent, days, true).await?.rows;
+        let scaffold_ab = self.scaffold_comparison(owner, org, agent, days, true).await?.rows;
         Ok(LedgerSummary { days, prefix, wakes, scaffold_ab })
     }
 
     async fn fetch_scaffold_samples(
         &self,
         owner: Option<Uuid>,
+        org: Option<Uuid>,
         agent: Option<Uuid>,
         days: i32,
     ) -> Result<Vec<ScaffoldSample>> {
@@ -792,14 +797,15 @@ impl WorldStore {
                JOIN session_runs r ON r.id = l.run_id
                JOIN agent_profiles a ON a.id = l.agent_id
                LEFT JOIN agent_tasks t ON t.id = COALESCE(l.task_id, r.task_id)
-               WHERE ($1::uuid IS NULL OR a.owner_user_id = $1)
-                 AND ($2::uuid IS NULL OR a.id = $2)
-                 AND l.role = 'quest'
-                 AND r.kind = 'task'
-                 AND r.prompt NOT LIKE '%[task session, quick]%'
-                 AND COALESCE(r.request->>'prompt_scaffold', '') <> 'quick'
-                 AND l.created_at >= NOW() - make_interval(days => $3)
-             ),
+              WHERE ($1::uuid IS NULL OR a.owner_user_id = $1)
+                AND ($2::uuid IS NULL OR a.org_id = $2)
+                AND ($3::uuid IS NULL OR a.id = $3)
+                AND l.role = 'quest'
+                AND r.kind = 'task'
+                AND r.prompt NOT LIKE '%[task session, quick]%'
+                AND COALESCE(r.request->>'prompt_scaffold', '') <> 'quick'
+                AND l.created_at >= NOW() - make_interval(days => $4)
+            ),
              per_quest AS (
                SELECT
                  group_key,
@@ -851,6 +857,7 @@ impl WorldStore {
              FROM per_quest pq",
         )
         .bind(owner)
+        .bind(org)
         .bind(agent)
         .bind(days)
         .fetch_all(self.pool())
@@ -860,12 +867,13 @@ impl WorldStore {
     pub async fn scaffold_comparison(
         &self,
         owner: Uuid,
+        org: Uuid,
         agent: Option<Uuid>,
         days: i32,
         frontier_models_only: bool,
     ) -> Result<ScaffoldComparison> {
         let days = days.clamp(1, MAX_DAYS);
-        let samples = self.fetch_scaffold_samples(Some(owner), agent, days).await?;
+        let samples = self.fetch_scaffold_samples(Some(owner), Some(org), agent, days).await?;
         let rows = aggregate_scaffold_comparison(&samples, frontier_models_only);
         Ok(ScaffoldComparison {
             days,
@@ -876,7 +884,7 @@ impl WorldStore {
     }
 
     pub async fn agent_scaffold_comparison(&self, agent_id: Uuid, days: i32) -> Result<Vec<ScaffoldComparisonRow>> {
-        let samples = self.fetch_scaffold_samples(None, Some(agent_id), days).await?;
+        let samples = self.fetch_scaffold_samples(None, None, Some(agent_id), days).await?;
         Ok(aggregate_scaffold_comparison(&samples, true))
     }
 
@@ -1215,6 +1223,7 @@ mod tests {
                 visibility: "private",
                 owner_user_id: Some(uid),
                 org_id: None,
+                revoked_powers: None,
             })
             .await
             .expect("create agent");
@@ -1290,7 +1299,8 @@ mod tests {
             .await
             .expect("finish wake from run");
 
-        let summary = store.ledger_summary(uid, Some(agent.id), 7).await.expect("ledger summary");
+        let org = agent.org_id.unwrap_or(crate::orgs::DEFAULT_ORG);
+        let summary = store.ledger_summary(uid, org, Some(agent.id), 7).await.expect("ledger summary");
         assert_eq!(summary.prefix.len(), 1);
         assert_eq!(summary.prefix[0].role, "quest");
         assert_eq!(summary.prefix[0].runs, 1);
@@ -1342,22 +1352,22 @@ mod tests {
             .await
             .expect("record haiku prefix ledger");
 
-        let ab_frontier = store.scaffold_comparison(uid, Some(agent.id), 7, true).await.expect("scaffold ab frontier");
+        let ab_frontier = store.scaffold_comparison(uid, org, Some(agent.id), 7, true).await.expect("scaffold ab frontier");
         assert_eq!(ab_frontier.rows.len(), 1);
         assert_eq!(ab_frontier.rows[0].scaffold, "standard");
         assert_eq!(ab_frontier.rows[0].quests, 1);
         assert_eq!(ab_frontier.rows[0].avg_prefix_tokens, 3000);
-        let ab_all = store.scaffold_comparison(uid, Some(agent.id), 7, false).await.expect("scaffold ab all");
+        let ab_all = store.scaffold_comparison(uid, org, Some(agent.id), 7, false).await.expect("scaffold ab all");
         assert_eq!(ab_all.rows.len(), 1);
         assert_eq!(ab_all.rows[0].quests, 2);
-        let other_owner_ab = store.scaffold_comparison(Uuid::new_v4(), None, 7, true).await.expect("other owner ab");
+        let other_owner_ab = store.scaffold_comparison(Uuid::new_v4(), org, None, 7, true).await.expect("other owner ab");
         assert!(other_owner_ab.rows.is_empty(), "other owners never see someone else's ledgers");
 
         let meter = store.run_meter(Some(run.id), Some(session.id), None).await.expect("run meter").expect("meter present");
         assert_eq!(meter.cost_usd, Some(0.25));
         assert_eq!(meter.tool_calls, Some(2));
 
-        let summary_after_haiku = store.ledger_summary(uid, Some(agent.id), 7).await.expect("ledger summary frontier default");
+        let summary_after_haiku = store.ledger_summary(uid, org, Some(agent.id), 7).await.expect("ledger summary frontier default");
         assert_eq!(summary_after_haiku.scaffold_ab.len(), 1);
         assert_eq!(summary_after_haiku.scaffold_ab[0].quests, 1);
 
@@ -1367,22 +1377,22 @@ mod tests {
         assert_eq!(agent_usage.scaffold_ab.len(), 1);
         assert_eq!(agent_usage.scaffold_ab[0].quests, 1);
 
-        let report = store.usage_report(uid, Some(agent.id), 7).await.expect("usage report");
+        let report = store.usage_report(uid, org, Some(agent.id), 7).await.expect("usage report");
         let rendered = crate::usage::render(&report);
         assert!(rendered.contains("Prompt prefix breakdown"), "{rendered}");
         assert!(rendered.contains("Wakes by cause and outcome"), "{rendered}");
         assert!(rendered.contains("Prompt scaffold A/B"), "{rendered}");
         let rule = store
-            .create_rule(Some(uid), None, "allow", "Run cargo test in acme org repos")
+            .create_rule(Some(uid), Some(crate::orgs::DEFAULT_ORG), "allow", "Run cargo test in acme org repos")
             .await
             .expect("create rule");
         let rule = store
-            .set_rule_repos(rule.id, uid, None, &["acme/*".to_string()])
+            .set_rule_repos(rule.id, uid, crate::orgs::DEFAULT_ORG, false, &["acme/*".to_string()])
             .await
             .expect("set repos")
             .expect("rule present");
         let rule = store
-            .set_rule_task_kinds(rule.id, uid, None, &["review".to_string()])
+            .set_rule_task_kinds(rule.id, uid, crate::orgs::DEFAULT_ORG, false, &["review".to_string()])
             .await
             .expect("set task_kinds")
             .expect("rule present");
@@ -1410,20 +1420,20 @@ mod tests {
             .expect("grants_repo wildcard");
         assert!(!granted_via_wildcard);
         store
-            .set_rule_repos(rule.id, uid, None, &["acme/web".to_string()])
+            .set_rule_repos(rule.id, uid, crate::orgs::DEFAULT_ORG, false, &["acme/web".to_string()])
             .await
             .expect("set exact repo");
         let granted_review_only = store
-            .grants_repo(Some(uid), None, "acme/web", agent.id, &[])
+            .grants_repo(Some(uid), Some(crate::orgs::DEFAULT_ORG), "acme/web", agent.id, &[])
             .await
             .expect("grants_repo review-only");
         assert!(!granted_review_only, "review-only allow rule must not grant pr_action");
         store
-            .set_rule_task_kinds(rule.id, uid, None, &["task".to_string()])
+            .set_rule_task_kinds(rule.id, uid, crate::orgs::DEFAULT_ORG, false, &["task".to_string()])
             .await
             .expect("set task kind");
         let granted_exact = store
-            .grants_repo(Some(uid), None, "acme/web", agent.id, &[])
+            .grants_repo(Some(uid), Some(crate::orgs::DEFAULT_ORG), "acme/web", agent.id, &[])
             .await
             .expect("grants_repo exact");
         assert!(granted_exact);

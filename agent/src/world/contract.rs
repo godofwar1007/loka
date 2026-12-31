@@ -2778,3 +2778,119 @@ async fn http_runner_transport_round_trips_poll_heartbeat_events_and_complete() 
     assert!(recorded[3].contains("/complete"));
     Ok(())
 }
+
+#[tokio::test]
+async fn bloated_compactions_reset_the_main_session_through_its_notes_on_every_cli() -> anyhow::Result<()> {
+    use loka_shared::context_budget::CompactionStats;
+    use loka_shared::world::{COMPACT_PROMPT, RESET_INBOX_KIND};
+    let Some(rig) = rig().await? else {
+        return Ok(());
+    };
+    let pool = rig.ctx.db.pool().clone();
+    for (backend, model) in [("claude", "sonnet"), ("codex", "gpt-5"), ("omp", "claude-opus-5-6")] {
+        let run = rig.run_with("turn", backend, model, true, 150_000).await?;
+        let resets = || async {
+            sqlx::query_as::<_, (Uuid, serde_json::Value)>("SELECT agent_id, payload FROM agent_inbox WHERE agent_id = $1 AND kind = $2 AND status = 'pending'")
+                .bind(run.agent.id)
+                .bind(RESET_INBOX_KIND)
+                .fetch_all(&pool)
+                .await
+        };
+        let sized = |seconds: u64, bloated: bool| {
+            let (post, summary) = match (backend, bloated) {
+                ("codex", true) => (150_000, None),
+                ("codex", false) => (83_000, None),
+                (_, true) => (45_000, Some(24_000)),
+                (_, false) => (25_000, Some(5_000)),
+            };
+            CompactionStats { duration_ms: seconds * 1000, pre_tokens: None, post_tokens: Some(post), summary_tokens: summary, failed: false }
+        };
+        let compact = |stats: CompactionStats| {
+            let (rig, run, pool) = (&rig, &run, &pool);
+            async move {
+                sqlx::query("UPDATE session_runs SET prompt = $2 WHERE id = $1").bind(run.run).bind(COMPACT_PROMPT).execute(pool).await?;
+                let mut session = rig.session(run).await?;
+                session.context_tokens = 150_000;
+                rig.coordinator.settle_compaction(&run.agent, &session, run.run, stats).await;
+                let note: serde_json::Value = sqlx::query_scalar("SELECT context_note->'compaction' FROM session_runs WHERE id = $1").bind(run.run).fetch_one(pool).await?;
+                sqlx::query("INSERT INTO session_runs (session_id, agent_id, kind, status, prompt, context_note, created_at, finished_at)
+                             VALUES ($1, $2, 'turn', 'completed', $3, jsonb_build_object('compaction', $4::jsonb), clock_timestamp(), clock_timestamp())")
+                    .bind(run.session)
+                    .bind(run.agent.id)
+                    .bind(COMPACT_PROMPT)
+                    .bind(&note)
+                    .execute(pool)
+                    .await?;
+                anyhow::Ok(note)
+            }
+        };
+        let note = compact(sized(60, true)).await?;
+        assert_eq!((&note["streak"], &note["pre_tokens"]), (&json!(1), &json!(150_000)), "{backend}");
+        assert_eq!(compact(sized(200, false)).await?["streak"], json!(0), "{backend}: a slow compaction with a small result is fine");
+        compact(sized(60, true)).await?;
+        assert!(resets().await?.is_empty(), "{backend}: bloated, normal, bloated never resets");
+        assert_eq!(compact(sized(60, true)).await?["reset"], json!(true), "{backend}");
+        let queued = resets().await?;
+        assert_eq!(queued.len(), 1, "{backend}: the second in a row asks for the reset that saves notes first");
+        assert_eq!((&queued[0].1["origin"], &queued[0].1["streak"]), (&json!("compaction"), &json!(2)));
+        assert_eq!(rig.session(&run).await?.status, "active", "{backend}: the session lives on until its notes are saved");
+        compact(sized(60, true)).await?;
+        assert_eq!(resets().await?.len(), 1, "{backend}: one reset at a time");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_slow_bloated_compaction_reported_by_the_runner_resets_only_the_main_session() -> anyhow::Result<()> {
+    use loka_shared::context_budget::CompactionStats;
+    use loka_shared::world::{COMPACT_PROMPT, RESET_INBOX_KIND};
+    let Some(rig) = rig().await? else {
+        return Ok(());
+    };
+    let pool = rig.ctx.db.pool().clone();
+    let slow = CompactionStats { duration_ms: 219_000, pre_tokens: Some(143_000), post_tokens: Some(25_000), summary_tokens: Some(25_000), failed: false };
+    let resets = |agent: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM agent_inbox WHERE agent_id = $1 AND kind = $2 AND status <> 'done'")
+                .bind(agent)
+                .bind(RESET_INBOX_KIND)
+                .fetch_one(&pool)
+                .await
+        }
+    };
+    let completion = |run: &Run| {
+        let result = CliResult { output: String::new(), session_id: Some("cs-0".into()), cost_usd: 0.0, exit_code: 0, usage: Default::default(), checkpoint: None };
+        let outcome = ExecutionOutcome { result, pr_url: None, pr_number: None, publish_pr_state: None, checked_pr_url: None, publish_pr_checked_at: None, work_summary: None, context_sent: None, published_head: None, verify_result: None };
+        let mut completion = success_completion(outcome, Some("cs-0".into()), run.workspace.clone(), Vec::new());
+        completion.compaction = Some(slow);
+        completion
+    };
+
+    let main = rig.run_with("turn", "claude", "sonnet", true, 150_000).await?;
+    sqlx::query("UPDATE session_runs SET prompt = $2 WHERE id = $1").bind(main.run).bind(COMPACT_PROMPT).execute(&pool).await?;
+    rig.deliver(&main, completion(&main)).await?;
+    assert_eq!(resets(main.agent.id).await?, 1);
+
+    let direct = rig.run_with("direct", "claude", "sonnet", true, 150_000).await?;
+    sqlx::query("UPDATE agent_sessions SET role = 'direct' WHERE id = $1").bind(direct.session).execute(&pool).await?;
+    rig.deliver(&direct, completion(&direct)).await?;
+    let noted: serde_json::Value = sqlx::query_scalar("SELECT context_note->'compaction' FROM session_runs WHERE id = $1").bind(direct.run).fetch_one(&pool).await?;
+    assert_eq!(noted["reset"], json!(true), "the next over-budget request hands off instead of compacting");
+    assert_eq!(resets(direct.agent.id).await?, 0, "only the main session is reset");
+    assert_eq!(rig.session(&direct).await?.cli_session_id.as_deref(), Some("cs-0"), "and nothing is cut off mid-work");
+
+    let broken = rig.run_with("direct", "claude", "sonnet", true, 150_000).await?;
+    let mut failure = errored_completion(&anyhow::anyhow!("API Error: 529 Overloaded"), Some("cs-0".into()), broken.workspace.clone(), false);
+    failure.compaction = Some(slow);
+    rig.deliver(&broken, failure).await?;
+    let kept: serde_json::Value = sqlx::query_scalar("SELECT context_note->'compaction' FROM session_runs WHERE id = $1").bind(broken.run).fetch_one(&pool).await?;
+    assert_eq!(kept["streak"], json!(1), "a run that failed after its compaction still counts it");
+
+    let paused = rig.run_with("turn", "claude", "sonnet", true, 150_000).await?;
+    sqlx::query("UPDATE agent_profiles SET paused_reason = 'Paused by owner' WHERE id = $1").bind(paused.agent.id).execute(&pool).await?;
+    sqlx::query("UPDATE session_runs SET prompt = $2 WHERE id = $1").bind(paused.run).bind(COMPACT_PROMPT).execute(&pool).await?;
+    rig.deliver(&paused, completion(&paused)).await?;
+    assert_eq!(resets(paused.agent.id).await?, 0, "a paused agent stays as it is");
+    Ok(())
+}

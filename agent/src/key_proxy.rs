@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use axum::body::Body;
@@ -19,6 +19,7 @@ use tracing::warn;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 const MARK: &str = "loka-";
 const HEX_LEN: usize = 40;
+const LIVE_TTL: Duration = Duration::from_secs(240);
 const HOP_BY_HOP: &[&str] = &[
     "connection",
     "keep-alive",
@@ -41,6 +42,9 @@ pub struct Spec {
 
 pub const ANTHROPIC: &str = "anthropic";
 pub const OPENAI: &str = "openai";
+pub const STENCIL: &str = "stencil";
+
+pub type Fetch = fn() -> futures_util::future::BoxFuture<'static, Option<String>>;
 
 const SPECS: &[Spec] = &[
     Spec {
@@ -64,6 +68,7 @@ const SPECS: &[Spec] = &[
         base_env: None,
     },
     Spec { id: "fal", vars: &[("FAL_KEY", "")], upstream: "https://fal.run", base_env: None },
+    Spec { id: STENCIL, vars: &[("STENCIL_API_KEY", "")], upstream: "https://cloud.stencil.so", base_env: Some("STENCIL_CLOUD_URL") },
 ];
 
 pub fn spec(id: &str) -> Option<&'static Spec> {
@@ -74,6 +79,11 @@ struct Secret {
     value: String,
     placeholder: String,
     origins: Vec<String>,
+}
+
+struct Live {
+    fetch: Fetch,
+    fetched: Instant,
 }
 
 struct ScopedSecret {
@@ -89,6 +99,7 @@ pub struct KeyProxy {
     secrets: Mutex<HashMap<String, Secret>>,
     upstreams: Mutex<HashMap<String, String>>,
     scoped: Mutex<HashMap<String, ScopedSecret>>,
+    live: tokio::sync::Mutex<HashMap<String, Live>>,
 }
 
 pub struct ScopedGateway {
@@ -164,6 +175,7 @@ pub async fn start() -> Result<&'static KeyProxy> {
         secrets: Mutex::new(HashMap::new()),
         upstreams: Mutex::new(HashMap::new()),
         scoped: Mutex::new(HashMap::new()),
+        live: tokio::sync::Mutex::new(HashMap::new()),
     }));
     if PROXY.set(proxy).is_err() {
         return Ok(get().expect("proxy set"));
@@ -334,6 +346,59 @@ impl KeyProxy {
             shielded.bases.insert(spec.id, base);
         }
         shielded
+    }
+
+    pub async fn shield_live(&self, cmd: &mut tokio::process::Command, id: &str, fetch: Fetch) -> bool {
+        let Some(spec) = spec(id) else {
+            return false;
+        };
+        let (name, prefix) = spec.vars[0];
+        let upstream = self.upstream_for(spec, spec.base_env.and_then(|base| env_of(cmd).remove(base)).as_deref());
+        let Some(origin) = origin(&upstream) else {
+            return false;
+        };
+        let tag = hmac::sign(&self.key, format!("live\0{name}\0{origin}").as_bytes());
+        let hex: String = tag.as_ref()[..HEX_LEN / 2].iter().map(|byte| format!("{byte:02x}")).collect();
+        let placeholder = format!("{prefix}{MARK}{hex}");
+        let mut live = self.live.lock().await;
+        let known = self.secrets.lock().unwrap().contains_key(&hex);
+        if !known && live.get(&hex).is_none_or(|entry| entry.fetched.elapsed() >= LIVE_TTL) {
+            let value = fetch().await;
+            live.insert(hex.clone(), Live { fetch, fetched: Instant::now() });
+            if let Some(value) = value {
+                self.secrets
+                    .lock()
+                    .unwrap()
+                    .insert(hex.clone(), Secret { value, placeholder: placeholder.clone(), origins: vec![origin] });
+            }
+        }
+        drop(live);
+        if !self.secrets.lock().unwrap().contains_key(&hex) {
+            return false;
+        }
+        cmd.env(name, placeholder);
+        if let Some(base) = spec.base_env {
+            cmd.env(base, self.route(&upstream));
+        }
+        true
+    }
+
+    async fn refresh_live(&self, texts: &[String]) {
+        if !texts.iter().any(|text| text.contains(MARK)) {
+            return;
+        }
+        let mut live = self.live.lock().await;
+        for (hex, entry) in live.iter_mut() {
+            if entry.fetched.elapsed() < LIVE_TTL || !texts.iter().any(|text| text.contains(hex.as_str())) {
+                continue;
+            }
+            entry.fetched = Instant::now();
+            if let Some(value) = (entry.fetch)().await {
+                if let Some(secret) = self.secrets.lock().unwrap().get_mut(hex) {
+                    secret.value = value;
+                }
+            }
+        }
     }
 
     pub fn shield_codex(&self, cmd: &mut tokio::process::Command, chatgpt_login: bool) -> Shielded {
@@ -586,6 +651,14 @@ async fn forward(proxy: &'static KeyProxy, upstream_id: String, rest: String, re
     let Some(origin) = origin(&base) else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
+    let texts: Vec<String> = parts
+        .headers
+        .values()
+        .filter_map(|value| value.to_str().ok())
+        .chain(parts.uri.query())
+        .map(String::from)
+        .collect();
+    proxy.refresh_live(&texts).await;
     let query = match parts.uri.query() {
         Some(query) if query.contains(MARK) => match proxy.substitute(&origin, query) {
             Ok(query) => Some(query),
@@ -840,6 +913,35 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(forged.status(), 401);
         assert_eq!(seen.lock().unwrap().len(), count);
+    }
+
+    #[tokio::test]
+    async fn live_sign_ins_stay_behind_a_placeholder_and_refresh_when_stale() {
+        static FETCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn fetch() -> futures_util::future::BoxFuture<'static, Option<String>> {
+            Box::pin(async { Some(format!("signin-{}", FETCHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1)) })
+        }
+        let proxy = test_proxy();
+        let (upstream_url, seen) = upstream().await;
+        let mut cmd = tokio::process::Command::new("true");
+        cmd.env_clear();
+        cmd.env("STENCIL_CLOUD_URL", format!("{upstream_url}/gateway"));
+        assert!(proxy.shield_live(&mut cmd, STENCIL, fetch).await);
+        let env = env(&cmd);
+        let placeholder = env["STENCIL_API_KEY"].clone();
+        assert!(placeholder.starts_with(MARK) && !placeholder.contains("signin"));
+        let base = env["STENCIL_CLOUD_URL"].clone();
+        assert!(base.starts_with(&proxy.own_prefix()));
+
+        let http = reqwest::Client::new();
+        let call = || http.post(format!("{base}/v1/messages")).header("authorization", format!("Bearer {placeholder}")).send();
+        call().await.unwrap();
+        assert_eq!(seen.lock().unwrap().last().map(|hit| hit.1.clone()), Some("|Bearer signin-1||".into()));
+        for entry in proxy.live.lock().await.values_mut() {
+            entry.fetched -= LIVE_TTL;
+        }
+        call().await.unwrap();
+        assert_eq!(seen.lock().unwrap().last().map(|hit| hit.1.clone()), Some("|Bearer signin-2||".into()));
     }
 
     #[tokio::test]

@@ -56,7 +56,7 @@ pub async fn start_shell(
         ));
     }
     let runner = match run_on {
-        Some(id) => state.runners.list(user).await.map_err(internal)?.into_iter().find(|r| r.id == id && r.owner_user_id == user && r.status != "revoked"),
+        Some(id) => state.runners.list_in(user, agent.org_id.unwrap_or(loka_shared::orgs::DEFAULT_ORG)).await.map_err(internal)?.into_iter().find(|r| r.id == id && r.owner_user_id == user && r.status != "revoked"),
         None => state.runners.agent_runner(user, agent.id).await.map_err(internal)?,
     };
     let Some(runner) = runner else {

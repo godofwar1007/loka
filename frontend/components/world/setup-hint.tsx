@@ -1,11 +1,12 @@
 "use client";
 
 import { useCallback, useContext, useEffect, useState, type ReactNode } from "react";
-import { ArrowClockwise, ArrowRight, Check, CheckCircle, Copy, Play, Prohibit, Terminal, Wrench } from "@phosphor-icons/react";
+import { ArrowClockwise, ArrowRight, Check, CheckCircle, Copy, LinkSimple, Play, Prohibit, Terminal, Wrench } from "@phosphor-icons/react";
 import { cn } from "@/lib/utils";
 import { desktopApi, isDesktopApp } from "@/lib/desktop";
+import { requestT3Pair } from "@/lib/t3-devices";
 import { worldApi, type FeatureKey, type FeatureReadiness, type Readiness, type SetupAction, type SetupFix } from "@/lib/world";
-import { BTN_PRIMARY_SM, BTN_SECONDARY_SM, CHAT_CARD, CHAT_CARD_ACTIONS, CHAT_CARD_ICON, CHAT_CARD_TEXT, CHAT_CARD_TITLE, FOCUS } from "./styles";
+import { BTN_PRIMARY, BTN_PRIMARY_SM, BTN_SECONDARY_SM, CHAT_CARD, CHAT_CARD_ACTIONS, CHAT_CARD_ICON, CHAT_CARD_TEXT, CHAT_CARD_TITLE, FOCUS } from "./styles";
 import { OPEN_TERMINAL_EVENT, RunCommandContext } from "./run-command";
 import { Loaded, SettingsCard } from "./settings-shell";
 import { Shimmer } from "./shimmer";
@@ -99,38 +100,121 @@ export function SetupHint({
 }) {
   if (feature.state === "ready") return null;
   const dark = tone === "dark";
+  const unavailable = feature.state === "unavailable";
   const action = feature.state === "needs_setup" ? feature.action : null;
-  const Icon = feature.state === "unavailable" ? Prohibit : Wrench;
+  const Icon = unavailable ? Prohibit : Wrench;
+
+  if (compact) {
+    return (
+      <div
+        role="note"
+        className={cn(
+          "flex flex-wrap items-center gap-3 rounded-xl border p-3 text-left motion-safe:animate-w-view-in",
+          dark ? "border-w-term-line bg-w-term-bar text-w-term-text" : "border-w-line2 bg-w-card/85 text-w-text",
+          className,
+        )}
+      >
+        <span
+          aria-hidden
+          className={cn(
+            "grid size-8 shrink-0 place-items-center rounded-lg border-2 border-w-ink shadow-[0_2px_0_rgb(var(--w-ink))]",
+            dark
+              ? unavailable
+                ? "bg-w-term-raise text-w-term-dim"
+                : "bg-w-term-raise text-w-crown"
+              : unavailable
+                ? "bg-w-sand text-w-muted"
+                : "bg-w-lemon text-w-warn",
+          )}
+        >
+          <Icon size={15} weight="duotone" />
+        </span>
+        <div className="min-w-0 flex-1 basis-44">
+          <p className={cn("text-w-sm font-semibold leading-snug", dark ? "text-w-term-text" : "text-w-strong")}>
+            {unavailable ? `${feature.label} is not available here` : `${feature.label} needs setup`}
+          </p>
+          <p className={cn("mt-0.5 text-pretty wrap-break-word text-w-xs leading-relaxed", dark ? "text-w-term-dim" : "text-w-muted")}>
+            {feature.reason}
+            {feature.step ? ` ${feature.step}` : ""}
+          </p>
+        </div>
+        {action && (
+          <button
+            type="button"
+            onClick={() => {
+              onAction?.();
+              requestSetup(action);
+            }}
+            className={cn(BTN_PRIMARY_SM, "shrink-0")}
+          >
+            {ACTION_LABEL[action]}
+            <ArrowRight size={12} weight="bold" />
+          </button>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div
       role="note"
       className={cn(
-        "flex items-start gap-3 rounded-lg border text-left",
-        compact ? "p-2.5" : "p-3.5",
-        dark ? "border-white/25 bg-white/10 text-w-onscrim" : "border-w-line2 bg-w-card text-w-text",
+        "@container/setup w-full overflow-hidden rounded-xl border text-left motion-safe:animate-w-view-in",
+        dark
+          ? "border-w-term-line bg-w-term-bar text-w-term-text shadow-[0_18px_44px_-20px_rgb(0_0_0/0.65)]"
+          : "border-w-line2 bg-w-card/85 text-w-text shadow-[0_1px_2px_rgb(var(--w-ink)/0.06)]",
         className,
       )}
     >
-      <Icon size={compact ? 16 : 18} weight="bold" className={cn("mt-0.5 shrink-0", dark ? "text-w-crown" : "text-w-warn")} />
-      <div className="min-w-0 flex-1">
-        <p className={cn("font-semibold", compact ? "text-w-sm" : "text-w-base")}>
-          {feature.state === "unavailable" ? `${feature.label} is not available here` : `${feature.label} needs setup`}
-        </p>
-        <p className={cn("mt-0.5 leading-relaxed", compact ? "text-w-xs" : "text-w-sm", dark ? "text-w-onscrim/75" : "text-w-text2")}>{feature.reason}</p>
-        {feature.step && <p className={cn("mt-1 leading-relaxed", compact ? "text-w-xs" : "text-w-sm")}>{feature.step}</p>}
+      <div className="flex items-start gap-3.5 p-4 @sm/setup:p-5">
+        <span
+          aria-hidden
+          className={cn(
+            "grid size-10 shrink-0 place-items-center rounded-xl border-2 border-w-ink shadow-[0_2px_0_rgb(var(--w-ink))]",
+            dark
+              ? unavailable
+                ? "bg-w-term-raise text-w-term-dim"
+                : "bg-w-term-raise text-w-crown"
+              : unavailable
+                ? "bg-w-sand text-w-muted"
+                : "bg-w-lemon text-w-warn",
+          )}
+        >
+          <Icon size={19} weight="duotone" />
+        </span>
+        <div className="min-w-0 flex-1 space-y-1.5">
+          <h3 className={cn("text-balance text-w-base font-semibold leading-snug", dark ? "text-w-term-text" : "text-w-strong")}>
+            {unavailable ? `${feature.label} is not available here` : `${feature.label} needs setup`}
+          </h3>
+          <p className={cn("text-pretty wrap-break-word text-w-sm leading-relaxed", dark ? "text-w-term-dim" : "text-w-text2")}>
+            {feature.reason}
+          </p>
+          {feature.step && (
+            <p className={cn("text-pretty wrap-break-word text-w-xs leading-relaxed", dark ? "text-w-term-text/85" : "text-w-muted")}>
+              {feature.step}
+            </p>
+          )}
+        </div>
       </div>
       {action && (
-        <button
-          type="button"
-          onClick={() => {
-            onAction?.();
-            requestSetup(action);
-          }}
-          className={cn(BTN_PRIMARY_SM, "shrink-0")}
+        <div
+          className={cn(
+            "flex flex-wrap items-center justify-end gap-2 border-t px-4 py-3 @sm/setup:px-5",
+            dark ? "border-w-term-line/80 bg-w-term-raise/45" : "border-w-line bg-w-sand/30",
+          )}
         >
-          {ACTION_LABEL[action]}
-          <ArrowRight size={12} weight="bold" />
-        </button>
+          <button
+            type="button"
+            onClick={() => {
+              onAction?.();
+              requestSetup(action);
+            }}
+            className={BTN_PRIMARY}
+          >
+            {ACTION_LABEL[action]}
+            <ArrowRight size={14} weight="bold" />
+          </button>
+        </div>
       )}
     </div>
   );
@@ -308,12 +392,30 @@ export function SetupCard({ featureKey }: { featureKey: string }) {
           <span className={CHAT_CARD_TITLE}>{feature.label} is ready</span>
           <span className={cn(CHAT_CARD_TEXT, "truncate")} title={feature.reason}>{feature.reason}</span>
         </span>
+        {feature.key === "t3code" && (
+          <button type="button" onClick={() => requestT3Pair()} className={BTN_SECONDARY_SM}>
+            <LinkSimple size={12} weight="bold" />
+            Connect another
+          </button>
+        )}
       </span>
     );
   }
   const off = feature.state === "unavailable";
   const Icon = off ? Prohibit : Wrench;
-  const extra = feature.action ? (
+  const isT3Code = feature.key === "t3code";
+  const extra = isT3Code ? (
+    <>
+      <button type="button" onClick={() => requestT3Pair()} className={BTN_PRIMARY_SM}>
+        <LinkSimple size={12} weight="bold" />
+        Connect T3 Code server
+      </button>
+      <button type="button" onClick={() => requestSetup("devices")} className={BTN_SECONDARY_SM}>
+        {ACTION_LABEL.devices}
+        <ArrowRight size={12} weight="bold" />
+      </button>
+    </>
+  ) : feature.action ? (
     <button type="button" onClick={() => requestSetup(feature.action as SetupAction)} className={feature.fix ? BTN_SECONDARY_SM : BTN_PRIMARY_SM}>
       {ACTION_LABEL[feature.action]}
       <ArrowRight size={12} weight="bold" />

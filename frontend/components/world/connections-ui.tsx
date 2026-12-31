@@ -131,7 +131,7 @@ export function ConnectCard({ provider }: { provider: string }) {
     setError(null);
     setFallbackNote(null);
     try {
-      const returnTo = typeof window !== "undefined" ? `${window.location.pathname}${window.location.search}` : "/world";
+      const returnTo = typeof window !== "undefined" ? `${window.location.pathname}${window.location.search}` : "/app";
       const res = await worldApi.startConnection(spec.provider, {
         return_to: returnTo,
         use_api_key: useApiKey,
@@ -333,7 +333,7 @@ function ConnectorCard({
     setFallbackNote(null);
     try {
       const res = await worldApi.startConnection(spec.provider, {
-        return_to: "/world",
+        return_to: "/app",
         use_api_key: useApiKey,
       });
       if (res.mode === "oauth" && res.auth_url) {
@@ -658,9 +658,6 @@ export function ConnectionsSection({
 
   return (
     <div className="space-y-6 motion-safe:animate-w-fade">
-      <InfoNote>
-        Tokens stay encrypted on the Loka server and never reach coding tools.
-      </InfoNote>
       <div className="space-y-3">
         {data.catalog.map((spec) => {
           const connection = data.connections.find((c) => c.provider === spec.provider) ?? null;
@@ -683,7 +680,7 @@ export function ConnectionsSection({
       >
         <SettingsCard>
           <p className="text-w-xs leading-relaxed text-w-text2">
-            Ask an agent: &ldquo;Check my calendar every 15 minutes and wake me only when a meeting starts in the next 10 minutes&rdquo; or &ldquo;Watch my Gmail for invoices and create a to-do when a new one arrives.&rdquo;
+            Ask an agent: &ldquo;Monitor my calendar and alert me before meetings&rdquo; or &ldquo;Watch my Gmail for invoices and create a to-do when one arrives.&rdquo;
           </p>
         </SettingsCard>
       </SettingsGroup>

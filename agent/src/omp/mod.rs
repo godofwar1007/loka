@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
+use loka_shared::context_budget::CompactionStats;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -431,11 +432,24 @@ fn merge_omp_config(
     if let Some(mcp) = mcp_entry.as_mapping_mut() {
         mcp.insert(serde_yaml::Value::String("enableProjectConfig".to_string()), serde_yaml::Value::Bool(false));
         mcp.insert(serde_yaml::Value::String("notifications".to_string()), serde_yaml::Value::Bool(false));
+        mcp.insert(serde_yaml::Value::String("shared".to_string()), serde_yaml::Value::Bool(false));
         if has_mcp {
             mcp.insert(
                 serde_yaml::Value::String("startupTimeoutMs".to_string()),
                 serde_yaml::Value::Number(startup_timeout_ms.into()),
             );
+            mcp.insert(serde_yaml::Value::String("namespaceThreshold".to_string()), serde_yaml::Value::Number(0.into()));
+        }
+    }
+    if has_mcp {
+        let tools_entry = root
+            .entry(serde_yaml::Value::String("tools".to_string()))
+            .or_insert_with(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
+        if !tools_entry.is_mapping() {
+            *tools_entry = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+        }
+        if let Some(tools) = tools_entry.as_mapping_mut() {
+            tools.insert(serde_yaml::Value::String("commands".to_string()), serde_yaml::Value::Bool(false));
         }
     }
     let power_key = serde_yaml::Value::String("power".to_string());
@@ -710,6 +724,30 @@ fn run_mcp_json(equipped: Option<&str>, foreign: &std::collections::BTreeSet<Str
         config["disabledServers"] = serde_json::json!(disabled);
     }
     Ok(Some(config.to_string()))
+}
+
+fn stencil_sign_in() -> futures_util::future::BoxFuture<'static, Option<String>> {
+    Box::pin(async {
+        let mut cmd = Command::new("omp");
+        configure_child_environment(&mut cmd, &std::collections::BTreeMap::new()).ok()?;
+        cmd.env_remove("OMP_PROFILE").env_remove("PI_PROFILE");
+        cmd.env("PI_CODING_AGENT_DIR", config_source());
+        cmd.args(["token", crate::key_proxy::STENCIL]);
+        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+        cmd.kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await.ok()?.ok()?;
+        let token = String::from_utf8(output.stdout).ok()?.trim().to_string();
+        (output.status.success() && token.len() >= 8 && !token.contains(char::is_whitespace)).then_some(token)
+    })
+}
+
+pub(crate) async fn share_stencil(cmd: &mut Command, guest: bool) -> bool {
+    if let Some(proxy) = crate::key_proxy::get() {
+        if guest || !proxy.shield_live(cmd, crate::key_proxy::STENCIL, stencil_sign_in).await {
+            proxy.shield(cmd, &[crate::key_proxy::STENCIL]);
+        }
+    }
+    crate::key_proxy::env_of(cmd).get("STENCIL_API_KEY").is_some_and(|key| !key.trim().is_empty())
 }
 
 async fn shield_models(cmd: &mut Command, run_dir: &Path, model: &str) -> Result<()> {
@@ -1026,6 +1064,7 @@ impl RpcProbe {
         opts.sign_commits(&mut cmd);
         cmd.env_remove("OMP_PROFILE").env_remove("PI_PROFILE");
         cmd.env("PI_CODING_AGENT_DIR", &run_dir.0);
+        share_stencil(&mut cmd, false).await;
         cmd.args(["--mode", "rpc", "--no-title", "--no-tools", "--no-skills", "--no-rules", "--no-extensions", "--no-lsp"]);
         cmd.arg("--session-dir").arg(&sessions);
         let model = if opts.model.is_empty() {
@@ -1119,12 +1158,29 @@ fn usage_since(after: Usage, before: Usage) -> Usage {
     }
 }
 
+fn compact_request() -> Value {
+    serde_json::json!({ "type": "compact", "customInstructions": crate::cli::COMPACT_INSTRUCTIONS })
+}
+
+fn compaction_sizes(compacted: &Value, before: Option<u64>, after: Option<u64>) -> CompactionStats {
+    if compacted.is_null() {
+        return CompactionStats::default();
+    }
+    let summary = compacted.get("summary").and_then(Value::as_str).map(str::len);
+    CompactionStats {
+        pre_tokens: compacted.get("tokensBefore").and_then(Value::as_u64).or(before).filter(|tokens| *tokens > 0),
+        post_tokens: after.filter(|tokens| *tokens > 0),
+        summary_tokens: summary.map(|bytes| loka_shared::context::estimated_tokens(0, bytes as i64) as u64),
+        ..Default::default()
+    }
+}
+
 async fn compact(opts: &CliOptions<'_>, sid: &str) -> Result<CliResult> {
     let started = std::time::Instant::now();
     let mut probe = RpcProbe::open(opts, sid).await?;
     let result = tokio::time::timeout(std::time::Duration::from_secs(600), async {
         let (before, cost_before) = stats_usage(&probe.ask("before", serde_json::json!({ "type": "get_session_stats" })).await?);
-        let compacted = match probe.ask("compact", serde_json::json!({ "type": "compact" })).await {
+        let compacted = match probe.ask("compact", compact_request()).await {
             Ok(compacted) => compacted,
             Err(error) if error.to_string().contains("Nothing to compact") => Value::Null,
             Err(error) => return Err(error),
@@ -1132,12 +1188,13 @@ async fn compact(opts: &CliOptions<'_>, sid: &str) -> Result<CliResult> {
         let (after, cost_after) = stats_usage(&probe.ask("after", serde_json::json!({ "type": "get_session_stats" })).await?);
         let state = probe.ask("state", serde_json::json!({ "type": "get_state" })).await?;
         let session = state.get("sessionId").and_then(Value::as_str).unwrap_or(sid).to_string();
-        let tokens_before = compacted.get("tokensBefore").and_then(Value::as_u64).unwrap_or(before.context_tokens);
+        let sizes = compaction_sizes(&compacted, Some(before.context_tokens), Some(after.context_tokens));
+        crate::cli::note_compaction(|stats| *stats = sizes);
         info!(
             from = sid,
             to = %session,
-            tokens_before,
-            tokens_after = after.context_tokens,
+            tokens_before = ?sizes.pre_tokens,
+            tokens_after = ?sizes.post_tokens,
             ms = started.elapsed().as_millis() as u64,
             "Compacted omp session"
         );
@@ -1283,6 +1340,7 @@ async fn build_command_with_program(program: &str, opts: &CliOptions<'_>, rpc: b
     opts.sign_commits(&mut cmd);
     cmd.env_remove("OMP_PROFILE").env_remove("PI_PROFILE");
     cmd.env("PI_CODING_AGENT_DIR", &run_dir.0);
+    share_stencil(&mut cmd, false).await;
     if rpc {
         cmd.args(["--mode", "rpc", "--auto-approve", "--no-title"]);
     } else {
@@ -1313,7 +1371,8 @@ async fn build_command_with_program(program: &str, opts: &CliOptions<'_>, rpc: b
     }
     let system_path = run_dir.0.join("system.md");
     if opts.lean {
-        cmd.args(["--no-tools", "--no-skills", "--no-rules", "--no-extensions", "--no-lsp"]);
+        cmd.arg(if opts.mcp_config_json.is_some() { "--tools=" } else { "--no-tools" });
+        cmd.args(["--no-skills", "--no-rules", "--no-extensions", "--no-lsp"]);
         if let Some(system) = opts.system_prompt {
             write_private(&system_path, system.as_bytes()).await?;
             cmd.arg("--system-prompt").arg(&system_path);
@@ -1722,6 +1781,7 @@ where
     let mut pending_stall_abort_id: Option<String> = None;
     let mut pending_stall_compact_id: Option<String> = None;
     let mut stall_compactions = 0usize;
+    let mut stall_compact_started = started;
     let mut had_assistant_progress = false;
     let mut last_prompt: Option<String> = Some(opts.prompt.to_string());
     loop {
@@ -1771,7 +1831,10 @@ where
                         let compact_id = format!("compact-stall-{sent}");
                         *sent += 1;
                         pending_stall_compact_id = Some(compact_id.clone());
-                        stdin.write_all(frame("compact", &compact_id, None).as_bytes()).await?;
+                        let mut request = compact_request();
+                        request["id"] = Value::from(compact_id);
+                        stall_compact_started = std::time::Instant::now();
+                        stdin.write_all(format!("{request}\n").as_bytes()).await?;
                         stdin.flush().await?;
                     }
                     "response"
@@ -1779,7 +1842,15 @@ where
                             && json.get("id").and_then(Value::as_str) == pending_stall_compact_id.as_deref() =>
                     {
                         pending_stall_compact_id = None;
-                        if json.get("success").and_then(Value::as_bool) == Some(true) {
+                        let compacted = json.get("success").and_then(Value::as_bool) == Some(true);
+                        crate::cli::note_compaction(|stats| {
+                            *stats = CompactionStats {
+                                duration_ms: stall_compact_started.elapsed().as_millis() as u64,
+                                failed: !compacted,
+                                ..compaction_sizes(json.get("data").unwrap_or(&Value::Null), None, None)
+                            }
+                        });
+                        if compacted {
                             reader.stalls = 0;
                             reader.error_message = None;
                             reader.totals.usage.context_tokens = 0;
@@ -2386,7 +2457,7 @@ pub(crate) mod tests {
         assert_eq!(mcp_startup_timeout_ms_from(Some("bad")), DEFAULT_MCP_STARTUP_TIMEOUT_MS);
 
         let merged = merge_omp_config(
-            Some("defaultThinkingLevel: high\nmcp:\n  renderMarkdownResults: false\n"),
+            Some("defaultThinkingLevel: high\nmcp:\n  renderMarkdownResults: false\n  shared: true\n"),
             15_000,
             true,
             Some(250_000),
@@ -2403,6 +2474,9 @@ pub(crate) mod tests {
         assert_eq!(parsed["mcp"]["enableProjectConfig"].as_bool(), Some(false));
         assert_eq!(parsed["mcp"]["notifications"].as_bool(), Some(false));
         assert_eq!(parsed["mcp"]["startupTimeoutMs"].as_u64(), Some(15_000));
+        assert_eq!(parsed["mcp"]["namespaceThreshold"].as_u64(), Some(0));
+        assert_eq!(parsed["mcp"]["shared"].as_bool(), Some(false));
+        assert_eq!(parsed["tools"]["commands"].as_bool(), Some(false));
 
         let clamped_cfg = merge_omp_config(
             Some("defaultThinkingLevel: minimal\ncompaction:\n  thresholdTokens: 120000\n"),
@@ -2420,7 +2494,9 @@ pub(crate) mod tests {
         let no_mcp = merge_omp_config(None, 15_000, false, None, None, None).unwrap();
         let parsed_no_mcp: serde_yaml::Value = serde_yaml::from_str(&no_mcp).unwrap();
         assert_eq!(parsed_no_mcp["mcp"]["enableProjectConfig"].as_bool(), Some(false));
+        assert_eq!(parsed_no_mcp["mcp"]["shared"].as_bool(), Some(false));
         assert!(parsed_no_mcp["mcp"]["startupTimeoutMs"].is_null());
+        assert!(parsed_no_mcp["tools"].is_null());
     }
 
     #[tokio::test]
@@ -2436,6 +2512,7 @@ pub(crate) mod tests {
         let args: Vec<String> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let pos = args.iter().position(|a| a == "--thinking").expect("explicit effort sets --thinking");
         assert_eq!(args.get(pos + 1).map(String::as_str), Some("low"));
+        assert!(args.iter().any(|a| a == "--tools=") && !args.iter().any(|a| a == "--no-tools"), "{args:?}");
         let cfg: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(run_dir.path().join("config.yml")).unwrap()).unwrap();
         assert_eq!(cfg["mcp"]["startupTimeoutMs"].as_u64(), Some(DEFAULT_MCP_STARTUP_TIMEOUT_MS));
         assert_eq!(cfg["mcp"]["enableProjectConfig"].as_bool(), Some(false));
@@ -2447,6 +2524,7 @@ pub(crate) mod tests {
         let (lean_cmd, _lean_dir, _) = build_command_in(&lean_uncapped, false, sessions.clone()).await.unwrap();
         let lean_args: Vec<String> = lean_cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(!lean_args.iter().any(|a| a == "--thinking"), "lean runs without explicit effort stay uncapped: {lean_args:?}");
+        assert!(lean_args.iter().any(|a| a == "--no-tools"), "{lean_args:?}");
 
         let mut task_opts = options(&dir, "fix bug", "anthropic/claude-sonnet-4-5", None, false);
         task_opts.effort = None;
@@ -2454,6 +2532,33 @@ pub(crate) mod tests {
         let (task_cmd, _task_dir, _) = build_command_in(&task_opts, false, sessions).await.unwrap();
         let task_args: Vec<String> = task_cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(!task_args.iter().any(|a| a == "--thinking"), "task runs keep omp full thinking: {task_args:?}");
+
+        let mcp_json = r#"{"mcpServers":{"world":{"command":"loka-agent","args":["mcp","runner"]}}}"#;
+        for (lean, rpc, session, fork) in [
+            (true, true, None, false),
+            (true, false, None, false),
+            (false, true, None, false),
+            (false, false, None, false),
+            (false, true, Some("sess-1"), false),
+            (false, true, Some("sess-1"), true),
+            (true, true, Some("sess-1"), false),
+        ] {
+            let mut path_opts = options(&dir, "hi", "google-vertex/gemini-4-neon", session, fork);
+            path_opts.lean = lean;
+            path_opts.mcp_config_json = Some(mcp_json.to_string());
+            let (path_cmd, path_dir, _) = build_command_in(&path_opts, rpc, dir.join("sessions")).await.unwrap();
+            let path_args: Vec<String> = path_cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            let label = format!("lean={lean} rpc={rpc} session={session:?} fork={fork}: {path_args:?}");
+            assert!(!path_args.iter().any(|a| a == "--no-tools"), "{label}");
+            assert_eq!(lean, path_args.iter().any(|a| a == "--tools="), "{label}");
+            let path_cfg: serde_yaml::Value =
+                serde_yaml::from_str(&std::fs::read_to_string(path_dir.path().join("config.yml")).unwrap()).unwrap();
+            assert_eq!(path_cfg["mcp"]["shared"].as_bool(), Some(false), "{label}");
+            assert_eq!(path_cfg["mcp"]["namespaceThreshold"].as_u64(), Some(0), "{label}");
+            assert_eq!(path_cfg["tools"]["commands"].as_bool(), Some(false), "{label}");
+            let path_mcp: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path_dir.path().join("mcp.json")).unwrap()).unwrap();
+            assert!(path_mcp["mcpServers"]["world"].is_object(), "{label}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
     pub(crate) fn options<'a>(dir: &'a std::path::Path, prompt: &'a str, model: &'a str, session: Option<&'a str>, fork: bool) -> CliOptions<'a> {
@@ -2895,6 +3000,17 @@ pub(crate) mod tests {
         assert!((cost_after - cost_before - 0.25).abs() < 1e-9);
     }
 
+    #[test]
+    fn omp_compaction_asks_for_a_bounded_summary_and_measures_only_that_summary() {
+        assert_eq!(super::compact_request(), serde_json::json!({ "type": "compact", "customInstructions": crate::cli::COMPACT_INSTRUCTIONS }));
+        let compacted = serde_json::json!({ "summary": "x".repeat(20_000), "tokensBefore": 79_413 });
+        let sizes = super::compaction_sizes(&compacted, Some(70_000), Some(21_390));
+        assert_eq!((sizes.pre_tokens, sizes.post_tokens, sizes.summary_tokens), (Some(79_413), Some(21_390), Some(5_000)));
+        let unmeasured = super::compaction_sizes(&serde_json::json!({}), Some(0), Some(0));
+        assert_eq!(unmeasured, Default::default());
+        assert_eq!(super::compaction_sizes(&serde_json::Value::Null, Some(150_000), Some(150_000)), Default::default(), "nothing was compacted");
+    }
+
     #[tokio::test]
     #[ignore]
     async fn live_omp_compact() {
@@ -3065,17 +3181,24 @@ mod unsaved_session_tests {
         .to_string();
         let abort_ok = r#"{"type":"response","id":"abort-retry-1","command":"abort_retry","success":true}"#.to_string();
         let aborted_prompt = r#"{"type":"prompt_result","id":"prompt-0","status":"error","error":{"message":"aborted"}}"#.to_string();
-        let compact_ok = r#"{"type":"response","id":"compact-stall-2","command":"compact","success":true,"data":{"tokensBefore":260000}}"#.to_string();
+        let compact_ok = r#"{"type":"response","id":"compact-stall-2","command":"compact","success":true,"data":{"tokensBefore":260000,"summary":"short"}}"#.to_string();
         let final_done = r#"{"type":"prompt_result","id":"prompt-3","status":"ok"}"#.to_string();
         let mut child = fake_omp(&[big_turn, stall_retry(1), abort_ok, aborted_prompt, compact_ok, answer("finished after compact"), final_done]);
         let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
         let dir = std::env::temp_dir();
         let opts = super::tests::options(&dir, "go", "google-vertex/gemini-4-neon", None, false);
         let mut stdin = Vec::new();
-        let turn = super::drive(&mut stdin, &mut out, &opts, &mut None, &mut 1, std::time::Instant::now(), None)
-            .await
-            .unwrap();
+        let sink = crate::cli::CompactionSink::default();
+        let turn = crate::cli::collect_compaction(
+            sink.clone(),
+            super::drive(&mut stdin, &mut out, &opts, &mut None, &mut 1, std::time::Instant::now(), None),
+        )
+        .await
+        .unwrap();
+        let stats = sink.lock().unwrap().expect("measured");
+        assert_eq!((stats.pre_tokens, stats.summary_tokens, stats.failed), (Some(260_000), Some(1), false));
         let sent_frames = String::from_utf8(stdin).unwrap();
+        assert!(sent_frames.contains(crate::cli::COMPACT_INSTRUCTIONS), "{sent_frames}");
         assert!(sent_frames.contains(r#""type":"abort_retry""#), "{sent_frames}");
         assert!(sent_frames.contains(r#""type":"compact""#), "{sent_frames}");
         assert!(sent_frames.contains("Context was compacted after a provider stream stall"), "{sent_frames}");

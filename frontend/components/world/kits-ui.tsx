@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { AnimatePresence, motion } from "motion/react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowsClockwise,
@@ -41,9 +42,11 @@ import {
 import { SubmitMarketplaceDialog } from "./marketplace-panel";
 import { qk } from "@/lib/query-keys";
 import { cn } from "@/lib/utils";
-import { BTN_DANGER_GHOST, BTN_GHOST, BTN_PRIMARY, BTN_PRIMARY_SM, BTN_SECONDARY, BTN_SECONDARY_SM, INPUT, ITEM_CARD, MODAL, SCRIM } from "./styles";
+import { BTN_DANGER_GHOST_SM, BTN_GHOST, BTN_GHOST_SM, BTN_PRIMARY, BTN_PRIMARY_SM, BTN_SECONDARY, BTN_SECONDARY_SM, INPUT, ITEM_CARD, MODAL, PILL_DANGER, PILL_OK, PILL_WARN, SCRIM } from "./styles";
+import { MODAL_MOTION, SCRIM_MOTION } from "./motion";
 import { Shimmer } from "./shimmer";
-import { EmptyState } from "./settings-shell";
+import { LoadingState, StateReveal } from "./skeleton";
+import { CloseButton, EmptyState } from "./settings-shell";
 import { TextArea, Checkbox } from "./controls";
 import { SOLO } from "@/lib/edition";
 function ShareKitDialogBody({
@@ -115,24 +118,37 @@ function ShareKitDialogBody({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  if (typeof document === "undefined") return null;
-  return createPortal(
-    <div className={cn(SCRIM, "z-95")} onClick={onClose} role="dialog" aria-modal="true" aria-label={`Share ${kind} setup`}>
-      <div className={cn(MODAL, "max-w-lg p-5")} onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h2 className="text-w-md font-semibold text-w-strong">Share {kind} setup</h2>
-            <p className="mt-0.5 text-w-xs text-w-muted">
+  return (
+    <motion.div
+      {...SCRIM_MOTION}
+      className={cn(SCRIM, "z-95")}
+      onPointerDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <motion.div
+        {...MODAL_MOTION}
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Share ${kind} setup`}
+        className={cn(MODAL, "flex max-h-[85dvh] max-w-lg flex-col overflow-hidden")}
+      >
+        <header className="flex shrink-0 items-start gap-3 border-b border-w-line px-5 py-4">
+          <span aria-hidden className="grid size-10 shrink-0 place-items-center rounded-xl border-2 border-w-ink bg-w-aqua text-w-link shadow-[0_2px_0_rgb(var(--w-ink))]">
+            <ShareNetwork size={19} weight="duotone" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <h2 className="text-w-lg font-semibold leading-tight text-w-strong">Share {kind} setup</h2>
+            <p className="mt-0.5 text-w-xs leading-relaxed text-w-muted">
               Freezes persona, rules, skills, masked MCP servers, schedules and watches. Chats, notes, tasks and keys are never shared.
             </p>
           </div>
-          <button type="button" onClick={onClose} aria-label="Close" className={BTN_GHOST}>
-            <X size={16} weight="bold" />
-          </button>
-        </div>
+          <CloseButton onClose={onClose} />
+        </header>
 
         {published ? (
-          <div className="mt-4 space-y-4">
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
             <div className="rounded-lg border-2 border-w-ok/60 bg-w-mint/45 p-3.5">
               <p className="text-w-sm font-semibold text-w-strong">Share link ready (v{published.version})</p>
               <p className="mt-1 break-all font-mono text-w-xs text-w-text">{published.url}</p>
@@ -158,7 +174,8 @@ function ShareKitDialogBody({
                 </ul>
               </div>
             )}
-            <div className="flex flex-wrap items-center gap-2">
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-2 border-t-2 border-dashed border-w-line2 bg-w-sand/30 px-5 py-3.5">
               <button type="button" onClick={() => void copyLink(published.url)} className={BTN_PRIMARY}>
                 {copied ? <Check size={15} weight="bold" /> : <Copy size={15} weight="bold" />}
                 {copied ? "Copied link" : "Copy link"}
@@ -178,7 +195,8 @@ function ShareKitDialogBody({
             </div>
           </div>
         ) : (
-          <form onSubmit={submit} className="mt-4 space-y-3">
+          <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
+            <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto p-5">
             <label className="block space-y-1">
               <span className="text-w-xs font-semibold text-w-strong">Title</span>
               <input className={cn(INPUT, "w-full")} value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Setup title" maxLength={120} required />
@@ -231,7 +249,8 @@ function ShareKitDialogBody({
               </div>
             )}
 
-            <div className="flex justify-end gap-2 pt-2">
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t-2 border-dashed border-w-line2 bg-w-sand/30 px-5 py-3.5">
               <button type="button" onClick={onClose} className={BTN_SECONDARY}>
                 Cancel
               </button>
@@ -242,9 +261,8 @@ function ShareKitDialogBody({
             </div>
           </form>
         )}
-      </div>
-    </div>,
-    document.body,
+      </motion.div>
+    </motion.div>
   );
 }
 
@@ -275,34 +293,28 @@ export function ShareKitButton({
         <ShareNetwork size={14} weight="bold" />
         Share setup
       </button>
-      {open && (
-        <ShareKitDialogBody
-          kind={kind}
-          sourceId={sourceId}
-          defaultTitle={defaultTitle}
-          defaultSummary={defaultSummary}
-          onClose={() => setOpen(false)}
-        />
-      )}
+      {typeof document !== "undefined" &&
+        createPortal(
+          <AnimatePresence>
+            {open && (
+              <ShareKitDialogBody
+                key="share-kit"
+                kind={kind}
+                sourceId={sourceId}
+                defaultTitle={defaultTitle}
+                defaultSummary={defaultSummary}
+                onClose={() => setOpen(false)}
+              />
+            )}
+          </AnimatePresence>,
+          document.body,
+        )}
     </>
   );
 }
 
 function KitsSkeleton() {
-  return (
-    <div className="space-y-3" aria-busy="true" aria-label="Loading shared setups">
-      {[0].map((idx) => (
-        <div key={idx} className={cn(ITEM_CARD, "space-y-2.5 p-4")}>
-          <div className="h-4 w-44 rounded bg-w-sand" />
-          <div className="h-3 w-72 rounded bg-w-sand/70" />
-          <div className="flex gap-2 pt-1">
-            <div className="h-7 w-24 rounded bg-w-sand/80" />
-            <div className="h-7 w-24 rounded bg-w-sand/60" />
-          </div>
-        </div>
-      ))}
-    </div>
-  );
+  return <LoadingState label="Loading shared setups" rows={2} />;
 }
 
 export function SharedKitsSection() {
@@ -434,6 +446,7 @@ export function SharedKitsSection() {
           {error}
         </p>
       )}
+      <StateReveal stateKey={isLoading ? "loading" : isError ? "error" : !kits || kits.length === 0 ? "empty" : "ready"}>
       {isLoading ? (
         <KitsSkeleton />
       ) : isError ? (
@@ -464,7 +477,15 @@ export function SharedKitsSection() {
                         {kit.kind === "team" ? "Team setup" : kit.kind === "skill" ? "Skill setup" : "Agent setup"} · v{kit.version} · {kit.install_count} {kit.install_count === 1 ? "install" : "installs"}
                       </span>
                       {kit.marketplace_status && kit.marketplace_status !== "unlisted" && (
-                        <span className="rounded border border-w-line bg-w-sand/70 px-1.5 py-0.5 text-w-2xs font-semibold text-w-strong">
+                        <span
+                          className={
+                            kit.marketplace_status === "approved"
+                              ? PILL_OK
+                              : kit.marketplace_status === "pending_review"
+                                ? PILL_WARN
+                                : PILL_DANGER
+                          }
+                        >
                           {kit.marketplace_status === "pending_review"
                             ? "Pending review"
                             : kit.marketplace_status === "approved"
@@ -508,13 +529,13 @@ export function SharedKitsSection() {
                           type="button"
                           onClick={() => void republish(kit)}
                           disabled={busyId === kit.id}
-                          className={BTN_GHOST}
+                          className={BTN_GHOST_SM}
                           title="Update frozen snapshot from current agent, team, or skill"
                         >
                           <ArrowsClockwise size={14} weight="bold" />
                           {busyId === kit.id ? <Shimmer>Updating</Shimmer> : "Update"}
                         </button>
-                        <button type="button" onClick={() => void revoke(kit)} className={BTN_DANGER_GHOST}>
+                        <button type="button" onClick={() => void revoke(kit)} className={BTN_DANGER_GHOST_SM}>
                           <Trash size={14} weight="bold" />
                           Revoke
                         </button>
@@ -527,6 +548,7 @@ export function SharedKitsSection() {
           })}
         </ul>
       )}
+      </StateReveal>
       {fileSnapshot && (
         <InstallKitModal
           initialSnapshot={fileSnapshot}
@@ -566,7 +588,7 @@ export function InstallKitModal({
   const queryClient = useQueryClient();
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [input, setInput] = useState(initialKit ?? "");
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(() => Boolean(initialKit && !initialSnapshot));
   const [installing, setInstalling] = useState(false);
   const [trusted, setTrusted] = useState(false);
   const [preview, setPreview] = useState<PublicKitPreview | null>(initialSnapshot ?? null);
@@ -672,30 +694,42 @@ export function InstallKitModal({
     }
   };
 
-  if (typeof document === "undefined") return null;
-
-  return createPortal(
-    <div className={cn(SCRIM, "z-95")} onClick={onClose} role="dialog" aria-modal="true" aria-label="Install shared setup">
-      <div className={cn(MODAL, "max-h-[85dvh] max-w-2xl overflow-y-auto p-5")} onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h2 className="text-w-md font-semibold text-w-strong">Install shared setup</h2>
-            <p className="mt-0.5 text-w-xs text-w-muted">
+  return (
+    <motion.div
+      {...SCRIM_MOTION}
+      className={cn(SCRIM, "z-95")}
+      onPointerDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <motion.div
+        {...MODAL_MOTION}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Install shared setup"
+        className={cn(MODAL, "flex max-h-[85dvh] max-w-2xl flex-col overflow-hidden")}
+      >
+        <header className="flex shrink-0 items-start gap-3 border-b border-w-line px-5 py-4">
+          <span aria-hidden className="grid size-10 shrink-0 place-items-center rounded-xl border-2 border-w-ink bg-w-aqua text-w-link shadow-[0_2px_0_rgb(var(--w-ink))]">
+            <DownloadSimple size={19} weight="duotone" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <h2 className="text-w-lg font-semibold leading-tight text-w-strong">Install shared setup</h2>
+            <p className="mt-0.5 text-w-xs leading-relaxed text-w-muted">
               Agents start private in read-only approval mode with no elevated permissions. Script and HTTP schedules start paused.
             </p>
           </div>
-          <button type="button" onClick={onClose} aria-label="Close" className={BTN_GHOST}>
-            <X size={16} weight="bold" />
-          </button>
-        </div>
+          <CloseButton onClose={onClose} />
+        </header>
 
+        <div className="min-h-0 flex-1 overflow-y-auto p-5">
         {!result && (
           <form
             onSubmit={(e) => {
               e.preventDefault();
               void loadPreview(input);
             }}
-            className="mt-4 flex flex-wrap items-center gap-2"
+            className="flex flex-wrap items-center gap-2"
           >
             <input
               className={cn(INPUT, "min-w-0 flex-1")}
@@ -894,9 +928,9 @@ export function InstallKitModal({
             </div>
           </div>
         )}
-      </div>
-    </div>,
-    document.body,
+        </div>
+      </motion.div>
+    </motion.div>
   );
 }
 
@@ -920,14 +954,19 @@ export function KitInstallHost({ onInstalled }: { onInstalled?: () => void }) {
     return () => window.removeEventListener(OPEN_KIT_EVENT, onOpen);
   }, []);
 
-  if (!request) return null;
-  return (
-    <InstallKitModal
-      key={request.id}
-      initialKit={request.kit}
-      onClose={() => setRequest(null)}
-      onInstalled={onInstalled}
-    />
+  if (typeof document === "undefined") return null;
+  return createPortal(
+    <AnimatePresence>
+      {request && (
+        <InstallKitModal
+          key={request.id}
+          initialKit={request.kit}
+          onClose={() => setRequest(null)}
+          onInstalled={onInstalled}
+        />
+      )}
+    </AnimatePresence>,
+    document.body,
   );
 }
 

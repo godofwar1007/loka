@@ -1,11 +1,11 @@
 "use client";
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { ArrowCounterClockwise, X } from "@phosphor-icons/react";
+import { ArrowCounterClockwise, Keyboard, X } from "@phosphor-icons/react";
 import { motion } from "motion/react";
 import { MODAL_MOTION, SCRIM_MOTION } from "./motion";
 import { cn } from "@/lib/utils";
-import { MODAL, SCRIM, PIXEL } from "./styles";
+import { MODAL, SCRIM } from "./styles";
 import { Keys, isMac } from "./keycap";
 import { BTN_SECONDARY_SM, FOCUS } from "./styles";
 import { SHORTCUTS_EVENT, SHORTCUTS_KEY, SHORTCUT_ACTIONS, bindingConflict, comboFromEvent, comboKeys, currentBindings, forgetBindings, saveBindings, type ShortcutBindings, type ShortcutId } from "@/lib/shortcuts";
@@ -252,16 +252,26 @@ export function ShortcutSheet({ onClose }: { onClose: () => void }) {
         role="dialog"
         aria-modal="true"
         aria-label="Keyboard shortcuts"
-        className={cn(MODAL, "max-h-[85vh] max-w-md p-4 sm:p-5")}
+        className={cn(MODAL, "flex max-h-[85vh] max-w-md flex-col overflow-hidden")}
       >
-        <div className="mb-3 flex items-center justify-between gap-3">
-          <h2 className={cn(PIXEL, "text-w-xl leading-none text-w-strong")}>Keyboard shortcuts</h2>
+        <header className="flex shrink-0 items-start gap-3 border-b border-w-line px-5 py-4">
+          <span aria-hidden className="grid size-10 shrink-0 place-items-center rounded-xl border-2 border-w-ink bg-w-aqua text-w-link shadow-[0_2px_0_rgb(var(--w-ink))]">
+            <Keyboard size={19} weight="duotone" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <h2 className="text-w-lg font-semibold leading-tight text-w-strong">Keyboard shortcuts</h2>
+            <p className="mt-0.5 text-w-xs text-w-muted">Navigate and trigger actions from anywhere.</p>
+          </div>
           <button ref={closeRef} type="button" onClick={onClose} aria-label="Close" className={CLOSE_BTN}>
             <X size={16} weight="bold" />
           </button>
+        </header>
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+          <ShortcutList />
         </div>
-        <ShortcutList />
-        <p className="mt-3 text-w-xs text-w-muted">Letter keys work when you are not typing in a field.</p>
+        <div className="shrink-0 border-t-2 border-dashed border-w-line2 bg-w-sand/30 px-5 py-3">
+          <p className="text-w-xs text-w-muted">Letter keys work when you are not typing in a field.</p>
+        </div>
       </motion.div>
     </motion.div>
   );

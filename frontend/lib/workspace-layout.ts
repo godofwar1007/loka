@@ -1,3 +1,4 @@
+import { orgStorageKey } from "./org-storage.ts";
 export const RAIL_TABS = ["room", "decisions", "people", "chat"] as const;
 
 export type RailTab = (typeof RAIL_TABS)[number];
@@ -31,8 +32,8 @@ const ID = /^[A-Za-z0-9-]{6,64}$/;
 
 const id = (value: unknown): string | null => (typeof value === "string" && ID.test(value) ? value : null);
 
-export function layoutKey(userId: string | null): string {
-  return `world.workspace.${userId ?? "anon"}`;
+export function layoutKey(userId: string | null, orgId?: string | null): string {
+  return orgStorageKey("world.workspace", userId, orgId);
 }
 
 function layoutOf(value: unknown): WorkspaceLayout & { at: number; chatSet?: boolean } {

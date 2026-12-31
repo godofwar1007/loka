@@ -1,7 +1,7 @@
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { choiceAnswers, needsYouItems, questionContext, questionLabel, uiReplyChoices, withoutReplyButtons } from "./needs-you.ts";
-
+import { askAllowsReply, choiceAnswers, needsYouItems, questionContext, questionLabel, uiReplyChoices, withoutReplyButtons } from "./needs-you.ts";
 const anchor = (id, extra = {}) => ({
   id,
   agent_id: "a1",
@@ -128,4 +128,60 @@ test("card reply buttons become dock choices and leave the card", () => {
   const answered = choiceAnswers([...messages, message("m2", { author_kind: "user", body: "Keep both, but only for bodies", meta: { answers: "m1" } })]);
   assert.equal(answered.byAsk.get("m1"), "Bodies only");
   assert.ok(answered.folded.has("m2"));
+});
+
+test("t3 user_input cards with allow_reply render a free-text reply box with or without choices", () => {
+  const freeTextMeta = {
+    kind: "ask",
+    choices: [],
+    t3_runtime_request: {
+      request_id: "req-q-1",
+      kind: "user_input",
+      device_id: "dev-1",
+      thread_id: "thr-1",
+      allow_reply: true,
+      question_ids: ["q1"],
+    },
+  };
+  const presetMeta = {
+    kind: "ask",
+    choices: ["Postgres", "SQLite"],
+    t3_runtime_request: {
+      request_id: "req-q-2",
+      kind: "user_input",
+      device_id: "dev-1",
+      thread_id: "thr-1",
+      allow_reply: true,
+      question_ids: ["q2"],
+    },
+  };
+  const approvalMeta = {
+    kind: "ask",
+    choices: ["Allow once", "Allow for session", "Deny"],
+    t3_runtime_request: {
+      request_id: "req-cmd-1",
+      kind: "command_execution",
+      device_id: "dev-1",
+      thread_id: "thr-1",
+      allow_reply: false,
+    },
+  };
+
+  assert.equal(askAllowsReply(freeTextMeta), true);
+  assert.equal(askAllowsReply(presetMeta), true);
+  assert.equal(askAllowsReply(approvalMeta), false);
+  assert.equal(askAllowsReply({ kind: "ask", choices: ["Yes", "No"] }), false);
+
+  const messages = [message("m1", { body: "Which target region should we use?", meta: freeTextMeta })];
+  const items = needsYouItems([], messages, new Set());
+  assert.equal(items.length, 1);
+  assert.equal(items[0].id, "m1");
+  assert.equal(items[0].ask, true);
+  assert.deepEqual(items[0].choices, []);
+
+  const dialogSource = readFileSync(new URL("../components/world/shell/agent-dialog.tsx", import.meta.url), "utf8");
+  const chatKitSource = readFileSync(new URL("../components/world/chat-kit.tsx", import.meta.url), "utf8");
+  assert.match(dialogSource, /allowReply=\{askAllowsReply\(m\.meta\)\}/);
+  assert.match(chatKitSource, /if \(\(!choices\.length && !allowReply\) \|\| answered\) return null;/);
+  assert.match(chatKitSource, /\{allowReply && \(replying \|\| !choices\.length\) && \(/);
 });

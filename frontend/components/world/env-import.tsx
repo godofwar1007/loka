@@ -112,20 +112,23 @@ export function EnvImportDialog({
         role="dialog"
         aria-modal="true"
         aria-label="Import a .env file"
-        className={cn(MODAL, "flex max-h-full max-w-2xl flex-col gap-3 p-4")}
+        className={cn(MODAL, "flex max-h-full max-w-2xl flex-col overflow-hidden")}
       >
-        <div className="flex items-center justify-between gap-2">
-          <p className="flex items-center gap-2 text-w-sm font-semibold text-w-strong">
-            <FileArrowUp size={18} weight="bold" />
-            Import a .env file
-          </p>
+        <header className="flex shrink-0 items-start gap-3 border-b border-w-line px-5 py-4">
+          <span aria-hidden className="grid size-10 shrink-0 place-items-center rounded-xl border-2 border-w-ink bg-w-aqua text-w-link shadow-[0_2px_0_rgb(var(--w-ink))]">
+            <FileArrowUp size={19} weight="duotone" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <h2 className="text-w-lg font-semibold leading-tight text-w-strong">Import a .env file</h2>
+            <p className="mt-0.5 text-w-xs leading-relaxed text-w-muted">
+              Paste NAME=value lines. Values are encrypted when saved, never shown again, and never kept in this browser.
+            </p>
+          </div>
           <button type="button" onClick={dismiss} disabled={busy} aria-label="Close" className={CLOSE_BTN}>
             <X size={16} weight="bold" />
           </button>
-        </div>
-        <p className="text-w-xs text-w-text2">
-          Paste NAME=value lines. Values are encrypted when saved, never shown again, and never kept in this browser.
-        </p>
+        </header>
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-5">
         <TextArea
           minRows={5}
           maxRows={20}
@@ -229,7 +232,8 @@ export function EnvImportDialog({
             {error}
           </p>
         )}
-        <div className="flex justify-end gap-2">
+        </div>
+        <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t-2 border-dashed border-w-line2 bg-w-sand/30 px-5 py-3.5">
           <button type="button" onClick={dismiss} disabled={busy} className={BTN_SECONDARY}>
             Cancel
           </button>

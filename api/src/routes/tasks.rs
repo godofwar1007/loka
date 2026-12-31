@@ -53,10 +53,11 @@ pub struct CreateTask {
 pub async fn list(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<loka_shared::access::Viewer>,
 ) -> Result<Json<Vec<loka_shared::models::AgentTask>>, StatusCode> {
     let tasks = state
         .db
-        .list_tasks_for_user(user.0)
+        .list_tasks_for_user_in_org(user.0, viewer.org())
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(tasks))

@@ -2,6 +2,7 @@
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CaretRight, Check, Copy, WarningCircle } from "@phosphor-icons/react";
+import { formatDurationMs } from "@/lib/duration";
 import { computeActivityLanes, type ActivityLaneMeta } from "@/lib/activity-log";
 import { cn } from "@/lib/utils";
 import { useCopy } from "@/lib/copy";
@@ -332,14 +333,6 @@ function formatInputDetail(input: unknown): string {
   }
 }
 
-function formatMs(ms: number): string {
-  if (ms < 1000) return `${ms}ms`;
-  if (ms < 10000) return `${(ms / 1000).toFixed(ms % 1000 ? 1 : 0)}s`;
-  const secs = Math.round(ms / 1000);
-  if (secs < 60) return `${secs}s`;
-  return `${Math.floor(secs / 60)}m ${secs % 60}s`;
-}
-
 function TranscriptStepRow({
   step,
   laneMeta,
@@ -386,19 +379,19 @@ function TranscriptStepRow({
             step.is_error && "text-w-danger",
           )}
         >
-          <ToolKindIcon kind={kind} size={13} className={step.is_error ? "text-w-danger" : undefined} />
+          <ToolKindIcon kind={kind} size={12} className={step.is_error ? "text-w-danger" : undefined} />
           <span className="shrink-0 font-medium text-w-strong">{verb}</span>
           {preview && <ActivityStepPreview kind={kind} preview={preview} />}
           <span className="ml-auto flex shrink-0 items-center gap-2 pl-2">
             {typeof step.duration_ms === "number" && (
-              <span className="font-mono text-w-3xs tabular-nums text-w-faint">
-                {formatMs(step.duration_ms)}
+              <span className="text-w-3xs tabular-nums text-w-faint">
+                {formatDurationMs(step.duration_ms)}
               </span>
             )}
             {step.is_error ? (
               <WarningCircle size={12} weight="fill" aria-hidden className="text-w-danger" />
             ) : output ? (
-              <Check size={11} weight="bold" aria-hidden className="text-w-ok/85" />
+              <Check size={12} weight="bold" aria-hidden className="text-w-ok/85" />
             ) : null}
             {expandable && (
               <span
@@ -504,13 +497,13 @@ export function TranscriptToolGroup({ tools }: { tools: ToolBlock[] }) {
           </span>
         )}
         {totalMs > 0 && (
-          <span className="hidden shrink-0 font-mono text-w-2xs tabular-nums text-w-muted @sm/tools:inline">{formatMs(totalMs)}</span>
+          <span className="hidden shrink-0 text-w-2xs tabular-nums text-w-muted @sm/tools:inline">{formatDurationMs(totalMs)}</span>
         )}
-        <span className="shrink-0 rounded-[0.3125rem] border border-w-line bg-w-paper px-1.5 py-0.5 font-mono text-w-3xs font-semibold tabular-nums text-w-muted">
+        <span className="shrink-0 rounded-[0.3125rem] border border-w-line bg-w-paper px-1.5 py-0.5 text-w-3xs font-semibold tabular-nums text-w-muted">
           {tools.length} {tools.length === 1 ? "step" : "steps"}
         </span>
         <span className={cn("shrink-0 text-w-faint transition-transform duration-200 ease-w-out group-hover:text-w-strong motion-reduce:transition-none", open && "rotate-90 text-w-text2")}>
-          <CaretRight size={11} weight="bold" />
+          <CaretRight size={12} weight="bold" />
         </span>
       </button>
       <CollapsibleContent open={open}>

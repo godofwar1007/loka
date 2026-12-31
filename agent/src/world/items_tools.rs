@@ -173,9 +173,11 @@ pub async fn call(store: &WorldStore, caller: &WorldAgent, name: &str, args: &Va
             let then = arg("then").map(str::trim).filter(|t| !t.is_empty());
             if then.is_none() {
                 let owner = owner.ok_or_else(|| anyhow!("you have no person to set a timer for"))?;
+                let org = caller.org_id.ok_or_else(|| anyhow!("you have no organization for the timer"))?;
                 let todo = store
                     .add_todo(NewTodo {
                         owner_user_id: owner,
+                        org_id: org,
                         text: label,
                         priority: None,
                         added_by_agent: Some(caller.id),
@@ -424,6 +426,7 @@ pub async fn call(store: &WorldStore, caller: &WorldAgent, name: &str, args: &Va
         }
         "add_todo" => {
             let owner = owner.ok_or_else(|| anyhow!("you have no person to keep a list for"))?;
+            let org = caller.org_id.ok_or_else(|| anyhow!("you have no organization for the list"))?;
             let text = arg("text").ok_or_else(|| anyhow!("text is required"))?.to_string();
             let nudge_at = match args.get("nudge_in_minutes").and_then(Value::as_f64) {
                 Some(m) if m > 0.0 => Some(Utc::now() + Duration::milliseconds((m * 60_000.0) as i64)),
@@ -439,6 +442,7 @@ pub async fn call(store: &WorldStore, caller: &WorldAgent, name: &str, args: &Va
             let todo = store
                 .add_todo(NewTodo {
                     owner_user_id: owner,
+                    org_id: org,
                     text,
                     priority: priority_from(args.get("priority")),
                     added_by_agent: Some(caller.id),
@@ -456,11 +460,12 @@ pub async fn call(store: &WorldStore, caller: &WorldAgent, name: &str, args: &Va
         }
         "suggest_actions" => {
             let owner = owner.ok_or_else(|| anyhow!("you have no person to keep a list for"))?;
+            let org = caller.org_id.ok_or_else(|| anyhow!("you have no organization for the list"))?;
             let key = arg("todo").ok_or_else(|| anyhow!("todo is required"))?;
-            let todo = store.find_todo(owner, key).await?.ok_or_else(|| anyhow!("no to-do matches {key}"))?;
+            let todo = store.find_todo(owner, org, key).await?.ok_or_else(|| anyhow!("no to-do matches {key}"))?;
             let proposals = parse_todo_actions(args)?.unwrap_or_default();
             let by = TodoActor { agent: Some(caller.id), user: None };
-            let todo = store.set_todo_proposals(todo.id, &proposals, by).await?.ok_or_else(|| anyhow!("that to-do is gone"))?;
+            let todo = store.set_todo_proposals(todo.id, org, &proposals, by).await?.ok_or_else(|| anyhow!("that to-do is gone"))?;
             Ok(if proposals.is_empty() {
                 format!("Cleared the suggested actions on \"{}\".", todo.text)
             } else {
@@ -469,8 +474,9 @@ pub async fn call(store: &WorldStore, caller: &WorldAgent, name: &str, args: &Va
         }
         "list_todos" => {
             let owner = owner.ok_or_else(|| anyhow!("you have no person to keep a list for"))?;
+            let org = caller.org_id.ok_or_else(|| anyhow!("you have no organization for the list"))?;
             let days = if args.get("include_done").and_then(Value::as_bool) == Some(true) { 7 } else { 0 };
-            let todos = store.todos_for(owner, days).await?;
+            let todos = store.todos_for(owner, org, days).await?;
             if todos.is_empty() {
                 return Ok("Their To do list is empty.".into());
             }
@@ -478,11 +484,12 @@ pub async fn call(store: &WorldStore, caller: &WorldAgent, name: &str, args: &Va
         }
         "complete_todo" | "snooze_todo" => {
             let owner = owner.ok_or_else(|| anyhow!("you have no person to keep a list for"))?;
+            let org = caller.org_id.ok_or_else(|| anyhow!("you have no organization for the list"))?;
             let key = arg("todo").ok_or_else(|| anyhow!("todo is required"))?;
-            let todo = store.find_todo(owner, key).await?.ok_or_else(|| anyhow!("no to-do matches {key}"))?;
+            let todo = store.find_todo(owner, org, key).await?.ok_or_else(|| anyhow!("no to-do matches {key}"))?;
             let by = TodoActor { agent: Some(caller.id), user: None };
             if name == "complete_todo" {
-                store.set_todo_status(todo.id, "done", by).await?;
+                store.set_todo_status(todo.id, org, "done", by).await?;
                 return Ok(format!("Struck off \"{}\".", todo.text));
             }
             let until = match (args.get("minutes").and_then(Value::as_f64), parse_time(arg("until"))?) {
@@ -490,17 +497,18 @@ pub async fn call(store: &WorldStore, caller: &WorldAgent, name: &str, args: &Va
                 (_, Some(at)) => at,
                 _ => bail!("give minutes or until"),
             };
-            store.snooze_todo(todo.id, until, by).await?;
+            store.snooze_todo(todo.id, org, until, by).await?;
             Ok(format!("Next ping for \"{}\" is {} UTC.", todo.text, until.format("%Y-%m-%d %H:%M")))
         }
         "update_todo" => {
             let owner = owner.ok_or_else(|| anyhow!("you have no person to keep a list for"))?;
+            let org = caller.org_id.ok_or_else(|| anyhow!("you have no organization for the list"))?;
             let key = arg("todo").ok_or_else(|| anyhow!("todo is required"))?;
-            let todo = store.find_todo(owner, key).await?.ok_or_else(|| anyhow!("no to-do matches {key}"))?;
+            let todo = store.find_todo(owner, org, key).await?.ok_or_else(|| anyhow!("no to-do matches {key}"))?;
             let by = TodoActor { agent: Some(caller.id), user: None };
             let flag = |k: &str| args.get(k).and_then(Value::as_bool) == Some(true);
             if flag("drop") {
-                store.set_todo_status(todo.id, "dismissed", by).await?;
+                store.set_todo_status(todo.id, org, "dismissed", by).await?;
                 return Ok(format!("Dropped \"{}\" from the list.", todo.text));
             }
             let clearable = |k: &str| -> Result<Option<Option<DateTime<Utc>>>> {
@@ -530,12 +538,12 @@ pub async fn call(store: &WorldStore, caller: &WorldAgent, name: &str, args: &Va
                 bail!("give text, priority, due_at, nudge_at, actions, position, drop or reopen");
             }
             if reopen {
-                store.set_todo_status(todo.id, "open", by).await?;
+                store.set_todo_status(todo.id, org, "open", by).await?;
             }
-            let updated = store.update_todo(todo.id, &patch, by).await?.unwrap_or(todo);
+            let updated = store.update_todo(todo.id, org, &patch, by).await?.unwrap_or(todo);
             if let Some(position) = position {
-                let open: Vec<Uuid> = store.todos_for(owner, 0).await?.into_iter().filter(|t| t.status == "open").map(|t| t.id).collect();
-                store.reorder_todos(owner, &move_to_position(&open, updated.id, position)).await?;
+                let open: Vec<Uuid> = store.todos_for(owner, org, 0).await?.into_iter().filter(|t| t.status == "open").map(|t| t.id).collect();
+                store.reorder_todos(owner, org, &move_to_position(&open, updated.id, position)).await?;
             }
             let action_note = if actions_cleared {
                 " Cleared its suggested actions.".to_string()

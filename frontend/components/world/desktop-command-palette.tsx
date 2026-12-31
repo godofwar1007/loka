@@ -10,7 +10,7 @@ import { runningTerminals, terminalSummaries, watchTerminals, type TerminalDevic
 import { keyProfile, shortcutKeycaps } from "@/lib/terminal-keys";
 import { Command } from "cmdk";
 import Glide from "./glide";
-import { Notepad, ChatsTeardrop, FolderOpen, AppleLogo, Globe, ArrowsClockwise, Crown, ArrowCounterClockwise, Bell, BookOpenText, Buildings, CalendarDots, ChatCircleDots, CheckSquare, CircleHalf, ClockCounterClockwise, Code, Coins, Compass, Star, Desktop, DeviceMobile, DownloadSimple, FileText, FlowArrow, Gavel, GearSix, GraduationCap, Hash, Hammer, House, IdentificationBadge, IdentificationCard, Key, Keyboard, Lightning, ListChecks, MagnifyingGlass, MapTrifold, Microphone, Monitor, Moon, MusicNotes, Pause, PaperPlaneRight, Play, Plugs, Plus, PuzzlePiece, Rss, Scroll, ShareNetwork, SignOut, SkipForward, SlackLogo, Smiley, SpeakerHigh, SpeakerSlash, Square, SquareSplitHorizontal, SquareSplitVertical, SquaresFour, Student, Sun, Sword, TerminalWindow, TextAa, Timer, Trophy, UploadSimple, User, UserCircle, UserSwitch, UsersThree, X, ShieldCheck, ArrowLeft, ArrowRight, ArrowsIn, Broom, HandPalm, Lightbulb, LockKey, Package, Storefront } from "@phosphor-icons/react";
+import { Notepad, ChatsTeardrop, FolderOpen, AppleLogo, Globe, ArrowsClockwise, Crown, ArrowCounterClockwise, Bell, BookOpenText, Buildings, CalendarDots, ChatCircleDots, CheckSquare, CircleHalf, ClockCounterClockwise, Code, Coins, Compass, Star, Desktop, DeviceMobile, DownloadSimple, FileText, FlowArrow, Gavel, GearSix, GraduationCap, Hash, Hammer, House, IdentificationBadge, IdentificationCard, Key, Keyboard, Lightning, ListChecks, MagnifyingGlass, MapTrifold, Microphone, Monitor, Moon, MusicNotes, Pause, PaperPlaneRight, Play, Plugs, Plus, PuzzlePiece, Rss, Scroll, ShareNetwork, SignOut, SkipForward, SlackLogo, Smiley, SpeakerHigh, SpeakerSlash, Square, SquareSplitHorizontal, SquareSplitVertical, SquaresFour, Student, Sun, Sword, TerminalWindow, TextAa, Timer, Trophy, UploadSimple, User, UserCircle, UserSwitch, UsersThree, X, ShieldCheck, ArrowLeft, ArrowRight, ArrowsIn, Broom, HandPalm, Lightbulb, LockKey, Package, Storefront, Tray } from "@phosphor-icons/react";
 import { GitHubMark, SlackMark } from "../brand-marks";
 import { DEFAULT_BINDINGS, comboKeys, type ShortcutId } from "@/lib/shortcuts";
 import { useShortcutBindings } from "./shortcuts";
@@ -51,7 +51,8 @@ import { boardQuests, summaryText } from "@/lib/quest-board";
 import { useLiveQuests } from "./live-quests";
 import { needsYouFirst, questNeedsYou } from "@/lib/quest-status";
 import { OPEN_WORKSPACE } from "@/lib/workspace-layout";
-
+import { ConnectionMark, deviceConnection } from "./connection-mark";
+import { requestT3Pair, t3DeviceHost } from "@/lib/t3-devices";
 import { paletteScore, TELL, termsScore, words } from "@/lib/palette-search";
 
 export { paletteScore, TELL };
@@ -522,7 +523,8 @@ export function DesktopCommandPalette({
     { id: "usage", label: "Usage and daily budgets", hint: "", icon: Coins, available: canWrite, run: go({ kind: "surface", surface: "usage" }), keywords: "cost spend money tokens budget limits market" },
     { id: "schedules", label: "Schedules and routines", hint: "", icon: CalendarDots, available: canWrite, run: go({ kind: "surface", surface: "schedules" }), keywords: "cron heartbeat timers clock tower" },
     { id: "feeds", label: "Feeds and webhooks", hint: "", icon: Rss, available: canWrite, run: go({ kind: "surface", surface: "feeds" }), keywords: "rss observatory" },
-    { id: "devices", label: "Manage execution devices", hint: "", icon: DeviceMobile, available: canWrite, run: onOpenDevices, keywords: "runners mac computers machines" },
+    { id: "devices", label: "Manage execution devices", hint: "", icon: DeviceMobile, available: canWrite, run: onOpenDevices, keywords: "runners mac computers machines t3code tailscale" },
+    { id: "connect-t3code", label: "Connect T3 Code server", hint: "", icon: Plugs, available: canWrite, run: () => requestT3Pair(), keywords: "t3code t3 pair tailscale remote server device bridge" },
     { id: "you", label: "Open settings", hint: "Y", icon: GearSix, available: true, run: onOpenYou, keywords: "settings preferences profile account you powers permissions", core: true },
     { id: "new-quest", label: mainAgent ? `New task for ${mainAgent.name}` : "New task", hint: "", icon: Scroll, available: canWrite, run: newQuest, group: "Create", keywords: "create quest task assign work start" },
     { id: "new-practice", label: "New practice with a coach", hint: "", icon: Student, available: canWrite, run: startPractice, group: "Create", keywords: "practise practice japanese kanji kana drawing handwriting sketch coach pencil pen canvas" },
@@ -541,7 +543,8 @@ export function DesktopCommandPalette({
     { id: "set-before-big-work", label: "Before big work", hint: "", icon: FlowArrow, available: canWrite, run: you("main-agent"), group: "Settings", keywords: "ask clarify unclear just build always show plan" },
     { id: "set-input-tags", label: "Needs-you tags", hint: "", icon: ListChecks, available: canWrite, run: you("main-agent", "world-input-tags"), group: "Settings", keywords: "needs you tags categories anchors decision draft reply action review" },
     { id: "set-rules", label: "Rules", hint: "", icon: Scroll, available: true, run: you("rules", "world-rules"), group: "Settings", keywords: "instructions talking working careful sandbox host permissions" },
-    { id: "open-marketplace", label: "Open Marketplace", hint: "", icon: Storefront, available: canRead, run: () => requestView("marketplace"), group: "Settings", keywords: "marketplace community store skills agents teams mcp browse submit review catalog" },
+    { id: "open-inbox", label: "Open Inbox", hint: "", icon: Tray, available: canWrite, run: () => requestView("inbox"), group: "Go to", keywords: "inbox needs you notifications questions approvals mentions reminders" },
+    { id: "open-marketplace", label: "Open Marketplace", hint: "", icon: Storefront, available: canRead, run: () => requestView("marketplace"), group: "Go to", keywords: "marketplace community store skills agents teams mcp browse submit review catalog" },
     { id: "set-kits", label: "Shared setups", hint: "", icon: Package, available: canWrite, run: you("kits"), group: "Settings", keywords: "share kit kits setup tools skills equip agent team template install link" },
     { id: "install-kit", label: "Install shared setup from link", hint: "", icon: DownloadSimple, available: canWrite, run: () => openKitInstall(), group: "Settings", keywords: "install shared setup kit link url file import template" },
     { id: "kit-catalog", label: "Tool and skill catalog", hint: "", icon: Plugs, available: canRead && Boolean(mainAgent ?? agents[0]), run: go({ kind: "catalog", agentId: (mainAgent ?? agents[0])?.id ?? "" }), group: "Settings", keywords: "catalog tools skills mcp servers install linear sentry figma postgres playwright notion github vercel slack" },
@@ -869,7 +872,7 @@ export function DesktopCommandPalette({
                       <span className="min-w-0 truncate font-medium text-w-strong">{cleanAnchorLabel(anchor.input_label)}</span>
                       <span className="min-w-0 flex-1 truncate text-w-xs text-w-muted">{[agent?.name ?? anchor.agent_name, plainExcerpt(anchor.excerpt)].filter(Boolean).join(" · ")}</span>
                     </span>
-                    <span className={cn("shrink-0 font-mono text-w-2xs font-semibold", tone.text)}>
+                    <span className={cn("shrink-0 text-w-2xs font-semibold", tone.text)}>
                       {tag ? tag.label : "Needs you"}
                     </span>
                   </Command.Item>
@@ -939,7 +942,7 @@ export function DesktopCommandPalette({
                             const tag = resolveInputTag(hit.input_tag, inputTags);
                             const tone = tag ? INPUT_TAG_TONE_STYLES[tag.tone] : INPUT_TAG_TONE_STYLES.amber;
                             return (
-                              <span className={cn("shrink-0 font-mono font-semibold", tone.text)}>
+                              <span className={cn("shrink-0 font-semibold", tone.text)}>
                                 {tag ? tag.label : hit.input_label ? cleanAnchorLabel(hit.input_label) : "Needs you"}
                               </span>
                             );
@@ -1157,16 +1160,23 @@ export function DesktopCommandPalette({
               )}
               {(results.devices?.length ?? 0) > 0 && (
                 <HitGroup heading="Devices">
-                  {results.devices?.map((d) => (
-                    <HitRow
-                      key={d.id}
-                      value={`hit:device:${d.id}`}
-                      icon={<Desktop size={16} weight="duotone" className={cn("shrink-0", d.status === "online" ? "text-w-ok" : "text-w-muted")} />}
-                      title={d.name}
-                      detail={`${d.platform === "macos" ? "Mac" : d.platform} · ${d.status}`}
-                      onSelect={jump({ kind: "device", id: d.id })}
-                    />
-                  ))}
+                  {results.devices?.map((d) => {
+                    const isT3 = d.platform === "t3code";
+                    const host = isT3 ? t3DeviceHost(d.remote_url) : null;
+                    const detail = isT3
+                      ? ["T3 Code", d.bridge_name ? `via ${d.bridge_name}` : host, d.status].filter(Boolean).join(" · ")
+                      : `${d.platform === "macos" ? "Mac" : d.platform} · ${d.status}`;
+                    return (
+                      <HitRow
+                        key={d.id}
+                        value={`hit:device:${d.id}`}
+                        icon={<ConnectionMark state={deviceConnection(d.status)} />}
+                        title={d.name}
+                        detail={detail}
+                        onSelect={jump({ kind: "device", id: d.id })}
+                      />
+                    );
+                  })}
                 </HitGroup>
               )}
               {(results.connections?.length ?? 0) > 0 && (
@@ -1283,7 +1293,7 @@ export function DesktopCommandPalette({
                 </Command.Item>
               )}
               {scope.kind === "report" && (
-                <Command.Item value="context:link" onSelect={() => void copyLink(`${window.location.origin}/world?report=${encodeURIComponent(scope.id)}`)} className={ITEM}>
+                <Command.Item value="context:link" onSelect={() => void copyLink(`${window.location.origin}/app?report=${encodeURIComponent(scope.id)}`)} className={ITEM}>
                   <ShareNetwork size={17} weight="bold" className="text-w-link" />
                   <span className="min-w-0 flex-1 truncate">{linkCopied ? "Link copied" : "Copy link to this page"}</span>
                 </Command.Item>

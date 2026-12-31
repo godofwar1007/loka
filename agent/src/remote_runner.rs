@@ -43,6 +43,7 @@ use outbox::{EventSink, Outbox};
 use storage::RunnerStorage;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const CONVERSATION_HANDOVER: Duration = Duration::from_secs(5);
 const GATE_LEASE_WAIT: Duration = Duration::from_secs(10);
 const BROWSER_CLOSE_LIMIT: Duration = Duration::from_secs(30);
 const UPDATE_DRAIN: Duration = Duration::from_secs(20);
@@ -57,6 +58,7 @@ const SHELL_CANCEL_CHECK: Duration = Duration::from_secs(2);
 const CHAT_KINDS: [&str; 7] = ["turn", "aside", "direct", "quick", "action", "script", "check"];
 const WORK_KINDS: [&str; 3] = ["task", "followup", "review"];
 const PUBLISH_KINDS: [&str; 1] = ["publish"];
+const CONVERSATION_KINDS: [&str; 4] = ["turn", "aside", "direct", "quick"];
 const DISK_GATED_KINDS: [&str; 4] = ["task", "followup", "review", "publish"];
 const PUBLISH_SLOTS: usize = 2;
 const MCP_SOCKET: &str = "leases/mcp.sock";
@@ -727,7 +729,6 @@ pub async fn run() -> Result<()> {
     }
     ready.store(true, Ordering::Release);
     health::spawn_self_ping()?;
-    crate::model_catalog::spawn_refresh();
     crate::tools_check::spawn_refresh();
     crate::git::workspace::ensure_loka_key();
     let api: Arc<dyn RunnerTransport> = Arc::new(HttpRunnerTransport {
@@ -786,6 +787,7 @@ pub async fn run() -> Result<()> {
     if crate::key_proxy::enabled() {
         crate::key_proxy::start().await?;
     }
+    crate::model_catalog::spawn_refresh();
     if crate::cmd_hub::enabled() {
         let cmd_sock = root.join("cmd-hub").join(format!("hub-{pid}.sock"));
         let hub = crate::cmd_hub::start(cmd_sock, root.join("cmd-hub")).await?;
@@ -1071,7 +1073,30 @@ async fn runner_loop(
     let nudge = Arc::new(Notify::new());
     let listener = tokio::spawn(wake_stream(api.clone(), wake.clone(), nudge.clone()));
     let _listener = AbortOnDrop(listener);
-    let _rpc_listener = api.http_api().cloned().map(|http| AbortOnDrop(rpc::spawn(http)));
+    let t3_bridge = api.http_api().cloned().and_then(|http| {
+        let bridge_api = Arc::new(crate::runner_transport::HttpBridgeApi::new(http));
+        let secret_store = Arc::new(loka_agent::t3::auth::KeychainSecretStore::new(
+            root.join("t3-secrets"),
+        ));
+        match loka_agent::t3::bridge::T3BridgeManager::new(
+            bridge_api,
+            secret_store,
+            loka_agent::t3::bridge::T3BridgeConfig::default(),
+        ) {
+            Ok(manager) => Some(Arc::new(manager)),
+            Err(error) => {
+                warn!(%error, "Failed to initialize T3 Code bridge manager");
+                None
+            }
+        }
+    });
+    let _t3_bridge_sync = t3_bridge
+        .as_ref()
+        .map(|bridge| AbortOnDrop(bridge.spawn_background()));
+    let _rpc_listener = api
+        .http_api()
+        .cloned()
+        .map(|http| AbortOnDrop(rpc::spawn(http, t3_bridge.clone())));
     let github_switch = github_feed::Switch::new();
     if let Some(http) = api.http_api().cloned() {
         github_feed::spawn(http, root.clone(), github_switch.clone());
@@ -1089,11 +1114,19 @@ async fn runner_loop(
     let mut poll_outage = Outage::new("poll");
     loop {
         if stop_rx.try_recv().is_ok() {
+            drop(_t3_bridge_sync);
+            if let Some(bridge) = &t3_bridge {
+                bridge.shutdown().await;
+            }
             return stop_after_sigterm(api.as_ref(), &root, &warm, &running, &active_progress, &outbox, &freed, &control_dir, &shutting_down).await;
         }
         if control.is_draining() {
             drop(_listener);
             drop(_rpc_listener);
+            drop(_t3_bridge_sync);
+            if let Some(bridge) = &t3_bridge {
+                bridge.shutdown().await;
+            }
             return drain_until_idle(api.as_ref(), &root, &warm, &running, &active_progress, &outbox, &freed, &mut stop_rx, &control_dir, &shutting_down).await;
         }
         let cleanup_due = cleaned_at.elapsed() >= WORKSPACE_CLEANUP_INTERVAL
@@ -1431,15 +1464,27 @@ async fn runner_loop(
         let busy = !running.lock().unwrap().is_empty() || !outbox.finishing().is_empty();
         let idle = idle_wait_for(poll.kinds.is_empty(), disk_low, busy);
         tokio::select! {
-            _ = wake.notified() => {}
+            _ = wake.notified() => {
+                if let Some(bridge) = &t3_bridge {
+                    bridge.wake_all().await;
+                }
+            }
             _ = freed.notified() => {}
             _ = tokio::time::sleep(idle) => {}
             _ = control.drain_requested() => {
                 drop(_listener);
                 drop(_rpc_listener);
+                drop(_t3_bridge_sync);
+                if let Some(bridge) = &t3_bridge {
+                    bridge.shutdown().await;
+                }
                 return drain_until_idle(api.as_ref(), &root, &warm, &running, &active_progress, &outbox, &freed, &mut stop_rx, &control_dir, &shutting_down).await;
             }
             Some(()) = stop_rx.recv() => {
+                drop(_t3_bridge_sync);
+                if let Some(bridge) = &t3_bridge {
+                    bridge.shutdown().await;
+                }
                 return stop_after_sigterm(api.as_ref(), &root, &warm, &running, &active_progress, &outbox, &freed, &control_dir, &shutting_down).await;
             }
         }
@@ -1494,6 +1539,8 @@ async fn execute_shell(api: &dyn RunnerTransport, root: &Path, job: ShellJob) ->
             base_branch: None,
             create: true,
             detached_review: false,
+            folder_path: None,
+            project_id: None,
         },
     )
     .await?;
@@ -1828,6 +1875,7 @@ fn failed_completion(workspace_key: String, error: String) -> RunnerCompletion {
         published_head: None,
         transcript_span: None,
         verify_result: None,
+        compaction: None,
     }
 }
 
@@ -1861,6 +1909,24 @@ fn held_leases(running: &Mutex<BTreeMap<Uuid, String>>, outbox: &Outbox) -> Vec<
     held
 }
 
+
+async fn conversation_turn(job: &RunnerJob) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    static TURNS: std::sync::LazyLock<Mutex<std::collections::HashMap<Uuid, std::sync::Weak<tokio::sync::Mutex<()>>>>> = std::sync::LazyLock::new(Default::default);
+    let session = own_temp_session(job)?;
+    let turn = {
+        let mut turns = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        turns.retain(|_, held| held.strong_count() > 0);
+        match turns.get(&session).and_then(std::sync::Weak::upgrade) {
+            Some(turn) => turn,
+            None => {
+                let turn = Arc::new(tokio::sync::Mutex::new(()));
+                turns.insert(session, Arc::downgrade(&turn));
+                turn
+            }
+        }
+    };
+    tokio::time::timeout(CONVERSATION_HANDOVER, turn.lock_owned()).await.ok()
+}
 
 fn own_temp_session(job: &RunnerJob) -> Option<Uuid> {
     matches!(job.kind.as_str(), "turn" | "direct" | "quick").then_some(job.session_id)
@@ -2062,7 +2128,7 @@ impl LeaseKeeper {
                     first = false;
                     heartbeat.tick().await;
                 } else {
-                    let watch_nudge = task_steer.lock().unwrap().is_some() || DISK_GATED_KINDS.contains(&config.job_kind.as_str());
+                    let watch_nudge = task_steer.lock().unwrap().is_some() || DISK_GATED_KINDS.contains(&config.job_kind.as_str()) || CONVERSATION_KINDS.contains(&config.job_kind.as_str());
                     tokio::select! {
                         _ = heartbeat.tick() => {}
                         _ = task_nudge.notified(), if watch_nudge => {
@@ -2236,11 +2302,13 @@ async fn execute_job(
     progress: Arc<Mutex<RunProgress>>,
 ) -> Result<RunnerCompletion> {
     let job = start_fresh_if_transcript_missing(job, storage);
+    let _conversation = conversation_turn(&job).await;
     let workspace_key = job.workspace.key.clone();
     let state_may_change = Arc::new(AtomicBool::new(false));
     let checkpointed = Arc::new(AtomicBool::new(false));
     let started_session_id = Arc::new(Mutex::new(None));
     let transcript_span: Arc<Mutex<Option<loka_shared::transcripts::TranscriptSpan>>> = Arc::new(Mutex::new(None));
+    let compaction = cli::CompactionSink::default();
     let pids = keeper.pids.clone();
     let keys_changed = keeper.keys_changed.clone();
     let delivered = keeper.delivered.clone();
@@ -2261,6 +2329,7 @@ async fn execute_job(
         checkpointed: checkpointed.clone(),
         started_session_id: started_session_id.clone(),
         transcript_span: transcript_span.clone(),
+        compaction: compaction.clone(),
         pids: pids.clone(),
         progress: progress.clone(),
         steer: steer_receiver,
@@ -2311,6 +2380,7 @@ async fn execute_job(
     }
     let started_session_id = started_session_id.lock().unwrap().clone();
     let mut captured_span = transcript_span.lock().unwrap().clone();
+    let compaction = *compaction.lock().unwrap();
     Ok(match result {
         Ok(outcome) => {
             let session_id = select_session_id(
@@ -2345,11 +2415,13 @@ async fn execute_job(
                     }
                     let mut completion = checkpointed_failure_completion(workspace_key, reason, Some(cp), true);
                     completion.transcript_span = captured_span;
+                    completion.compaction = compaction;
                     return Ok(completion);
                 }
             }
             let mut completion = success_completion(outcome, session_id, workspace_key, delivered.lock().unwrap().clone());
             completion.transcript_span = captured_span;
+            completion.compaction = compaction;
             completion
         }
         Err(error) => {
@@ -2387,6 +2459,7 @@ async fn execute_job(
             if let Some(reason) = shutdown_reason {
                 let mut completion = checkpointed_failure_completion(workspace_key, reason, Some(cp), true);
                 completion.transcript_span = captured_span;
+                completion.compaction = compaction;
                 completion
             } else {
                 let has_progress = cp.cli_session_id.is_some()
@@ -2406,6 +2479,7 @@ async fn execute_job(
                     completion.checkpoint = cp.encode().ok();
                 }
                 completion.transcript_span = captured_span;
+                completion.compaction = compaction;
                 completion
             }
         }
@@ -2439,6 +2513,7 @@ pub(crate) fn errored_completion(
         published_head: None,
         transcript_span: None,
         verify_result: None,
+        compaction: None,
     }
 }
 
@@ -2476,6 +2551,7 @@ pub(crate) fn success_completion(
         published_head: outcome.published_head,
         transcript_span: None,
         verify_result: outcome.verify_result,
+        compaction: None,
     }
 }
 
@@ -2611,6 +2687,7 @@ struct JobState {
     checkpointed: Arc<AtomicBool>,
     started_session_id: Arc<Mutex<Option<String>>>,
     transcript_span: Arc<Mutex<Option<loka_shared::transcripts::TranscriptSpan>>>,
+    compaction: cli::CompactionSink,
     pids: SpawnedPids,
     progress: Arc<Mutex<RunProgress>>,
     steer: Option<cli::SteerReceiver>,
@@ -2703,7 +2780,7 @@ async fn execute_job_inner(
     state: JobState,
     event_drain: &mut Option<tokio::task::JoinHandle<()>>,
 ) -> Result<ExecutionOutcome> {
-    let JobState { state_may_change, checkpointed, started_session_id, transcript_span, pids, progress, steer, stages, keys_changed, events, live, lease_check, repo_check, grant_claim, grant_refresh, rules_refresh } = state;
+    let JobState { state_may_change, checkpointed, started_session_id, transcript_span, compaction, pids, progress, steer, stages, keys_changed, events, live, lease_check, repo_check, grant_claim, grant_refresh, rules_refresh } = state;
     let claimed_at = SystemTime::now();
     let prepare_started = Instant::now();
     if CHAT_KINDS.contains(&job.kind.as_str()) {
@@ -3053,9 +3130,10 @@ async fn execute_job_inner(
         )
         .await;
     }));
+    let compaction_turn = prompt == cli::COMPACT_PROMPT;
     let opts = CliOptions {
         working_dir: &workspace,
-        prompt: &prompt,
+        prompt: cli::compaction_prompt(&job.cli, &prompt),
         system_prompt: job.system_prompt.as_deref(),
         allowed_tools: None,
         max_turns: job.max_turns,
@@ -3139,14 +3217,17 @@ async fn execute_job_inner(
             cli::run_compacting(&job.cli, opts, compact_first).await
         }
     };
+    let cli = async {
+        if compaction_turn { cli::timed_compaction(cli).await } else { cli.await }
+    };
     let broker_for_redaction = vertex_broker.clone();
-    let mut cli = Box::pin(cli::record_spawns(pids.clone(), async {
+    let mut cli = Box::pin(cli::record_spawns(pids.clone(), cli::collect_compaction(compaction, async {
         match (local_auth, vertex_broker) {
             (Some(auth), _) => auth.run(cli).await,
             (None, Some(plan)) => crate::vertex_broker::scope_plan(plan, cli).await,
             (None, None) => cli.await,
         }
-    }));
+    })));
     let outcome = (&mut cli).await;
     drop(cli);
     drop(mcp_lease);
@@ -3245,13 +3326,9 @@ async fn execute_job_inner(
         }
         _ => (None, None, None, None),
     };
-    let verify_result = if job.persistent_mode && matches!(job.kind.as_str(), "task" | "followup") {
-        match job.verify_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(cmd) => Some(run_verify_command(job, &workspace, cmd, &secrets).await),
-            None => None,
-        }
-    } else {
-        None
+    let verify_result = match verify_command_for_job(job) {
+        Some(cmd) => Some(run_verify_command(job, &workspace, cmd, &secrets).await),
+        None => None,
     };
     Ok(ExecutionOutcome {
         result,
@@ -3747,6 +3824,16 @@ fn redact_and_clip_verify_output(raw: &str, secrets: &crate::cli::Redactor) -> S
     } else {
         trimmed.to_string()
     }
+}
+
+fn verify_command_for_job(job: &RunnerJob) -> Option<&str> {
+    if !matches!(job.kind.as_str(), "task" | "followup") {
+        return None;
+    }
+    job.verify_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 async fn run_verify_command(
@@ -5823,6 +5910,7 @@ mod tests {
             published_head: None,
             transcript_span: None,
             verify_result: None,
+            compaction: None,
         })
         .await;
         let events = delivered.events.lock().unwrap();
@@ -7664,6 +7752,34 @@ providers:
     }
 
     #[test]
+    fn verify_command_for_job_runs_on_task_and_followup_regardless_of_persistent_mode() {
+        let mut task_job = quest_job("task");
+        task_job.persistent_mode = false;
+        task_job.verify_command = Some("  cargo test --locked  ".into());
+        assert_eq!(verify_command_for_job(&task_job), Some("cargo test --locked"));
+
+        let mut followup_job = quest_job("followup");
+        followup_job.persistent_mode = false;
+        followup_job.verify_command = Some("npm test".into());
+        assert_eq!(verify_command_for_job(&followup_job), Some("npm test"));
+
+        let mut persistent_job = quest_job("task");
+        persistent_job.persistent_mode = true;
+        persistent_job.verify_command = Some("z3 spec.smt2".into());
+        assert_eq!(verify_command_for_job(&persistent_job), Some("z3 spec.smt2"));
+
+        let mut blank_job = quest_job("task");
+        blank_job.verify_command = Some("   ".into());
+        assert_eq!(verify_command_for_job(&blank_job), None);
+
+        for other in ["review", "publish", "turn", "aside", "quick", "action"] {
+            let mut non_work = quest_job(other);
+            non_work.verify_command = Some("cargo test".into());
+            assert_eq!(verify_command_for_job(&non_work), None, "{other} must never run verify_command");
+        }
+    }
+
+    #[test]
     fn verify_output_redacts_secrets_and_patterns_before_clipping() {
         let secret = "super-secret-token-xyz-987654321";
         let secrets = crate::cli::Redactor::new(vec![secret.to_string()]);
@@ -7721,7 +7837,7 @@ providers:
         let missing_repo_key = format!("tasks/{}/infra", Uuid::new_v4());
         let mut missing_repo_job = quest_job(loka_shared::script_schedules::KIND);
         missing_repo_job.workspace.key = missing_repo_key.clone();
-        missing_repo_job.workspace.repo = Some("fal-ai/infra".into());
+        missing_repo_job.workspace.repo = Some("acme/infra".into());
         missing_repo_job.script_schedule = Some(loka_shared::script_schedules::ScriptJob {
             schedule_id: Uuid::new_v4(),
             spec: loka_shared::script_schedules::ScriptSpec::validated("pwd", Some(&missing_repo_key), Some(10), None).unwrap(),

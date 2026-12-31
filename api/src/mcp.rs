@@ -740,7 +740,7 @@ impl Ctx<'_> {
             None => None,
         };
         let days = args.get("days").and_then(Value::as_i64).unwrap_or(7).clamp(1, loka_shared::usage::MAX_DAYS as i64) as i32;
-        let mut report = self.state.world.usage_report(self.p.user, agent, days).await.map_err(fail)?;
+        let mut report = self.state.world.usage_report(self.p.user, self.p.viewer.org(), agent, days).await.map_err(fail)?;
         if let Some(ids) = &self.p.grant.agent_ids {
             report.rows.retain(|r| ids.contains(&r.agent_id));
         }

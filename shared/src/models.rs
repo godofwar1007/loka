@@ -434,6 +434,7 @@ pub struct AgentProfile {
 pub struct RepoProfile {
     pub id: Uuid,
     pub user_id: Uuid,
+    pub org_id: Uuid,
     pub repo: String,
     pub branch: String,
     pub status: String,

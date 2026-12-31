@@ -216,6 +216,7 @@ function animatePanes(root: HTMLElement, before: Map<string, PaneBox>) {
 
 export function TerminalPanel({
   meId,
+  orgId = null,
   onClose,
   onMinimize,
   readerRef,
@@ -233,6 +234,7 @@ export function TerminalPanel({
   onTitle,
 }: {
   meId: string | null;
+  orgId?: string | null;
   onClose: () => void;
   onMinimize?: () => void;
   readerRef?: MutableRefObject<TerminalReader | null>;
@@ -251,7 +253,7 @@ export function TerminalPanel({
 }) {
   const workshop = source.kind === "workshop" ? source.sessionKey : null;
   const embed = source.kind === "embed" ? source : null;
-  const storageKey = workshop ? workshopLayoutKey(workshop) : embed ? embedLayoutKey(embed.key) : layoutKey(meId);
+  const storageKey = workshop ? workshopLayoutKey(workshop) : embed ? embedLayoutKey(embed.key) : layoutKey(meId, orgId);
   const devicesPanel = !workshop && !embed;
   const docked = devicesPanel && inPane;
   const profile = useMemo(() => keyProfile(isDesktopApp()), []);
@@ -731,7 +733,8 @@ export function TerminalPanel({
             closeAll: () => closeAll(homeInventory),
             ask: (plan) => {
               askCount.current += 1;
-              setAsking({ id: askCount.current, plan });
+              const id = askCount.current;
+              setAsking((open) => open ?? { id, plan });
             },
           },
         );
@@ -1130,9 +1133,20 @@ export function TerminalPanel({
         <button type="button" onClick={() => run("split_down")} disabled={!focus} aria-disabled={!!newBlock} aria-label="New terminal below" title={newBlock ?? `New terminal below (${hint("split_down")})`} className={cn(CHROME_BTN, blockedBtn(newBlock))}>
           <SquareSplitVertical size={15} weight="bold" />
         </button>
-        {focus && (workshop || docked) && shells.current.get(focus)?.busy && (
-          <button type="button" onClick={() => endShell(focus)} aria-label="End the shell" title="End the shell in the focused terminal" className={cn(CHROME_BTN, "hover:text-w-term-red")}>
-            <Skull size={15} weight="bold" />
+        {focus && (workshop || docked || inPane) && (focusedState?.phase === "live" || focusedState?.phase === "connecting" || focusedState?.phase === "starting") && shells.current.get(focus)?.busy && (
+          <button
+            type="button"
+            onClick={() => endShell(focus)}
+            aria-label="Kill shell"
+            title="End the shell in the focused terminal"
+            className={cn(
+              "inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-w-xs font-semibold text-w-term-red/90 transition-colors hover:bg-w-term-red/15 hover:text-w-term-red",
+              FOCUS,
+              "focus-visible:ring-offset-0",
+            )}
+          >
+            <Skull size={14} weight="bold" />
+            <span className="hidden @md:inline">Kill</span>
           </button>
         )}
         {workshop && (
@@ -1198,8 +1212,8 @@ export function TerminalPanel({
         {!embed && strip}
         <div ref={treeBox} className="relative min-h-0 flex-1">
           {blocked ? (
-            <div className="absolute inset-0 flex items-center justify-center p-6">
-              <SetupHint feature={blocked} tone="dark" className="max-w-lg" />
+            <div className="absolute inset-0 flex items-center justify-center overflow-y-auto p-4 sm:p-6">
+              <SetupHint feature={blocked} tone="dark" className="max-w-md" />
             </div>
           ) : (
             tab && (

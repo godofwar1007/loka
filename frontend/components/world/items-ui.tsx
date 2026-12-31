@@ -23,7 +23,7 @@ import { escapeTaken, takeEscape } from "@/lib/escape";
 import { LIST_PEEK, openWorldLink, WorldLinkButton, worldUrl } from "./message-links";
 import { quoteProps } from "./quote";
 import { InlineError } from "./error-ui";
-import { ListSkeleton } from "./skeleton";
+import { ListSkeleton, StateReveal } from "./skeleton";
 
 function left(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));
@@ -884,13 +884,15 @@ export function ListsPanel({
             </button>
           ))}
           <div className="ml-auto flex min-w-0 flex-1 items-center justify-end gap-2 self-center pl-2">
-            {!creating && !(shown === "todos" && todosFailed) && (
-              <FilterField value={filter} onChange={setFilter} placeholder={shown === "todos" ? "Filter to-dos" : "Filter lists"} className={BAR_SEARCH} />
-            )}
             <ScopeToggle view="lists" others={othersCount} labelClassName="sr-only @4xl:not-sr-only" className="group-data-tabs/app:hidden" />
             <div className="hidden shrink-0 items-center gap-2 group-data-tabs/app:flex">
               <ScopeToggle view="lists" others={othersCount} labelClassName="sr-only @4xl:not-sr-only" />
               <ReminderStack groups={reminders} now={now} by={by} canWrite={canWrite} onArchive={(...ids) => void archive(...ids)} />
+            </div>
+            {!creating && !(shown === "todos" && todosFailed) && (
+              <FilterField value={filter} onChange={setFilter} placeholder={shown === "todos" ? "Filter to-dos" : "Filter lists"} className={BAR_SEARCH} />
+            )}
+            <div className="hidden shrink-0 items-center gap-2 group-data-tabs/app:flex">
               {canWrite && !listsEmptyHasCreate && (
                 <button
                   type="button"
@@ -912,14 +914,15 @@ export function ListsPanel({
           </div>
         </div>
       )}
-      <div key={focusId ? `item:${focusId}` : shown} className="flex min-h-0 flex-1 animate-[fade-in_160ms_ease-out] flex-col overflow-y-auto p-4 motion-reduce:animate-none @xl:p-5 @4xl:overflow-hidden">
+      <div key={focusId ? `item:${focusId}` : shown} className="flex min-h-0 flex-1 flex-col overflow-y-auto p-4 motion-safe:animate-w-view-in @xl:p-5 @4xl:overflow-hidden">
         {itemError && (
           <InlineError className="mb-3 shrink-0" onDismiss={() => setItemError(null)}>
             {itemError}
           </InlineError>
         )}
         {focusId ? (
-          focused === undefined ? (
+          <StateReveal stateKey={focused === undefined ? "loading" : focused === null ? "missing" : `focused:${focused.id}`}>
+          {focused === undefined ? (
             <div className="mx-auto w-full max-w-2xl">
               <ListSkeleton rows={4} label="Opening list" />
             </div>
@@ -954,7 +957,8 @@ export function ListsPanel({
                 </button>
               )}
             </div>
-          )
+          )}
+          </StateReveal>
         ) : shown === "todos" ? (
           <div className="flex min-h-96 min-w-0 flex-1 flex-col @4xl:min-h-0">
             <TodoBoard active={active} agents={agents} filter={filter} focus={todoFocus} onNavigate={onNavigateTodo} onFailed={setTodosFailed} />
@@ -1166,6 +1170,7 @@ function ListPeek({ id, meId, canWrite, onClose }: { id: string; meId: string | 
               Could not update that list. Try again.
             </InlineError>
           )}
+          <StateReveal stateKey={list === undefined ? "loading" : list === null ? "missing" : `list:${list.id}`}>
           {list === undefined ? (
             <ListSkeleton rows={4} label="Opening list" />
           ) : list === null ? (
@@ -1190,6 +1195,7 @@ function ListPeek({ id, meId, canWrite, onClose }: { id: string; meId: string | 
               }}
             />
           )}
+          </StateReveal>
         </div>
       </motion.div>
     </motion.div>

@@ -1,14 +1,16 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { createPortal } from "react-dom";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { AnimatePresence, motion } from "motion/react";
 import {
+  ArrowRight,
   ArrowSquareOut,
   BookOpen,
   Check,
   Copy,
   Key,
-  MagnifyingGlass,
   Package,
   PaperPlaneTilt,
   Plug,
@@ -36,23 +38,45 @@ import {
 import { qk } from "@/lib/query-keys";
 import { cn } from "@/lib/utils";
 import { worldApi } from "@/lib/world";
-import { EmptyState } from "./settings-shell";
+import { SOLO } from "@/lib/edition";
 import { WSelect } from "./controls";
+import { ErrorState, errorText } from "./error-ui";
+import { FilterField } from "./filter-field";
+import { TabUnderline } from "./glide";
+import { MODAL_MOTION, SCRIM_MOTION } from "./motion";
+import { MAIN_TARGET, sendQuote } from "./quote";
+import { CloseButton, EmptyState, WindowHeader } from "./settings-shell";
+import { requestSetup } from "./setup-hint";
 import { Shimmer } from "./shimmer";
+import { LoadingState, StateReveal } from "./skeleton";
 import {
-  BTN_DANGER_GHOST,
+  BAR_SEARCH,
+  BTN_DANGER_GHOST_SM,
   BTN_PRIMARY,
   BTN_PRIMARY_SM,
   BTN_SECONDARY,
   BTN_SECONDARY_SM,
+  FOCUS,
   INPUT,
+  INPUT_SM,
   ITEM_CARD,
   MODAL,
+  PILL_DANGER,
+  PILL_INFO,
+  PILL_INK,
+  PILL_NEUTRAL,
+  PILL_OK,
+  PILL_WARN,
   SCRIM,
+  SURFACE,
+  TAB,
+  TAB_COUNT,
+  TAB_OFF,
+  TAB_ON,
+  VIEW_TABS,
+  WINDOW,
 } from "./styles";
-import { MAIN_TARGET, sendQuote } from "./quote";
-import { requestSetup } from "./setup-hint";
-import { SOLO } from "@/lib/edition";
+
 const CATEGORIES: Array<{ id: string; label: string }> = [
   { id: "engineering", label: "Engineering" },
   { id: "productivity", label: "Productivity" },
@@ -78,6 +102,22 @@ function KindIcon({ kind, size = 14 }: { kind: string; size?: number }) {
   return <Robot size={size} weight="duotone" />;
 }
 
+function KindTile({ kind }: { kind: string }) {
+  const tone =
+    kind === "skill"
+      ? "border-w-teal/40 bg-w-aqua text-w-link"
+      : kind === "mcp_server"
+        ? "border-w-warn/40 bg-w-lemon text-w-warn"
+        : kind === "team"
+          ? "border-w-ok/40 bg-w-mint text-w-ok"
+          : "border-w-line2 bg-w-sand text-w-strong";
+  return (
+    <span aria-hidden className={cn("grid h-8 w-8 shrink-0 place-items-center rounded-lg border", tone)}>
+      <KindIcon kind={kind} size={16} />
+    </span>
+  );
+}
+
 function kindText(kind: string): string {
   if (kind === "skill") return "Skill";
   if (kind === "mcp_server") return "MCP tool";
@@ -95,8 +135,8 @@ function SafetyBadge({ tier, label }: { tier: MarketplaceSafetyTier; label: stri
   const Icon =
     tier === "runs_local_commands" ? Terminal : tier === "needs_auth" ? Key : ShieldCheck;
   return (
-    <span className={cn("inline-flex items-center gap-1 text-w-xs font-medium", tone)}>
-      <Icon size={13} weight="bold" />
+    <span className={cn("inline-flex min-w-0 items-center gap-1 text-w-2xs font-medium", tone)}>
+      <Icon size={12} weight="bold" className="shrink-0" />
       <span className="truncate">{label}</span>
     </span>
   );
@@ -104,20 +144,18 @@ function SafetyBadge({ tier, label }: { tier: MarketplaceSafetyTier; label: stri
 
 function MarketplaceStatusBadge({ status, featured }: { status: string; featured?: boolean }) {
   const map: Record<string, { label: string; cls: string }> = {
-    unlisted: { label: "Unlisted", cls: "border-w-line bg-w-sand/70 text-w-muted" },
-    pending_review: { label: "Pending review", cls: "border-w-warn/50 bg-w-cream text-w-warn" },
-    approved: { label: "Approved", cls: "border-w-ok/50 bg-w-mint/50 text-w-ok" },
-    rejected: { label: "Rejected", cls: "border-w-danger/50 bg-w-rose/60 text-w-danger" },
+    unlisted: { label: "Unlisted", cls: PILL_NEUTRAL },
+    pending_review: { label: "Pending review", cls: PILL_WARN },
+    approved: { label: "Approved", cls: PILL_OK },
+    rejected: { label: "Rejected", cls: PILL_DANGER },
   };
   const info = map[status] ?? map.unlisted;
   return (
     <span className="inline-flex items-center gap-1.5">
-      <span className={cn("rounded border px-1.5 py-0.5 text-w-2xs font-semibold", info.cls)}>
-        {info.label}
-      </span>
+      <span className={info.cls}>{info.label}</span>
       {featured && (
-        <span className="inline-flex items-center gap-0.5 rounded border border-w-gold bg-w-gold/25 px-1.5 py-0.5 text-w-2xs font-semibold text-w-strong">
-          <Star size={11} weight="fill" />
+        <span className={PILL_WARN}>
+          <Star size={10} weight="fill" />
           Featured
         </span>
       )}
@@ -139,6 +177,14 @@ export function SubmitMarketplaceDialog({
   const [authorName, setAuthorName] = useState(kit.author_display_name ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -163,28 +209,32 @@ export function SubmitMarketplaceDialog({
     }
   };
 
-  return (
-    <div className={SCRIM} onClick={onClose}>
-      <form
+  if (typeof document === "undefined") return null;
+
+  return createPortal(
+    <motion.div
+      {...SCRIM_MOTION}
+      className={cn(SCRIM, "z-150")}
+      onPointerDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <motion.form
+        {...MODAL_MOTION}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Submit to Marketplace"
         onSubmit={submit}
-        onClick={(e) => e.stopPropagation()}
         className={cn(MODAL, "w-full max-w-md space-y-4 p-5")}
       >
         <div className="flex items-start justify-between gap-3">
           <div>
-            <h3 className="text-w-base font-bold text-w-strong">Submit to Loka Marketplace</h3>
+            <h3 className="text-w-base font-bold text-w-strong">Submit to Marketplace</h3>
             <p className="mt-0.5 text-w-xs text-w-muted">
-              {kit.title} ({kindText(kit.kind)} v{kit.version}) will be scanned for secrets and queued for review.
+              {kit.title} ({kindText(kit.kind)} v{kit.version}) is scanned for secrets and queued for review.
             </p>
           </div>
-          <button
-            type="button"
-            aria-label="Close"
-            onClick={onClose}
-            className="rounded-md p-1 text-w-muted hover:bg-w-sand hover:text-w-strong"
-          >
-            <X size={16} />
-          </button>
+          <CloseButton onClose={onClose} />
         </div>
 
         <label className="block space-y-1">
@@ -215,22 +265,23 @@ export function SubmitMarketplaceDialog({
         </label>
 
         {error && (
-          <p role="alert" className="rounded-lg border-2 border-w-danger/60 bg-w-rose/60 px-3 py-2 text-w-xs font-medium text-w-danger">
+          <p role="alert" className="rounded-lg border border-w-danger/55 bg-w-rose/60 px-3 py-2 text-w-xs font-medium text-w-danger">
             {error}
           </p>
         )}
 
-        <div className="flex items-center justify-end gap-2 pt-1">
+        <div className="flex items-center justify-end gap-2 border-t border-w-line pt-3">
           <button type="button" onClick={onClose} className={BTN_SECONDARY}>
             Cancel
           </button>
           <button type="submit" disabled={busy} className={BTN_PRIMARY}>
             <PaperPlaneTilt size={14} weight="bold" />
-            {busy ? "Submitting..." : "Submit for review"}
+            {busy ? <Shimmer>Submitting</Shimmer> : "Submit for review"}
           </button>
         </div>
-      </form>
-    </div>
+      </motion.form>
+    </motion.div>,
+    document.body,
   );
 }
 
@@ -243,7 +294,7 @@ export function MarketplaceReviewQueue() {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const { data: submissions = [], isLoading, isError, refetch } = useQuery({
+  const { data: submissions = [], isLoading, isError, error: loadError, refetch } = useQuery({
     queryKey: qk.adminMarketplace(),
     queryFn: () => marketplaceApi.adminSubmissions(),
   });
@@ -293,10 +344,11 @@ export function MarketplaceReviewQueue() {
               type="button"
               onClick={() => setFilter(id)}
               className={cn(
-                "rounded-md border px-2.5 py-1 text-w-xs font-semibold transition-colors",
+                "h-7 rounded-md border px-2.5 text-w-xs font-semibold transition-colors",
+                FOCUS,
                 filter === id
-                  ? "border-w-ink bg-w-strong text-w-paper"
-                  : "border-w-line bg-w-card text-w-text2 hover:border-w-ink/50",
+                  ? "border-w-ink bg-w-invert text-w-oninvert"
+                  : "border-w-line bg-w-card text-w-text2 hover:border-w-line2 hover:bg-w-sand hover:text-w-strong",
               )}
             >
               {label}
@@ -309,27 +361,25 @@ export function MarketplaceReviewQueue() {
       </div>
 
       {notice && (
-        <p className="rounded-lg border-2 border-w-ok/50 bg-w-mint/45 px-3 py-2 text-w-xs font-medium text-w-strong">
+        <p className="rounded-lg border border-w-ok/55 bg-w-mint/50 px-3 py-2 text-w-xs font-medium text-w-strong">
           {notice}
         </p>
       )}
       {error && (
-        <p role="alert" className="rounded-lg border-2 border-w-danger/60 bg-w-rose/60 px-3 py-2 text-w-xs font-medium text-w-danger">
+        <p role="alert" className="rounded-lg border border-w-danger/55 bg-w-rose/60 px-3 py-2 text-w-xs font-medium text-w-danger">
           {error}
         </p>
       )}
 
+      <StateReveal stateKey={isLoading ? "loading" : isError ? "error" : filtered.length === 0 ? "empty" : "ready"}>
       {isLoading ? (
-        <p className="text-w-xs text-w-muted">
-          <Shimmer>Loading Marketplace review queue</Shimmer>
-        </p>
+        <LoadingState label="Loading review queue" rows={3} />
       ) : isError ? (
-        <div className={cn(ITEM_CARD, "p-4 text-w-sm text-w-text2")}>
-          <p>Review queue could not load.</p>
-          <button type="button" onClick={() => void refetch()} className={cn(BTN_SECONDARY_SM, "mt-2")}>
-            Try again
-          </button>
-        </div>
+        <ErrorState
+          title="Could not load review queue"
+          description={errorText(loadError)}
+          onRetry={() => void refetch()}
+        />
       ) : filtered.length === 0 ? (
         <EmptyState
           icon={ShieldCheck}
@@ -342,7 +392,7 @@ export function MarketplaceReviewQueue() {
             const expanded = expandedId === sub.id;
             const busy = busyId === sub.id;
             return (
-              <div key={sub.id} className={cn(ITEM_CARD, "space-y-3 p-4")}>
+              <div key={sub.id} className={cn(SURFACE, "space-y-3 p-4")}>
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-2 text-w-xs text-w-muted">
@@ -460,7 +510,7 @@ export function MarketplaceReviewQueue() {
                     value={notes[sub.id] ?? sub.marketplace_review_note ?? ""}
                     onChange={(e) => setNotes((prev) => ({ ...prev, [sub.id]: e.target.value }))}
                     placeholder="Optional review note (shown to submitter if rejected)"
-                    className={cn(INPUT, "min-w-48 flex-1")}
+                    className={cn(INPUT_SM, "min-w-48 flex-1")}
                   />
                   {sub.marketplace_status !== "approved" && (
                     <button
@@ -477,7 +527,7 @@ export function MarketplaceReviewQueue() {
                       type="button"
                       disabled={busy}
                       onClick={() => void decide(sub, "reject")}
-                      className={BTN_DANGER_GHOST}
+                      className={BTN_DANGER_GHOST_SM}
                     >
                       Reject
                     </button>
@@ -509,6 +559,7 @@ export function MarketplaceReviewQueue() {
           })}
         </div>
       )}
+      </StateReveal>
     </div>
   );
 }
@@ -527,6 +578,7 @@ export function MarketplacePanel({
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<"browse" | "mine" | "review">("browse");
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [kind, setKind] = useState<"all" | MarketplaceKind>("all");
   const [source, setSource] = useState<"all" | "official" | "community">("all");
   const [category, setCategory] = useState("all");
@@ -544,22 +596,28 @@ export function MarketplacePanel({
   const [mineNotice, setMineNotice] = useState<string | null>(null);
   const [mineError, setMineError] = useState<string | null>(null);
 
+  useEffect(() => {
+    const id = window.setTimeout(() => setDebouncedQuery(query.trim()), 200);
+    return () => window.clearTimeout(id);
+  }, [query]);
+
   const listKey = useMemo(
-    () => JSON.stringify({ q: query.trim(), kind, source, category, sort }),
-    [query, kind, source, category, sort],
+    () => JSON.stringify({ q: debouncedQuery, kind, source, category, sort }),
+    [debouncedQuery, kind, source, category, sort],
   );
 
   const marketplaceQuery = useQuery({
     queryKey: qk.marketplace(listKey),
     queryFn: () =>
       marketplaceApi.list({
-        q: query.trim() || undefined,
+        q: debouncedQuery || undefined,
         kind,
         source,
         category: category === "all" ? undefined : category,
         sort,
       }),
     staleTime: 30_000,
+    placeholderData: keepPreviousData,
   });
 
   const catalogQuery = useQuery({
@@ -586,6 +644,19 @@ export function MarketplacePanel({
     enabled: Boolean(selected),
     staleTime: 60_000,
   });
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const itemId = params.get("item");
+    if (!itemId) return;
+    const match = (marketplaceQuery.data ?? []).find((entry) => entry.id === itemId || entry.slug === itemId);
+    if (match) {
+      setSelected(match);
+      params.delete("item");
+      const rest = params.toString();
+      window.history.replaceState(null, "", `${window.location.pathname}${rest ? `?${rest}` : ""}${window.location.hash}`);
+    }
+  }, [marketplaceQuery.data]);
 
   useEffect(() => {
     if (!selected) return;
@@ -654,7 +725,7 @@ export function MarketplacePanel({
       setSelectedSkillId("");
       setSkillTitle("");
       setSkillSummary("");
-      setMineNotice(SOLO ? `Published skill kit "${published.title}".` : `Published skill kit "${published.title}". Click Submit to Marketplace to queue it for review.`);
+      setMineNotice(SOLO ? `Published skill setup "${published.title}".` : `Published "${published.title}". Submit it below to share in the Marketplace.`);
     } catch (err) {
       setMineError(err instanceof Error ? err.message : "Could not publish skill.");
     } finally {
@@ -671,158 +742,183 @@ export function MarketplacePanel({
         prev ? prev.map((x) => (x.id === kit.id ? updated : x)) : [updated],
       );
       void queryClient.invalidateQueries({ queryKey: ["world", "marketplace"] });
-      setMineNotice(`Withdrew "${updated.title}" from the public Marketplace.`);
+      setMineNotice(`Withdrew "${updated.title}" from the Marketplace.`);
     } catch (err) {
-      setMineError(err instanceof Error ? err.message : "Could not withdraw kit.");
+      setMineError(err instanceof Error ? err.message : "Could not withdraw setup.");
     }
   };
 
   const items = marketplaceQuery.data ?? [];
+  const hasFilters = Boolean(query.trim()) || kind !== "all" || source !== "all" || category !== "all";
+  const clearFilters = () => {
+    setQuery("");
+    setDebouncedQuery("");
+    setKind("all");
+    setSource("all");
+    setCategory("all");
+  };
 
   return (
-    <div className={cn("flex h-full min-h-0 flex-col bg-w-paper text-w-text", !pane && "rounded-xl border-2 border-w-line")}>
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b-2 border-w-line bg-w-card/70 px-5 py-3.5">
-        <div className="flex items-center gap-2.5">
-          <Storefront size={20} weight="duotone" className="text-w-link" />
-          <div>
-            <h2 className="text-w-base font-bold text-w-strong">Marketplace</h2>
-            <p className="text-w-xs text-w-muted">
-              Official Loka tools and reviewed community skills, agents, and teams.
-            </p>
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {!SOLO && (
-            <a
-              href="/marketplace"
-              target="_blank"
-              rel="noopener noreferrer"
-              className={BTN_SECONDARY_SM}
-            >
-              Public page
-              <ArrowSquareOut size={12} weight="bold" />
-            </a>
-          )}
-          {onClose && (
-            <button
-              type="button"
-              aria-label="Close Marketplace"
-              onClick={onClose}
-              className="rounded-md p-1 text-w-muted hover:bg-w-sand hover:text-w-strong"
-            >
-              <X size={16} />
-            </button>
-          )}
-        </div>
-      </header>
+    <div
+      role={pane ? undefined : "dialog"}
+      aria-modal={pane ? undefined : true}
+      aria-label="Marketplace"
+      className={cn(!pane && WINDOW, pane && "bg-w-paper", "@container/market pointer-events-auto flex h-full min-h-0 flex-col overflow-hidden text-w-text")}
+    >
+      {!pane && onClose && (
+        <WindowHeader title="Marketplace" subtitle="Official tools and reviewed community skills, agents and teams." onClose={onClose} />
+      )}
 
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-w-line bg-w-card/40 px-5 py-2">
+      <div className={VIEW_TABS} role="tablist" aria-label="Marketplace views">
+        <TabUnderline />
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === "browse"}
           onClick={() => setTab("browse")}
-          className={cn(
-            "rounded-md px-3 py-1.5 text-w-xs font-semibold transition-colors",
-            tab === "browse" ? "bg-w-strong text-w-paper" : "text-w-text2 hover:bg-w-sand",
-          )}
+          className={cn(TAB, tab === "browse" ? TAB_ON : TAB_OFF)}
         >
-          Browse
+          <Storefront size={15} weight={tab === "browse" ? "fill" : "regular"} />
+          <span>Browse</span>
+          {items.length > 0 && <span className={TAB_COUNT}>{items.length}</span>}
         </button>
         {canWrite && (
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === "mine"}
             onClick={() => setTab("mine")}
-            className={cn(
-              "rounded-md px-3 py-1.5 text-w-xs font-semibold transition-colors",
-              tab === "mine" ? "bg-w-strong text-w-paper" : "text-w-text2 hover:bg-w-sand",
-            )}
+            className={cn(TAB, tab === "mine" ? TAB_ON : TAB_OFF)}
           >
-            {SOLO ? "My setups" : "Submit & My setups"}
+            <Package size={15} weight={tab === "mine" ? "fill" : "regular"} />
+            <span>My setups</span>
           </button>
         )}
         {isInstanceAdmin && (
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === "review"}
             onClick={() => setTab("review")}
-            className={cn(
-              "rounded-md px-3 py-1.5 text-w-xs font-semibold transition-colors",
-              tab === "review" ? "bg-w-strong text-w-paper" : "text-w-text2 hover:bg-w-sand",
-            )}
+            className={cn(TAB, tab === "review" ? TAB_ON : TAB_OFF)}
           >
-            Review Queue
+            <ShieldCheck size={15} weight={tab === "review" ? "fill" : "regular"} />
+            <span>Review queue</span>
           </button>
         )}
+        <div className="ml-auto flex min-w-0 items-center justify-end gap-2 self-center pl-2">
+          {tab === "browse" && marketplaceQuery.isFetching && !marketplaceQuery.isLoading && (
+            <span className="hidden shrink-0 text-w-xs text-w-muted @3xl/market:inline">
+              <Shimmer>Updating</Shimmer>
+            </span>
+          )}
+          {tab === "browse" && (
+            <FilterField
+              value={query}
+              onChange={setQuery}
+              placeholder="Search marketplace"
+              className={cn(BAR_SEARCH, "hidden @2xl/market:flex")}
+            />
+          )}
+        </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-5">
+      <div className="min-h-0 flex-1 overflow-y-auto scrollbar-gutter-stable px-4 py-4 @xl/market:px-5">
         {tab === "browse" && (
-          <div className="space-y-4">
+          <div key="browse" className="mx-auto max-w-6xl space-y-4 motion-safe:animate-w-view-in">
             <div className="flex flex-wrap items-center gap-2">
-              <label className="relative min-w-56 flex-1">
-                <MagnifyingGlass
-                  size={15}
-                  className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-w-muted"
-                />
-                <input
-                  type="search"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Search skills, MCP tools, agents, teams..."
-                  className={cn(INPUT, "w-full pl-9")}
-                />
-              </label>
-              <WSelect ariaLabel="Category" value={category} onChange={setCategory} options={[{ value: "all", label: "All categories" }, ...CATEGORIES.map((c) => ({ value: c.id, label: c.label }))]} />
-              <WSelect
-                ariaLabel="Source"
-                value={source}
-                onChange={(v) => setSource(v as "all" | "official" | "community")}
-                options={[
-                  { value: "all", label: "All sources" },
-                  { value: "official", label: "Official" },
-                  { value: "community", label: "Community" },
-                ]}
+              <FilterField
+                value={query}
+                onChange={setQuery}
+                placeholder="Search marketplace"
+                shortcut={false}
+                className="min-w-44 flex-1 @2xl/market:hidden"
               />
-              <WSelect
-                ariaLabel="Sort"
-                value={sort}
-                onChange={(v) => setSort(v as MarketplaceSort)}
-                options={[
-                  { value: "featured", label: "Featured" },
-                  { value: "popular", label: "Popular" },
-                  { value: "newest", label: "Newest" },
-                ]}
-              />
+              <div className="flex flex-wrap items-center gap-1.5">
+                {KIND_FILTERS.map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    aria-pressed={kind === f.id}
+                    onClick={() => setKind(f.id)}
+                    className={cn(
+                      "h-8 rounded-md border px-2.5 text-w-xs font-semibold transition-colors duration-150",
+                      FOCUS,
+                      "focus-visible:ring-offset-0",
+                      kind === f.id
+                        ? "border-w-ink bg-w-invert text-w-oninvert"
+                        : "border-w-line bg-w-card/70 text-w-text2 hover:border-w-line2 hover:bg-w-sand hover:text-w-strong",
+                    )}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+              <div className="ml-auto flex flex-wrap items-center gap-2">
+                <WSelect
+                  ariaLabel="Category"
+                  value={category}
+                  onChange={setCategory}
+                  options={[{ value: "all", label: "All categories" }, ...CATEGORIES.map((c) => ({ value: c.id, label: c.label }))]}
+                />
+                <WSelect
+                  ariaLabel="Source"
+                  value={source}
+                  onChange={(v) => setSource(v as "all" | "official" | "community")}
+                  options={[
+                    { value: "all", label: "All sources" },
+                    { value: "official", label: "Official" },
+                    { value: "community", label: "Community" },
+                  ]}
+                />
+                <WSelect
+                  ariaLabel="Sort"
+                  value={sort}
+                  onChange={(v) => setSort(v as MarketplaceSort)}
+                  options={[
+                    { value: "featured", label: "Featured" },
+                    { value: "popular", label: "Popular" },
+                    { value: "newest", label: "Newest" },
+                  ]}
+                />
+                {hasFilters && items.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={clearFilters}
+                    className="h-8 rounded-md px-2 text-w-xs font-medium text-w-muted transition-colors hover:bg-w-sand hover:text-w-strong"
+                  >
+                    Clear filters
+                  </button>
+                )}
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              {KIND_FILTERS.map((f) => (
-                <button
-                  key={f.id}
-                  type="button"
-                  onClick={() => setKind(f.id)}
-                  className={cn(
-                    "rounded-md border px-2.5 py-1 text-w-xs font-semibold transition-colors",
-                    kind === f.id
-                      ? "border-w-ink bg-w-strong text-w-paper"
-                      : "border-w-line bg-w-card text-w-text2 hover:border-w-ink/50",
-                  )}
-                >
-                  {f.label}
-                </button>
-              ))}
-            </div>
-
+            <StateReveal stateKey={marketplaceQuery.isLoading ? "loading" : marketplaceQuery.isError ? "error" : items.length === 0 ? "empty" : "ready"}>
             {marketplaceQuery.isLoading ? (
-              <p className="text-w-xs text-w-muted">
-                <Shimmer>Loading Marketplace</Shimmer>
-              </p>
+              <LoadingState variant="cards" rows={6} label="Loading marketplace" className="@lg/market:grid-cols-2 @4xl/market:grid-cols-3" />
+            ) : marketplaceQuery.isError ? (
+              <ErrorState
+                size="lg"
+                title="Marketplace could not load"
+                description={errorText(marketplaceQuery.error)}
+                onRetry={() => void marketplaceQuery.refetch()}
+              />
             ) : items.length === 0 ? (
               <EmptyState
+                size="lg"
                 icon={Package}
-                title="No matching items"
-                description="Try clearing your filters or switching to All sources."
+                title={hasFilters ? "No matching items" : "Marketplace is empty"}
+                description={hasFilters ? "Try broadening your search or clearing your active filters." : "Official tools and community setups will appear here."}
+                action={
+                  hasFilters ? (
+                    <button type="button" onClick={clearFilters} className={BTN_SECONDARY}>
+                      Clear filters
+                    </button>
+                  ) : undefined
+                }
               />
             ) : (
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+              <div className={cn("grid grid-cols-1 gap-3 transition-opacity duration-150 @lg/market:grid-cols-2 @4xl/market:grid-cols-3", marketplaceQuery.isPlaceholderData && "opacity-65")}>
                 {items.map((item) => {
                   const officialState = item.slug ? installedBySlug.get(item.slug) : undefined;
                   return (
@@ -836,45 +932,40 @@ export function MarketplacePanel({
                       }}
                       className={cn(
                         ITEM_CARD,
-                        "flex flex-col justify-between p-4 text-left transition-colors hover:border-w-ink/60",
+                        FOCUS,
+                        "group flex flex-col justify-between gap-3 p-4 text-left",
                       )}
                     >
-                      <div>
-                        <div className="flex items-center justify-between gap-2 text-w-2xs text-w-muted">
-                          <span className="inline-flex items-center gap-1 font-semibold text-w-strong">
-                            <KindIcon kind={item.kind} />
-                            {kindText(item.kind)}
-                          </span>
-                          <span className="inline-flex items-center gap-1">
-                            {officialState?.installed && (
-                              <span className="rounded border border-w-ok/50 bg-w-mint/50 px-1.5 py-0.5 font-semibold text-w-ok">
-                                Installed
-                              </span>
-                            )}
-                            <span
-                              className={cn(
-                                "rounded px-1.5 py-0.5 font-semibold",
-                                item.source === "official"
-                                  ? "bg-w-strong text-w-paper"
-                                  : "border border-w-line bg-w-sand/70 text-w-text2",
-                              )}
-                            >
+                      <div className="space-y-2.5">
+                        <div className="flex items-start justify-between gap-2.5">
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <KindTile kind={item.kind} />
+                            <div className="min-w-0">
+                              <p className="truncate text-w-sm font-semibold leading-snug text-w-strong group-hover:text-w-link">{item.title}</p>
+                              <p className="truncate text-w-2xs text-w-muted">{kindText(item.kind)} · {item.author}</p>
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1">
+                            {officialState?.installed && <span className={PILL_OK}>Installed</span>}
+                            <span className={item.source === "official" ? PILL_INK : PILL_NEUTRAL}>
                               {item.source === "official" ? "Official" : "Community"}
                             </span>
-                          </span>
+                          </div>
                         </div>
-                        <p className="mt-2 text-w-sm font-bold text-w-strong">{item.title}</p>
-                        <p className="mt-1 line-clamp-2 text-w-xs leading-relaxed text-w-text2">
+                        <p className="line-clamp-2 min-h-[2.4lh] text-w-xs leading-relaxed text-w-text2">
                           {item.summary}
                         </p>
                       </div>
-                      <div className="mt-3 space-y-1.5 border-t border-w-line pt-2.5">
-                        <SafetyBadge tier={item.safety_tier} label={item.safety_label} />
-                        <div className="flex items-center justify-between text-w-2xs text-w-muted">
-                          <span className="truncate">By {item.author}</span>
-                          <span className="shrink-0 tabular-nums">
+                      <div className="space-y-2 border-t border-w-line/80 pt-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <SafetyBadge tier={item.safety_tier} label={item.safety_label} />
+                          <span className="shrink-0 text-w-3xs tabular-nums text-w-muted">
                             {item.install_count} {item.install_count === 1 ? "install" : "installs"}
                           </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 rounded-md border border-w-line/80 bg-w-paper/80 px-2 py-1 font-mono text-w-3xs text-w-muted">
+                          <span className="truncate">{item.canonical_ref}</span>
+                          <ArrowRight size={11} weight="bold" className="shrink-0 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-w-strong" />
                         </div>
                       </div>
                     </button>
@@ -882,19 +973,20 @@ export function MarketplacePanel({
                 })}
               </div>
             )}
+            </StateReveal>
           </div>
         )}
 
         {tab === "mine" && (
-          <div className="space-y-5">
-            <form onSubmit={publishSkill} className={cn(ITEM_CARD, "space-y-3 p-4")}>
+          <div className="mx-auto max-w-5xl space-y-5">
+            <form onSubmit={publishSkill} className={cn(SURFACE, "space-y-3 p-4")}>
               <div>
-                <h3 className="text-w-sm font-bold text-w-strong">Publish a standalone skill</h3>
+                <h3 className="text-w-sm font-semibold text-w-strong">Publish a standalone skill</h3>
                 <p className="mt-0.5 text-w-xs text-w-muted">
-                  {SOLO ? "Snapshot one of your installed skills into an unlisted shareable kit." : "Snapshot one of your installed skills into an unlisted shareable kit, then optionally submit it to the public Marketplace."}
+                  {SOLO ? "Snapshot an installed skill into a shareable setup." : "Snapshot an installed skill into a shareable setup, then submit it for review."}
                 </p>
               </div>
-              <div className="grid gap-2.5 md:grid-cols-3">
+              <div className="grid gap-2.5 @2xl/market:grid-cols-3">
                 <WSelect
                   ariaLabel="Skill"
                   value={selectedSkillId}
@@ -913,7 +1005,7 @@ export function MarketplacePanel({
                   type="text"
                   value={skillTitle}
                   onChange={(e) => setSkillTitle(e.target.value)}
-                  placeholder="Kit title (optional)"
+                  placeholder="Setup title (optional)"
                   className={INPUT}
                 />
                 <input
@@ -924,35 +1016,40 @@ export function MarketplacePanel({
                   className={INPUT}
                 />
               </div>
-              <div className="flex justify-end">
+              <div className="flex justify-end border-t border-w-line pt-3">
                 <button
                   type="submit"
                   disabled={!selectedSkillId || publishingSkill}
-                  className={BTN_PRIMARY_SM}
+                  className={BTN_PRIMARY}
                 >
-                  <BookOpen size={13} weight="bold" />
-                  {publishingSkill ? "Publishing..." : "Publish skill setup"}
+                  <BookOpen size={14} weight="bold" />
+                  {publishingSkill ? <Shimmer>Publishing</Shimmer> : "Publish skill setup"}
                 </button>
               </div>
             </form>
 
             {mineNotice && (
-              <p className="rounded-lg border-2 border-w-ok/50 bg-w-mint/45 px-3 py-2 text-w-xs font-medium text-w-strong">
+              <p className="rounded-lg border border-w-ok/55 bg-w-mint/50 px-3 py-2 text-w-xs font-medium text-w-strong">
                 {mineNotice}
               </p>
             )}
             {mineError && (
-              <p role="alert" className="rounded-lg border-2 border-w-danger/60 bg-w-rose/60 px-3 py-2 text-w-xs font-medium text-w-danger">
+              <p role="alert" className="rounded-lg border border-w-danger/55 bg-w-rose/60 px-3 py-2 text-w-xs font-medium text-w-danger">
                 {mineError}
               </p>
             )}
 
             <div className="space-y-3">
-              <h3 className="text-w-sm font-bold text-w-strong">Your published setups</h3>
+              <h3 className="text-w-sm font-semibold text-w-strong">Your published setups</h3>
+              <StateReveal stateKey={myKitsQuery.isLoading ? "loading" : myKitsQuery.isError ? "error" : (myKitsQuery.data ?? []).length === 0 ? "empty" : "ready"} className="space-y-3">
               {myKitsQuery.isLoading ? (
-                <p className="text-w-xs text-w-muted">
-                  <Shimmer>Loading your published setups</Shimmer>
-                </p>
+                <LoadingState label="Loading your published setups" rows={3} />
+              ) : myKitsQuery.isError ? (
+                <ErrorState
+                  title="Could not load your setups"
+                  description={errorText(myKitsQuery.error)}
+                  onRetry={() => void myKitsQuery.refetch()}
+                />
               ) : (myKitsQuery.data ?? []).length === 0 ? (
                 <EmptyState
                   icon={Package}
@@ -963,7 +1060,7 @@ export function MarketplacePanel({
                 (myKitsQuery.data ?? []).map((kit) => {
                   const revoked = Boolean(kit.revoked_at);
                   return (
-                    <div key={kit.id} className={cn(ITEM_CARD, "flex flex-wrap items-center justify-between gap-3 p-4")}>
+                    <div key={kit.id} className={cn(SURFACE, "flex flex-wrap items-center justify-between gap-3 p-4")}>
                       <div className="min-w-0 space-y-1">
                         <div className="flex flex-wrap items-center gap-2 text-w-xs text-w-muted">
                           <span className="inline-flex items-center gap-1 font-semibold text-w-strong">
@@ -974,13 +1071,9 @@ export function MarketplacePanel({
                             status={kit.marketplace_status}
                             featured={kit.marketplace_featured}
                           />
-                          {revoked && (
-                            <span className="rounded border border-w-danger/50 bg-w-rose/60 px-1.5 py-0.5 text-w-2xs font-semibold text-w-danger">
-                              Revoked
-                            </span>
-                          )}
+                          {revoked && <span className={PILL_DANGER}>Revoked</span>}
                         </div>
-                        <p className="text-w-sm font-bold text-w-strong">{kit.title}</p>
+                        <p className="text-w-sm font-semibold text-w-strong">{kit.title}</p>
                         {kit.summary && <p className="text-w-xs text-w-text2">{kit.summary}</p>}
                         {kit.marketplace_status === "rejected" && kit.marketplace_review_note && (
                           <p className="text-w-xs font-medium text-w-danger">
@@ -1021,235 +1114,258 @@ export function MarketplacePanel({
                   );
                 })
               )}
+              </StateReveal>
             </div>
           </div>
         )}
 
-        {tab === "review" && isInstanceAdmin && <MarketplaceReviewQueue />}
+        {tab === "review" && isInstanceAdmin && (
+          <div className="mx-auto max-w-5xl">
+            <MarketplaceReviewQueue />
+          </div>
+        )}
       </div>
 
-      {selected && (
-        <div className={SCRIM} onClick={() => setSelected(null)}>
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label={selected.title}
-            onClick={(e) => e.stopPropagation()}
-            className={cn(MODAL, "flex max-h-[85vh] w-full max-w-xl flex-col overflow-hidden")}
-          >
-            <div className="flex items-start justify-between gap-3 border-b border-w-line p-5">
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2 text-w-xs text-w-muted">
-                  <span className="inline-flex items-center gap-1 font-semibold text-w-strong">
-                    <KindIcon kind={selected.kind} />
-                    {kindText(selected.kind)}
-                  </span>
-                  <span>·</span>
-                  <span>{selected.source === "official" ? "Official" : `Community by ${selected.author}`}</span>
-                  <span>·</span>
-                  <span className="capitalize">{selected.category}</span>
-                </div>
-                <h3 className="mt-1.5 text-w-lg font-bold text-w-strong">{selected.title}</h3>
-                <p className="mt-1 text-w-xs leading-relaxed text-w-text2">{selected.summary}</p>
-              </div>
-              <button
-                type="button"
-                aria-label="Close preview"
-                onClick={() => setSelected(null)}
-                className="rounded-md p-1 text-w-muted hover:bg-w-sand hover:text-w-strong"
+      {typeof document !== "undefined" &&
+        createPortal(
+          <AnimatePresence>
+            {selected && (
+              <motion.div
+                key={`market-modal:${selected.id}`}
+                {...SCRIM_MOTION}
+                className={cn(SCRIM, "z-150")}
+                onPointerDown={(e) => {
+                  if (e.target === e.currentTarget) setSelected(null);
+                }}
               >
-                <X size={16} />
-              </button>
-            </div>
-
-            <div className="flex-1 space-y-4 overflow-y-auto p-5">
-              <div className="rounded-lg border border-w-line bg-w-paper p-3.5">
-                <SafetyBadge tier={selected.safety_tier} label={selected.safety_label} />
-                {selected.required_keys.length > 0 && (
-                  <p className="mt-1.5 font-mono text-w-2xs text-w-text2">
-                    Required keys: {selected.required_keys.join(", ")}
-                  </p>
-                )}
-              </div>
-
-              {detailQuery.isLoading ? (
-                <p className="text-w-xs text-w-muted">
-                  <Shimmer>Loading details</Shimmer>
-                </p>
-              ) : (
-                <>
-                  {detailQuery.data?.skill_markdown && (
-                    <div>
-                      <p className="text-w-xs font-semibold text-w-strong">Skill instructions</p>
-                      <pre className="mt-1.5 max-h-60 overflow-auto whitespace-pre-wrap rounded-lg border border-w-line bg-w-paper p-3 font-mono text-w-2xs text-w-text2">
-                        {detailQuery.data.skill_markdown}
-                      </pre>
-                    </div>
-                  )}
-                  {detailQuery.data?.install_spec && selected.kind === "mcp_server" && (
-                    <div>
-                      <p className="text-w-xs font-semibold text-w-strong">MCP specification</p>
-                      <pre className="mt-1.5 max-h-52 overflow-auto rounded-lg border border-w-line bg-w-paper p-3 font-mono text-w-2xs text-w-text2">
-                        {JSON.stringify(detailQuery.data.install_spec, null, 2)}
-                      </pre>
-                    </div>
-                  )}
-                  {detailQuery.data?.kit_preview && (
-                    <div className="space-y-3">
-                      {detailQuery.data.kit_preview.stdio_commands.length > 0 && (
-                        <div className="rounded-lg border border-w-warn/50 bg-w-cream p-3">
-                          <p className="text-w-xs font-semibold text-w-warn">Local stdio commands</p>
-                          <ul className="mt-1 space-y-1 font-mono text-w-2xs text-w-strong">
-                            {detailQuery.data.kit_preview.stdio_commands.map((cmd) => (
-                              <li key={`${cmd.server_name}:${cmd.display}`}>
-                                {cmd.server_name}: {cmd.display}
-                              </li>
-                            ))}
-                          </ul>
+                <motion.div
+                  {...MODAL_MOTION}
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label={selected.title}
+                  className={cn(MODAL, "flex max-h-[85vh] w-full max-w-xl flex-col overflow-hidden")}
+                >
+                  <div className="flex items-start justify-between gap-3 border-b border-w-line p-5">
+                    <div className="flex min-w-0 items-start gap-3">
+                      <KindTile kind={selected.kind} />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5 text-w-xs text-w-muted">
+                          <span className={selected.source === "official" ? PILL_INK : PILL_NEUTRAL}>
+                            {selected.source === "official" ? "Official" : "Community"}
+                          </span>
+                          <span className={PILL_INFO}>{kindText(selected.kind)}</span>
+                          <span className="capitalize">{selected.category}</span>
+                          <span>·</span>
+                          <span>By {selected.author}</span>
                         </div>
-                      )}
-                      {detailQuery.data.kit_preview.manifest.agents.length > 0 && (
-                        <div>
-                          <p className="text-w-xs font-semibold text-w-strong">
-                            Agents ({detailQuery.data.kit_preview.manifest.agents.length})
-                          </p>
-                          <ul className="mt-1.5 space-y-1.5">
-                            {detailQuery.data.kit_preview.manifest.agents.map((a) => (
-                              <li key={a.id} className="rounded-lg border border-w-line bg-w-paper px-3 py-2 text-w-xs">
-                                <span className="font-semibold text-w-strong">
-                                  {a.avatar_emoji} {a.name}
-                                </span>
-                                {a.persona && <p className="mt-0.5 line-clamp-2 text-w-muted">{a.persona}</p>}
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
+                        <h3 className="mt-1.5 text-w-lg font-bold leading-snug text-w-strong">{selected.title}</h3>
+                        <p className="mt-1 text-w-xs leading-relaxed text-w-text2">{selected.summary}</p>
+                      </div>
+                    </div>
+                    <CloseButton onClose={() => setSelected(null)} />
+                  </div>
+
+                  <div className="flex-1 space-y-4 overflow-y-auto p-5">
+                    <div className="rounded-lg border border-w-line bg-w-card/60 p-3.5">
+                      <SafetyBadge tier={selected.safety_tier} label={selected.safety_label} />
+                      {selected.required_keys.length > 0 && (
+                        <p className="mt-1.5 font-mono text-w-2xs text-w-text2">
+                          Required keys: {selected.required_keys.join(", ")}
+                        </p>
                       )}
                     </div>
-                  )}
-                </>
-              )}
 
-              {installNotice && (
-                <p className="rounded-lg border-2 border-w-ok/50 bg-w-mint/45 px-3 py-2 text-w-xs font-medium text-w-strong">
-                  {installNotice}
-                </p>
-              )}
-              {installError && (
-                <p role="alert" className="rounded-lg border-2 border-w-danger/60 bg-w-rose/60 px-3 py-2 text-w-xs font-medium text-w-danger">
-                  {installError}
-                </p>
-              )}
-            </div>
+                    <StateReveal stateKey={detailQuery.isLoading ? "loading" : detailQuery.isError ? "error" : "ready"} className="space-y-3">
+                    {detailQuery.isLoading ? (
+                      <LoadingState variant="inline" rows={4} label="Loading details" />
+                    ) : detailQuery.isError ? (
+                      <ErrorState
+                        title="Could not load details"
+                        description={errorText(detailQuery.error)}
+                        onRetry={() => void detailQuery.refetch()}
+                      />
+                    ) : (
+                      <>
+                        {detailQuery.data?.skill_markdown && (
+                          <div>
+                            <p className="text-w-xs font-semibold text-w-strong">Skill instructions</p>
+                            <pre className="mt-1.5 max-h-60 overflow-auto whitespace-pre-wrap rounded-lg border border-w-line bg-w-paper p-3 font-mono text-w-2xs text-w-text2">
+                              {detailQuery.data.skill_markdown}
+                            </pre>
+                          </div>
+                        )}
+                        {detailQuery.data?.install_spec && selected.kind === "mcp_server" && (
+                          <div>
+                            <p className="text-w-xs font-semibold text-w-strong">MCP specification</p>
+                            <pre className="mt-1.5 max-h-52 overflow-auto rounded-lg border border-w-line bg-w-paper p-3 font-mono text-w-2xs text-w-text2">
+                              {JSON.stringify(detailQuery.data.install_spec, null, 2)}
+                            </pre>
+                          </div>
+                        )}
+                        {detailQuery.data?.kit_preview && (
+                          <div className="space-y-3">
+                            {detailQuery.data.kit_preview.stdio_commands.length > 0 && (
+                              <div className="rounded-lg border border-w-warn/50 bg-w-lemon/60 p-3">
+                                <p className="text-w-xs font-semibold text-w-warn">Local stdio commands</p>
+                                <ul className="mt-1 space-y-1 font-mono text-w-2xs text-w-strong">
+                                  {detailQuery.data.kit_preview.stdio_commands.map((cmd) => (
+                                    <li key={`${cmd.server_name}:${cmd.display}`}>
+                                      {cmd.server_name}: {cmd.display}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                            {detailQuery.data.kit_preview.manifest.agents.length > 0 && (
+                              <div>
+                                <p className="text-w-xs font-semibold text-w-strong">
+                                  Agents ({detailQuery.data.kit_preview.manifest.agents.length})
+                                </p>
+                                <ul className="mt-1.5 space-y-1.5">
+                                  {detailQuery.data.kit_preview.manifest.agents.map((a) => (
+                                    <li key={a.id} className="flex items-start gap-2 rounded-lg border border-w-line bg-w-card/50 px-3 py-2 text-w-xs">
+                                      <Robot size={14} weight="duotone" className="mt-0.5 shrink-0 text-w-muted" />
+                                      <div className="min-w-0">
+                                        <span className="font-semibold text-w-strong">{a.name}</span>
+                                        {a.persona && <p className="mt-0.5 line-clamp-2 text-w-muted">{a.persona}</p>}
+                                      </div>
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </>
+                    )}
+                    </StateReveal>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-w-line bg-w-card/70 px-5 py-3.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void copyRef(selected.canonical_ref)}
-                  className={BTN_SECONDARY_SM}
-                >
-                  {copiedRef === selected.canonical_ref ? <Check size={12} weight="bold" /> : <Copy size={12} />}
-                  {copiedRef === selected.canonical_ref ? "Copied" : `Copy ${selected.canonical_ref}`}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    sendQuote(MAIN_TARGET, {
-                      text: selected.canonical_ref,
-                      label: selected.title,
-                      source: selected.canonical_ref,
-                    });
-                    setSelected(null);
-                  }}
-                  className={BTN_SECONDARY_SM}
-                >
-                  <Quotes size={12} weight="bold" />
-                  Quote to chat
-                </button>
-              </div>
-              <div className="flex items-center gap-2">
-                {selected.token ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const token = selected.token!;
-                      setSelected(null);
-                      openKitInstall(token);
-                    }}
-                    className={BTN_PRIMARY_SM}
-                  >
-                    Preview &amp; install
-                  </button>
-                ) : selected.slug ? (
-                  (() => {
-                    const state = installedBySlug.get(selected.slug);
-                    if (state?.installed) {
-                      return (
-                        <span className="inline-flex items-center gap-1 rounded-md border border-w-ok/50 bg-w-mint/50 px-3 py-1.5 text-w-xs font-semibold text-w-ok">
-                          <Check size={13} weight="bold" />
-                          Installed
-                        </span>
-                      );
-                    }
-                    if (state?.isOauth) {
-                      return (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelected(null);
-                            requestSetup("connections");
-                          }}
-                          className={BTN_PRIMARY_SM}
-                        >
-                          Connect account
-                        </button>
-                      );
-                    }
-                    if ((state?.missingKeys.length ?? 0) > 0) {
-                      return (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelected(null);
-                            requestSetup("keys");
-                          }}
-                          className={BTN_PRIMARY_SM}
-                        >
-                          Add required keys
-                        </button>
-                      );
-                    }
-                    return (
+                    {installNotice && (
+                      <p className="rounded-lg border border-w-ok/55 bg-w-mint/50 px-3 py-2 text-w-xs font-medium text-w-strong">
+                        {installNotice}
+                      </p>
+                    )}
+                    {installError && (
+                      <p role="alert" className="rounded-lg border border-w-danger/55 bg-w-rose/60 px-3 py-2 text-w-xs font-medium text-w-danger">
+                        {installError}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-w-line bg-w-card/60 px-5 py-3">
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        disabled={installingSlug === selected.slug}
-                        onClick={() => void installOfficial(selected)}
-                        className={BTN_PRIMARY_SM}
+                        onClick={() => void copyRef(selected.canonical_ref)}
+                        className={BTN_SECONDARY_SM}
                       >
-                        {installingSlug === selected.slug ? "Installing..." : "Install"}
+                        {copiedRef === selected.canonical_ref ? <Check size={12} weight="bold" /> : <Copy size={12} />}
+                        {copiedRef === selected.canonical_ref ? "Copied" : `Copy ${selected.canonical_ref}`}
                       </button>
-                    );
-                  })()
-                ) : null}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          sendQuote(MAIN_TARGET, {
+                            text: selected.canonical_ref,
+                            label: selected.title,
+                            source: selected.canonical_ref,
+                          });
+                          setSelected(null);
+                        }}
+                        className={BTN_SECONDARY_SM}
+                      >
+                        <Quotes size={12} weight="bold" />
+                        Quote to chat
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {selected.token ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const token = selected.token!;
+                            setSelected(null);
+                            openKitInstall(token);
+                          }}
+                          className={BTN_PRIMARY_SM}
+                        >
+                          Preview &amp; install
+                        </button>
+                      ) : selected.slug ? (
+                        (() => {
+                          const state = installedBySlug.get(selected.slug);
+                          if (state?.installed) {
+                            return (
+                              <span className={PILL_OK}>
+                                <Check size={12} weight="bold" />
+                                Installed
+                              </span>
+                            );
+                          }
+                          if (state?.isOauth) {
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelected(null);
+                                  requestSetup("connections");
+                                }}
+                                className={BTN_PRIMARY_SM}
+                              >
+                                Connect account
+                              </button>
+                            );
+                          }
+                          if ((state?.missingKeys.length ?? 0) > 0) {
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelected(null);
+                                  requestSetup("keys");
+                                }}
+                                className={BTN_PRIMARY_SM}
+                              >
+                                Add required keys
+                              </button>
+                            );
+                          }
+                          return (
+                            <button
+                              type="button"
+                              disabled={installingSlug === selected.slug}
+                              onClick={() => void installOfficial(selected)}
+                              className={BTN_PRIMARY_SM}
+                            >
+                              {installingSlug === selected.slug ? <Shimmer>Installing</Shimmer> : "Install"}
+                            </button>
+                          );
+                        })()
+                      ) : null}
+                    </div>
+                  </div>
+                </motion.div>
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body,
+        )}
 
-      {submittingKit && (
-        <SubmitMarketplaceDialog
-          kit={submittingKit}
-          onClose={() => setSubmittingKit(null)}
-          onSubmitted={(updated) => {
-            queryClient.setQueryData<PublishedKit[]>(qk.sharedKits(), (prev) =>
-              prev ? prev.map((x) => (x.id === updated.id ? updated : x)) : [updated],
-            );
-            setMineNotice(`Submitted "${updated.title}" to the Marketplace review queue.`);
-          }}
-        />
-      )}
+      <AnimatePresence>
+        {submittingKit && (
+          <SubmitMarketplaceDialog
+            key={`submit-kit:${submittingKit.id}`}
+            kit={submittingKit}
+            onClose={() => setSubmittingKit(null)}
+            onSubmitted={(updated) => {
+              queryClient.setQueryData<PublishedKit[]>(qk.sharedKits(), (prev) =>
+                prev ? prev.map((x) => (x.id === updated.id ? updated : x)) : [updated],
+              );
+              setMineNotice(`Submitted "${updated.title}" to the Marketplace review queue.`);
+            }}
+          />
+        )}
+      </AnimatePresence>
     </div>
   );
 }

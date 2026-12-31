@@ -164,7 +164,7 @@ function SkillsSheet({ agent, agents, onClose, onOpenAgent }: { agent: WorldAgen
     <Shell subtitle={`${agent.name}'s bookshelf`} title={current ? current.name : "Skills"} onClose={onClose} onBack={current ? () => setOpen(null) : undefined}>
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 @lg:px-6">
         <div className="mx-auto w-full max-w-4xl">
-          <Loaded ready={kit !== null} label="Dusting off the shelf" error={kit?.failed ? "The shelf could not be read right now." : null}>
+          <Loaded ready={kit !== null && !kit.failed} label="Dusting off the shelf" error={kit?.failed ? "The shelf could not be read right now." : null}>
             {current ? (
               <SkillBody skill={current} agents={agents} onOpenAgent={onOpenAgent} />
             ) : skills.length ? (

@@ -134,6 +134,7 @@ async fn handles_aliases_and_notes_are_isolated_per_org() -> anyhow::Result<()> 
             visibility: "public",
             owner_user_id: Some(alice),
             org_id: Some(org_a),
+            revoked_powers: None,
         })
         .await?;
     assert!(store.slug_taken(Some(org_a), &shared_slug).await?);
@@ -166,6 +167,7 @@ async fn handles_aliases_and_notes_are_isolated_per_org() -> anyhow::Result<()> 
             visibility: "public",
             owner_user_id: Some(bob),
             org_id: Some(org_b),
+            revoked_powers: None,
         })
         .await?;
     assert_eq!(a1.slug, shared_slug);

@@ -18,7 +18,7 @@ import { qk } from "@/lib/query-keys";
 import { CollapsibleSwap, ConfirmDelete, WSelect, Segmented, Slider } from "./controls";
 import { PLAYER_LOOK } from "./engine";
 import type { BeforeBigWork, Me } from "./hud";
-import { BTN, BTN_DANGER, BTN_MD, BTN_PRIMARY, BTN_PRIMARY_SM, BTN_SECONDARY, BTN_SECONDARY_SM, BTN_SM, FIELD, FIELD_FOCUS_WITHIN, FOCUS, INPUT, PILL_NEUTRAL } from "./styles";
+import { BTN, BTN_DANGER, BTN_MD, BTN_PRIMARY, BTN_PRIMARY_SM, BTN_SECONDARY, BTN_SECONDARY_SM, BTN_SM, FIELD, FIELD_FOCUS_WITHIN, FOCUS, INPUT, INPUT_SM, PILL_NEUTRAL } from "./styles";
 import { Shimmer } from "./work-ui";
 import { MicCheck, PushToTalkKeys, VoiceField } from "./voice-ui";
 import { setDictationEngine, useDictationEngine, wisprConfigured, type DictationEngine } from "./dictation-engine";
@@ -226,32 +226,34 @@ function AppearancePage({ newArt, onNewArt }: { newArt: boolean; onNewArt: (on: 
           </SettingsRow>
         </SettingsCard>
       </SettingsGroup>
-      <SettingsGroup title="Chat">
-        <SettingsCard rows>
-          <SettingsRow
-            title="Show thinking in chat"
-            description="Off shows it only on the latest reply."
-            control={<Switch label="Show thinking in chat" checked={showChatThinking} onChange={setShowChatThinking} />}
-          />
-        </SettingsCard>
-      </SettingsGroup>
-      <SettingsGroup title="Art">
-        <SettingsCard rows>
-          <SettingsRow
-            title="New art (preview)"
-            description="Bigger agents and redrawn houses, trees and decorations."
-            control={<Switch label="New art (preview)" disabled={saving} checked={art} onChange={(on) => void toggleArt(on)} />}
-          >
-            {saveFailed ? (
-              <p role="status" className="text-w-xs leading-relaxed text-w-danger">Could not save the art setting. Check your connection and try again.</p>
-            ) : art && artStatus === "failed" ? (
-              <p role="status" className="text-w-xs leading-relaxed text-w-warn">New art could not load, showing classic art. It will retry.</p>
-            ) : art && artStatus === "partial" ? (
-              <p role="status" className="text-w-xs leading-relaxed text-w-muted">Some figures are still loading and use the classic look for now.</p>
-            ) : null}
-          </SettingsRow>
-        </SettingsCard>
-      </SettingsGroup>
+      <div className="space-y-8">
+        <SettingsGroup title="Chat">
+          <SettingsCard rows>
+            <SettingsRow
+              title="Show thinking in chat"
+              description="Off shows it only on the latest reply."
+              control={<Switch label="Show thinking in chat" checked={showChatThinking} onChange={setShowChatThinking} />}
+            />
+          </SettingsCard>
+        </SettingsGroup>
+        <SettingsGroup title="Art">
+          <SettingsCard rows>
+            <SettingsRow
+              title="New art (preview)"
+              description="Bigger agents and redrawn houses, trees and decorations."
+              control={<Switch label="New art (preview)" disabled={saving} checked={art} onChange={(on) => void toggleArt(on)} />}
+            >
+              {saveFailed ? (
+                <p role="status" className="text-w-xs leading-relaxed text-w-danger">Could not save the art setting. Check your connection and try again.</p>
+              ) : art && artStatus === "failed" ? (
+                <p role="status" className="text-w-xs leading-relaxed text-w-warn">New art could not load, showing classic art. It will retry.</p>
+              ) : art && artStatus === "partial" ? (
+                <p role="status" className="text-w-xs leading-relaxed text-w-muted">Some figures are still loading and use the classic look for now.</p>
+              ) : null}
+            </SettingsRow>
+          </SettingsCard>
+        </SettingsGroup>
+      </div>
     </>
   );
 }
@@ -298,41 +300,43 @@ function SoundsPage({ musicOpen = false, onToggleMusic }: { musicOpen?: boolean;
   const [prefs, setPrefs] = useSoundPrefs();
   return (
     <>
-      {onToggleMusic && (
-        <SettingsGroup title="Music player">
+      <div className="space-y-8">
+        {onToggleMusic && (
+          <SettingsGroup title="Music player">
+            <SettingsCard rows>
+              <SettingsRow
+                title="Show music player"
+                description="Play YouTube playlists while you work."
+                control={<Switch label="Show music player" checked={musicOpen} onChange={() => onToggleMusic()} />}
+              />
+            </SettingsCard>
+          </SettingsGroup>
+        )}
+        <SettingsGroup title="Sound effects">
           <SettingsCard rows>
+            <SettingsRow title="Play sounds for Loka events" description="Quiet during live voice calls." control={<Switch label="Play sounds for Loka events" checked={prefs.on} onChange={(on) => setPrefs({ ...prefs, on })} />} />
             <SettingsRow
-              title="Show music player"
-              description="Play YouTube playlists while you work."
-              control={<Switch label="Show music player" checked={musicOpen} onChange={() => onToggleMusic()} />}
+              title="Volume"
+              control={
+                <div className={cn("flex w-full max-w-56 items-center gap-3 @lg:w-56", !prefs.on && "opacity-50")}>
+                  <Slider
+                    min={0}
+                    max={100}
+                    step={5}
+                    disabled={!prefs.on}
+                    value={Math.round(prefs.volume * 100)}
+                    onChange={(v) => setPrefs({ ...prefs, volume: v / 100 })}
+                    onPointerUp={() => previewSound("notify")}
+                    aria-label="Sound volume"
+                    className="flex-1"
+                  />
+                  <span className="w-9 text-right text-w-xs tabular-nums text-w-muted">{Math.round(prefs.volume * 100)}%</span>
+                </div>
+              }
             />
           </SettingsCard>
         </SettingsGroup>
-      )}
-      <SettingsGroup title="Sound effects">
-        <SettingsCard rows>
-          <SettingsRow title="Play sounds for Loka events" description="Quiet during live voice calls." control={<Switch label="Play sounds for Loka events" checked={prefs.on} onChange={(on) => setPrefs({ ...prefs, on })} />} />
-          <SettingsRow
-            title="Volume"
-            control={
-              <div className={cn("flex w-full max-w-56 items-center gap-3 @lg:w-56", !prefs.on && "opacity-50")}>
-                <Slider
-                  min={0}
-                  max={100}
-                  step={5}
-                  disabled={!prefs.on}
-                  value={Math.round(prefs.volume * 100)}
-                  onChange={(v) => setPrefs({ ...prefs, volume: v / 100 })}
-                  onPointerUp={() => previewSound("notify")}
-                  aria-label="Sound volume"
-                  className="flex-1"
-                />
-                <span className="w-9 text-right font-mono text-w-xs tabular-nums text-w-muted">{Math.round(prefs.volume * 100)}%</span>
-              </div>
-            }
-          />
-        </SettingsCard>
-      </SettingsGroup>
+      </div>
       <SettingsGroup title="Which sounds" description="Press play to hear one.">
         <SettingsCard rows className={cn(!prefs.on && "opacity-50")}>
           {SOUND_KINDS.map(({ kind, label, hint }) => (
@@ -614,26 +618,205 @@ export function YouPanel({
   const items = useMemo<SettingsNavItem[]>(
     () =>
       [
-        { id: "profile", label: "Profile", group: "Account", icon: UserCircle, keywords: "name handle email status" },
-        canWrite && { id: "main-agent", label: "Main agent", group: "Account", icon: Star, keywords: "assistant juniper crown plan before big work ask clarify unclear just build" },
-        { id: "rules", label: "Rules", group: "Agents", icon: Scroll, keywords: "instructions talking working" },
-        canWrite && { id: "kits", label: "Shared setups", group: "Agents", icon: Package, keywords: "share kit kits setup tools skills agent team template export install link" },
-        canWrite && { id: "setup", label: "Setup status", group: "Connections", icon: ListChecks, keywords: "ready readiness checklist" },
-        canWrite && { id: "devices", label: "Devices", group: "Connections", icon: Desktop, keywords: "runner mac computer execution" },
-        canWrite && me && { id: "keys", label: "Keys", group: "Connections", icon: Key, keywords: "environment provider api secrets values" },
-        admin && !SOLO && { id: "shared-keys", label: "Shared keys", group: "Connections", icon: ShareNetwork, keywords: "team world admin" },
-        canWrite && { id: "github", label: "GitHub", group: "Connections", icon: GitHubMark as never, keywords: "notifications pull requests reviews ci feed gh" },
-        canWrite && { id: "connections", label: "Connections", group: "Connections", icon: Plugs, keywords: "connections apps integrations linear google calendar gmail notion oauth webhook connect" },
-        { id: "tokens", label: SOLO ? "Connect other tools" : "API tokens", group: "Connections", icon: Code, keywords: "mcp claude cursor api tokens" },
+        {
+          id: "profile",
+          label: "Profile",
+          group: "Account",
+          icon: UserCircle,
+          keywords: "name handle email status avatar photo",
+          controls: [
+            { label: "Display name", description: "Your @handle is made from it.", keywords: "name handle rename username" },
+            { label: "Profile picture", description: "Change or pick your avatar photo.", keywords: "avatar photo image portrait", target: "Change profile picture" },
+            { label: "Status", description: "Show what you are up to across Loka.", keywords: "away busy active availability presence" },
+          ],
+        },
+        canWrite && {
+          id: "main-agent",
+          label: "Main agent",
+          group: "Account",
+          icon: Star,
+          keywords: "assistant juniper crown plan before big work ask clarify unclear just build tags",
+          controls: [
+            { label: "Before big work", description: "Choose whether agents clarify or jump right in.", keywords: "plan ask clarify build how to begin", target: "How to begin" },
+            { label: "Change main agent", description: "Pick which agent acts as your main assistant.", keywords: "assistant switch primary", target: "Change it" },
+            { label: "Input tags", description: "Shortcuts and tags for task prompts.", keywords: "tags shortcuts templates" },
+          ],
+        },
+        {
+          id: "rules",
+          label: "Rules",
+          group: "Agents",
+          icon: Scroll,
+          keywords: "instructions talking working care sandbox defaults",
+          controls: [
+            { label: "How careful", description: "Reviews, plans and asking first.", keywords: "care review plan balanced careful fun" },
+            { label: "Your rules", description: "Custom instructions agents follow every turn.", keywords: "add rule instructions domain" },
+            { label: "Loka defaults", description: "Good habits every agent starts with.", keywords: "defaults stock habits" },
+            { label: "Allowed outside the sandbox", description: "Commands and folders allowed on your Mac.", keywords: "sandbox permissions folders mac host" },
+          ],
+        },
+        canWrite && {
+          id: "kits",
+          label: "Shared setups",
+          group: "Agents",
+          icon: Package,
+          keywords: "share kit kits setup tools skills agent team template export install link",
+          controls: [
+            { label: "Create shared setup", description: "Export a snapshot of agents, skills, and teams.", keywords: "kit template snapshot export share" },
+          ],
+        },
+        canWrite && {
+          id: "setup",
+          label: "Setup status",
+          group: "Connections",
+          icon: ListChecks,
+          keywords: "ready readiness checklist health",
+          controls: [
+            { label: "Setup checklist", description: "See what is ready and what still needs setup.", keywords: "readiness check status" },
+          ],
+        },
+        canWrite && {
+          id: "devices",
+          label: "Devices",
+          group: "Connections",
+          icon: Desktop,
+          keywords: "runner mac computer execution online",
+          controls: [
+            { label: "Connected computers", description: "Macs and runners executing agent tasks.", keywords: "runner mac laptop desktop machine" },
+          ],
+        },
+        canWrite && me && {
+          id: "keys",
+          label: "Keys",
+          group: "Connections",
+          icon: Key,
+          keywords: "environment provider api secrets values command rules",
+          controls: [
+            { label: "Provider & environment keys", description: "Encrypted secrets kept out of chat.", keywords: "api key env secret anthropic openai", target: "Add" },
+            { label: "Command rules", description: "Limit which shell commands your agents run.", keywords: "shell command deny allow rules approval" },
+          ],
+        },
+        admin && !SOLO && {
+          id: "shared-keys",
+          label: "Shared keys",
+          group: "Connections",
+          icon: ShareNetwork,
+          keywords: "team world admin secrets",
+          controls: [
+            { label: "Team shared keys", description: "Keys set by admins for team agents.", keywords: "org team secrets api" },
+          ],
+        },
+        canWrite && {
+          id: "github",
+          label: "GitHub",
+          group: "Connections",
+          icon: GitHubMark as never,
+          keywords: "notifications pull requests reviews ci feed gh",
+          controls: [
+            { label: "GitHub notifications", description: "Watch pull requests, reviews, and CI.", keywords: "github pr pull request ci reviews" },
+          ],
+        },
+        canWrite && {
+          id: "connections",
+          label: "Connections",
+          group: "Connections",
+          icon: Plugs,
+          keywords: "connections apps integrations linear google calendar gmail notion oauth webhook connect",
+          controls: [
+            { label: "Connected apps", description: "Linear, Google Calendar, Gmail, Notion, and more.", keywords: "oauth integrations linear notion gmail calendar" },
+          ],
+        },
+        {
+          id: "tokens",
+          label: SOLO ? "Connect other tools" : "API tokens",
+          group: "Connections",
+          icon: Code,
+          keywords: "mcp claude cursor api tokens",
+          controls: [
+            { label: SOLO ? "Connect other tools" : "API tokens", description: "Connect Claude Code, Cursor, or external clients.", keywords: "mcp cursor claude token key" },
+          ],
+        },
         { id: "pro", label: "Loka Pro", group: "Account", icon: Crown, keywords: "pro team organizations iphone ipad watch share waitlist" },
-        canWrite && { id: "storage", label: "Storage", group: "Account", icon: Broom, keywords: "space size cleanup clean delete old disk usage tidy" },
+        canWrite && {
+          id: "storage",
+          label: "Storage",
+          group: "Account",
+          icon: Broom,
+          keywords: "space size cleanup clean delete old disk usage tidy",
+          controls: [
+            { label: "Disk usage & cleanup", description: "Review storage space and tidy old files.", keywords: "cleanup disk space cache size" },
+          ],
+        },
         canWrite && { id: "reset", label: "Factory reset", group: "Account", icon: ArrowCounterClockwise, keywords: "factory reset wipe workspace start fresh clear data onboarding" },
-        { id: "appearance", label: "Appearance", group: "Preferences", icon: Palette, keywords: "theme dark light palette deep ink espresso pine classic warm plum charcoal art new art preview style chat thinking reasoning thoughts" },
-        { id: "sounds", label: "Sounds & music", group: "Preferences", icon: SpeakerHigh, keywords: "volume audio music player playlist youtube" },
-        canWrite && { id: "terminal", label: "Terminal", group: "Preferences", icon: TerminalWindow, keywords: "terminal shell font family monospace close minimize minimise ask running close all" },
-        canWrite && { id: "voice", label: "Voice", group: "Preferences", icon: Microphone, keywords: "speech dictate speak spoken replies" },
-        { id: "shortcuts", label: "Shortcuts", group: "Preferences", icon: Keyboard, keywords: "keys keyboard hotkeys" },
-        updates.view && { id: "updates", label: "Updates", group: "Preferences", icon: ArrowsClockwise, keywords: "version update upgrade automatic install restart" },
+        {
+          id: "appearance",
+          label: "Appearance",
+          group: "Preferences",
+          icon: Palette,
+          keywords: "theme dark light palette deep ink espresso pine classic warm plum charcoal art new art preview style chat thinking reasoning thoughts",
+          controls: [
+            { label: "Color theme", description: "Switch between Light, Dark, or System.", keywords: "dark mode light system theme" },
+            { label: "Dark palette", description: "Choose Deep Ink, Espresso, Pine, Plum, or Charcoal.", keywords: "palette colors dark ink espresso pine plum charcoal" },
+            { label: "Show thinking in chat", description: "Display agent reasoning blocks inside chat.", keywords: "reasoning thoughts thinking trace chat" },
+            { label: "New art (preview)", description: "Preview updated Loka artwork and portraits.", keywords: "art style portraits preview" },
+          ],
+        },
+        {
+          id: "sounds",
+          label: "Sounds & music",
+          group: "Preferences",
+          icon: SpeakerHigh,
+          keywords: "volume audio music player playlist youtube mute",
+          controls: [
+            { label: "Show music player", description: "Display the ambient music player in the rail.", keywords: "music playlist youtube lo-fi" },
+            { label: "Play sounds for Loka events", description: "Enable or mute sound effects.", keywords: "sound effects audio chime mute" },
+            { label: "Volume", description: "Adjust sound effect loudness.", keywords: "loudness level audio" },
+            { label: "Which sounds", description: "Choose and preview individual notification sounds.", keywords: "preview notifications alerts chimes" },
+          ],
+        },
+        canWrite && {
+          id: "terminal",
+          label: "Terminal",
+          group: "Preferences",
+          icon: TerminalWindow,
+          keywords: "terminal shell font family monospace close minimize minimise ask running close all",
+          controls: [
+            { label: "Font family", description: "Choose the monospace font used in Terminal.", keywords: "monospace jetbrains font code text" },
+            { label: "When you close the terminal", description: "Ask, minimize, or close running shells.", keywords: "close minimize ask running behavior" },
+          ],
+        },
+        canWrite && {
+          id: "voice",
+          label: "Voice",
+          group: "Preferences",
+          icon: Microphone,
+          keywords: "speech dictate speak spoken replies microphone",
+          controls: [
+            { label: "Speak replies to dictated messages", description: "Read agent answers aloud after dictation.", keywords: "tts audio spoken voice replies" },
+            { label: "Talk into any message box", description: "Show microphone dictation controls in inputs.", keywords: "mic dictation speech" },
+            { label: "Dictation", description: "Configure speech-to-text input.", keywords: "speech recognition whisper voice" },
+          ],
+        },
+        {
+          id: "shortcuts",
+          label: "Shortcuts",
+          group: "Preferences",
+          icon: Keyboard,
+          keywords: "keys keyboard hotkeys bindings",
+          controls: [
+            { label: "Keyboard shortcuts", description: "Browse all navigation and action hotkeys.", keywords: "hotkeys keybindings cmd ctrl" },
+          ],
+        },
+        updates.view && {
+          id: "updates",
+          label: "Updates",
+          group: "Preferences",
+          icon: ArrowsClockwise,
+          keywords: "version update upgrade automatic install restart",
+          controls: [
+            { label: "App updates", description: "Check version and automatic update settings.", keywords: "upgrade release version restart" },
+          ],
+        },
       ].filter(Boolean) as SettingsNavItem[],
     [canWrite, admin, me, updates.view],
   );
@@ -738,7 +921,7 @@ export function YouPanel({
     >
       {active === "profile" && (
         <>
-          <SettingsGroup title="Profile">
+          <SettingsGroup>
             <SettingsCard rows>
               <div className="flex items-center gap-4 px-4 py-4">
                 <button
@@ -846,7 +1029,7 @@ export function YouPanel({
 
       {active === "main-agent" && (
         <>
-          <SettingsGroup title="Main agent">
+          <SettingsGroup>
             <SettingsCard rows>
             {assistant ? (
               <SettingsRow
@@ -907,13 +1090,15 @@ export function YouPanel({
               />
             </SettingsCard>
           </SettingsGroup>
-          <InputTagsSettingsSection canWrite={canWrite} />
+          <div data-wide="" className="col-span-full">
+            <InputTagsSettingsSection canWrite={canWrite} />
+          </div>
         </>
       )}
 
       {active === "rules" && (
         <Loaded ready={rulesLoaded} error={rulesFailed ? "Your rules could not load" : null} onRetry={refresh} label="Loading your rules" className="space-y-8">
-          <SettingsGroup title="Rules" description="Instructions every agent follows from its next turn.">
+          <SettingsGroup description="Instructions your agents follow from their next turn. Add a domain or limit by agents, teams, or repos so rules stay scoped to the work they cover.">
             {canWrite && (
               <form onSubmit={add} className={cn("overflow-hidden", FIELD, FIELD_FOCUS_WITHIN, "rounded-xl")}>
                 <div className="px-2 pt-2 [&_textarea]:min-h-18 [&_textarea]:border-0 [&_textarea]:bg-transparent [&_textarea]:shadow-none [&_textarea]:ring-0 focus-visible:[&_textarea]:ring-0">
@@ -922,8 +1107,8 @@ export function YouPanel({
                 <div className="flex flex-wrap items-center gap-3 border-t border-w-line bg-w-card/60 px-3 py-2.5">
                   <WSelect className="w-52" size="sm" ariaLabel="When it applies" value={scope} onChange={setScope} options={SCOPES} />
                   <input
-                    className={cn(INPUT, "w-44 font-mono")}
-                    placeholder="Domain (optional)"
+                    className={cn(INPUT_SM, "w-48 font-mono")}
+                    placeholder="Domain (e.g. loka, ops-fleet)"
                     aria-label="Rule domain"
                     value={draftDomain}
                     onChange={(e) => setDraftDomain(e.target.value)}
@@ -977,7 +1162,7 @@ export function YouPanel({
               {canWrite && (
                 <form onSubmit={addScopedCare} className="flex flex-wrap items-center gap-2 border-t-2 border-w-line px-4 py-3">
                   <WSelect size="sm" className="w-40" ariaLabel="Level" value={careLevel} onChange={setCareLevel} options={CARE_LEVELS} />
-                  <input className={cn(INPUT, "min-w-40 flex-1")} placeholder="For a repo: owner/repo" value={careRepo} onChange={(e) => setCareRepo(e.target.value)} aria-label="Repository" />
+                  <input className={cn(INPUT_SM, "min-w-40 flex-1")} placeholder="For a repo: owner/repo" value={careRepo} onChange={(e) => setCareRepo(e.target.value)} aria-label="Repository" />
                   <button type="submit" disabled={!careRepo.trim()} className={BTN_SECONDARY_SM}>Add</button>
                   {careError && <p role="alert" className="w-full text-w-xs text-w-danger">{careError}</p>}
                 </form>
@@ -1052,23 +1237,18 @@ export function YouPanel({
       )}
 
       {active === "github" && (
-        <SettingsGroup
-          description="Let agents hear about your GitHub notifications as they happen."
-          action={
-            <span className="grid h-10 w-10 place-items-center rounded-xl border-2 border-w-line bg-w-card">
-              <GitHubMark size={20} className="text-w-strong" />
-            </span>
-          }
-        >
+        <SettingsGroup description="Let agents hear about your GitHub notifications as they happen.">
           <GithubSection />
         </SettingsGroup>
       )}
 
       {active === "connections" && me && (
-        <ConnectionsSection
-          ownerId={me.id}
-          focusProvider={focusSection?.id === "world-connections" ? focusSection.recordId : undefined}
-        />
+        <SettingsGroup description="Tokens stay encrypted on the Loka server and never reach coding tools.">
+          <ConnectionsSection
+            ownerId={me.id}
+            focusProvider={focusSection?.id === "world-connections" ? focusSection.recordId : undefined}
+          />
+        </SettingsGroup>
       )}
 
       {active === "kits" && canWrite && (
@@ -1176,10 +1356,21 @@ function DictationEngineRow({ onKeys }: { onKeys: () => void }) {
 function KeysPage({ ownerId }: { ownerId: string }) {
   const environment = useQuery({ queryKey: qk.environment(ownerId), queryFn: () => worldApi.environment() });
   const rules = useQuery({ queryKey: qk.commandRules(ownerId), queryFn: () => worldApi.commandRules() });
+  const paused = environment.fetchStatus === "paused" || rules.fetchStatus === "paused";
+  const failed = environment.isError && rules.isError;
   const ready = (environment.data !== undefined || environment.isError) && (rules.data !== undefined || rules.isError);
   return (
-    <Loaded ready={ready} label="Loading your keys" className="space-y-8">
-      <SettingsGroup title="Keys" description="Secrets your agents may use, kept out of chat.">
+    <Loaded
+      ready={ready && !failed}
+      error={failed ? "Could not load your keys" : paused && !ready ? "You appear to be offline" : null}
+      onRetry={() => {
+        void environment.refetch();
+        void rules.refetch();
+      }}
+      label="Loading your keys"
+      className="space-y-8"
+    >
+      <SettingsGroup description="Secrets your agents may use, kept out of chat.">
         <EnvironmentPanel ownerId={ownerId} embedded />
       </SettingsGroup>
       <SettingsGroup title="Command rules" description="Limit which shell commands your agents run.">

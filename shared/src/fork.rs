@@ -219,7 +219,7 @@ mod tests {
         assert!(summary.contains("Ana: watch my slack"));
         assert!(summary.contains("you (Kimmy): On it"));
         assert!(!summary.contains("someone else thread"), "a fork only copies the forker's own thread");
-        assert_eq!(store.wanted_keys(ana).await?[0].keys, vec!["SLACK_TOKEN".to_string()]);
+        assert_eq!(store.wanted_keys(ana, crate::orgs::DEFAULT_ORG).await?[0].keys, vec!["SLACK_TOKEN".to_string()]);
 
         sqlx::query("DELETE FROM agent_profiles WHERE id = ANY($1)").bind(vec![source, fork.agent_id]).execute(&pool).await?;
         sqlx::query("DELETE FROM world_mcp_servers WHERE id = $1").bind(server).execute(&pool).await?;

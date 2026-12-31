@@ -5,7 +5,7 @@ import { type Person, type WorldAgent } from "@/lib/world";
 import { cn } from "@/lib/utils";
 import { AgentFace, PersonAvatar } from "./channel-ui";
 import { SearchPicker, type SearchPickerGroup } from "./search-picker";
-import { BTN_SECONDARY_SM } from "./styles";
+import { BTN_SECONDARY, BTN_SECONDARY_SM } from "./styles";
 
 export interface EntityPickerAgent {
   value: string;
@@ -27,6 +27,7 @@ export function EntityPicker({
   ariaLabel,
   emptyMessage = "No one is available.",
   triggerLabel = "Add",
+  size = "sm",
   className,
   agentsOnly = false,
 }: {
@@ -37,6 +38,7 @@ export function EntityPicker({
   ariaLabel: string;
   emptyMessage?: string;
   triggerLabel?: string;
+  size?: "sm" | "md";
   className?: string;
   agentsOnly?: boolean;
 }) {
@@ -64,8 +66,8 @@ export function EntityPicker({
   return (
     <SearchPicker
       trigger={(
-        <button type="button" aria-label={ariaLabel} disabled={disabled} className={cn(BTN_SECONDARY_SM, className)}>
-          <Plus size={12} weight="bold" aria-hidden />
+        <button type="button" aria-label={ariaLabel} disabled={disabled} className={cn(size === "md" ? BTN_SECONDARY : BTN_SECONDARY_SM, className)}>
+          <Plus size={size === "md" ? 14 : 12} weight="bold" aria-hidden />
           {triggerLabel}
         </button>
       )}

@@ -83,6 +83,7 @@ fn internal(error: anyhow::Error) -> StatusCode {
 pub async fn list(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
 ) -> Result<
     (
         [(axum::http::HeaderName, &'static str); 1],
@@ -90,15 +91,16 @@ pub async fn list(
     ),
     StatusCode,
 > {
+    let org = viewer.org();
     let entries = state
         .world
-        .list_environment(user.0)
+        .list_environment(user.0, org)
         .await
         .map_err(internal)?;
-    let wanted = state.world.wanted_keys(user.0).await.map_err(internal)?;
-    let providers = provider_statuses(&state, user.0).await.map_err(internal)?;
-    let variants = state.world.list_environment_variants(user.0).await.map_err(internal)?;
-    let choices = state.world.list_environment_choices(user.0).await.map_err(internal)?;
+    let wanted = state.world.wanted_keys(user.0, org).await.map_err(internal)?;
+    let providers = provider_statuses(&state, user.0, org).await.map_err(internal)?;
+    let variants = state.world.list_environment_variants(user.0, org).await.map_err(internal)?;
+    let choices = state.world.list_environment_choices(user.0, org).await.map_err(internal)?;
     Ok((
         [(CACHE_CONTROL, "no-store")],
         Json(EnvironmentResponse {
@@ -112,11 +114,11 @@ pub async fn list(
     ))
 }
 
-pub async fn provider_statuses(state: &AppState, user: Uuid) -> anyhow::Result<Vec<ProviderStatus>> {
-    let own: HashSet<String> = state.world.own_provider_names(user).await?.into_iter().collect();
+pub async fn provider_statuses(state: &AppState, user: Uuid, org: Uuid) -> anyhow::Result<Vec<ProviderStatus>> {
+    let own: HashSet<String> = state.world.own_provider_names(user, org).await?.into_iter().collect();
     let mut shared: HashSet<String> = providers::server_key_names().into_iter().map(str::to_string).collect();
     if providers::share_server_keys() {
-        for runner in state.runners.list(user).await.unwrap_or_default() {
+        for runner in state.runners.list_in(user, org).await.unwrap_or_default() {
             let advertised = runner.capabilities.get("provider_keys").and_then(serde_json::Value::as_array);
             shared.extend(advertised.into_iter().flatten().filter_map(|name| name.as_str().map(str::to_string)));
         }
@@ -139,6 +141,7 @@ pub async fn provider_statuses(state: &AppState, user: Uuid) -> anyhow::Result<V
 pub async fn check_provider(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Path(id): Path<String>,
     Json(body): Json<CheckProvider>,
 ) -> Result<Json<CheckResult>, StatusCode> {
@@ -147,7 +150,7 @@ pub async fn check_provider(
         Some(value) => value,
         None => state
             .world
-            .environment_value(user.0, provider.env)
+            .environment_value(user.0, viewer.org(), provider.env)
             .await
             .map_err(internal)?
             .ok_or(StatusCode::NOT_FOUND)?,
@@ -166,6 +169,7 @@ pub async fn check_provider(
 pub async fn save(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Path(name): Path<String>,
     Json(body): Json<SaveEnvironment>,
 ) -> Result<StatusCode, StatusCode> {
@@ -177,7 +181,7 @@ pub async fn save(
     }
     state
         .world
-        .save_environment(user.0, &name, &body.value)
+        .save_environment(user.0, viewer.org(), &name, &body.value)
         .await
         .map_err(internal)?;
     state.world.release_key_pauses(user.0, None, Some(&name)).await.map_err(internal)?;
@@ -187,6 +191,7 @@ pub async fn save(
 pub async fn import(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Json(body): Json<ImportEnvironment>,
 ) -> Result<Json<ImportedEnvironment>, StatusCode> {
     if body.items.is_empty() || body.items.len() > MAX_IMPORT_ITEMS {
@@ -199,7 +204,7 @@ pub async fn import(
     if entries.is_empty() {
         return Ok(Json(ImportedEnvironment { saved: Vec::new(), rejected }));
     }
-    state.world.save_environment_many(user.0, &entries).await.map_err(internal)?;
+    state.world.save_environment_many(user.0, viewer.org(), &entries).await.map_err(internal)?;
     for (name, _) in &entries {
         if let Err(error) = state.world.release_key_pauses(user.0, None, Some(name)).await {
             warn!(%error, key = %name, "imported key saved, but releasing key pauses failed");
@@ -229,6 +234,7 @@ fn import_entries(items: Vec<ImportItem>) -> (Vec<(String, String)>, Vec<String>
 pub async fn set_agents(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Path(name): Path<String>,
     Json(body): Json<SetEnvironmentAgents>,
 ) -> Result<StatusCode, StatusCode> {
@@ -237,7 +243,7 @@ pub async fn set_agents(
     }
     match state
         .world
-        .set_environment_agents(user.0, &name, &body.agent_ids)
+        .set_environment_agents(user.0, viewer.org(), &name, &body.agent_ids)
         .await
     {
         Ok(true) => {
@@ -253,6 +259,7 @@ pub async fn set_agents(
 pub async fn delete_entry(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
     if !environment::valid_name(&name) {
@@ -260,7 +267,7 @@ pub async fn delete_entry(
     }
     match state
         .world
-        .delete_environment(user.0, &name)
+        .delete_environment(user.0, viewer.org(), &name)
         .await
         .map_err(internal)?
     {
@@ -272,12 +279,13 @@ pub async fn delete_entry(
 pub async fn dismiss_wanted(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Path((agent_id, name)): Path<(Uuid, String)>,
 ) -> Result<StatusCode, StatusCode> {
     if !environment::valid_name(&name) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    match state.world.dismiss_wanted_key(user.0, agent_id, &name).await.map_err(internal)? {
+    match state.world.dismiss_wanted_key(user.0, viewer.org(), agent_id, &name).await.map_err(internal)? {
         true => Ok(StatusCode::NO_CONTENT),
         false => Err(StatusCode::NOT_FOUND),
     }
@@ -358,6 +366,7 @@ pub async fn delete_shared(State(state): State<AppState>, Extension(viewer): Ext
 pub async fn save_variant(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Path((name, label)): Path<(String, String)>,
     Json(body): Json<SaveEnvironment>,
 ) -> Result<StatusCode, StatusCode> {
@@ -368,7 +377,7 @@ pub async fn save_variant(
     if !environment::configured() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    match state.world.save_environment_variant(user.0, &name, &label, &body.value).await {
+    match state.world.save_environment_variant(user.0, viewer.org(), &name, &label, &body.value).await {
         Ok(true) => {
             state.world.release_key_pauses(user.0, None, Some(&name)).await.map_err(internal)?;
             Ok(StatusCode::NO_CONTENT)
@@ -382,12 +391,13 @@ pub async fn save_variant(
 pub async fn delete_variant(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Path((name, label)): Path<(String, String)>,
 ) -> Result<StatusCode, StatusCode> {
     if !environment::valid_name(&name) || !loka_shared::key_environments::valid_environment(&label) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    match state.world.delete_environment_variant(user.0, &name, &label).await.map_err(internal)? {
+    match state.world.delete_environment_variant(user.0, viewer.org(), &name, &label).await.map_err(internal)? {
         true => Ok(StatusCode::NO_CONTENT),
         false => Err(StatusCode::NOT_FOUND),
     }
@@ -404,11 +414,12 @@ pub struct ChooseEnvironment {
 pub async fn choose(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Json(body): Json<ChooseEnvironment>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     use loka_shared::key_environments::ChoiceError;
     let name = body.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
-    match state.world.choose_environment(user.0, body.agent_id, name, &body.environment, body.hours, "person").await.map_err(internal)? {
+    match state.world.choose_environment(user.0, viewer.org(), body.agent_id, name, &body.environment, body.hours, "person").await.map_err(internal)? {
         Ok(names) => {
             for key in &names {
                 state.world.release_key_pauses(user.0, Some(body.agent_id), Some(key)).await.map_err(internal)?;
@@ -431,19 +442,21 @@ pub struct NewCommandRule {
 pub async fn list_command_rules(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let rules = state.world.list_command_rules(user.0).await.map_err(internal)?;
+    let rules = state.world.list_command_rules(user.0, viewer.org()).await.map_err(internal)?;
     Ok(Json(serde_json::json!({ "rules": rules })))
 }
 
 pub async fn add_command_rule(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Json(body): Json<NewCommandRule>,
 ) -> Result<axum::response::Response, StatusCode> {
     use axum::response::IntoResponse;
     use loka_shared::command_rules::RuleError;
-    match state.world.add_command_rule(user.0, body.agent_id, &body.kind, &body.rule, "person").await.map_err(internal)? {
+    match state.world.add_command_rule(user.0, viewer.org(), body.agent_id, &body.kind, &body.rule, "person").await.map_err(internal)? {
         Ok(rule) => Ok(Json(rule).into_response()),
         Err(RuleError::NotYourAgent) => Err(StatusCode::FORBIDDEN),
         Err(error) => Ok((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": error.to_string() }))).into_response()),
@@ -453,9 +466,10 @@ pub async fn add_command_rule(
 pub async fn delete_command_rule(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, StatusCode> {
-    match state.world.remove_command_rule(user.0, id).await.map_err(internal)? {
+    match state.world.remove_command_rule(user.0, viewer.org(), id).await.map_err(internal)? {
         true => Ok(StatusCode::NO_CONTENT),
         false => Err(StatusCode::NOT_FOUND),
     }
@@ -478,7 +492,7 @@ pub async fn list_host_permissions(
     Extension(user): Extension<UserId>,
     Extension(viewer): Extension<loka_shared::access::Viewer>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let grants = state.world.host_grants(user.0, viewer.org).await.map_err(internal)?;
+    let grants = state.world.host_grants(user.0, Some(viewer.org())).await.map_err(internal)?;
     Ok(Json(serde_json::json!({ "permissions": grants })))
 }
 
@@ -502,7 +516,7 @@ pub async fn add_host_permission(
         .world
         .add_host_grant(loka_shared::host_grants::NewHostGrant {
             owner: user.0,
-            org: viewer.org,
+            org: Some(viewer.org()),
             kind,
             words,
             path,
@@ -524,9 +538,10 @@ pub async fn add_host_permission(
 pub async fn delete_host_permission(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, StatusCode> {
-    match state.world.remove_host_grant(user.0, id).await.map_err(internal)? {
+    match state.world.remove_host_grant(user.0, viewer.org(), id).await.map_err(internal)? {
         true => Ok(StatusCode::NO_CONTENT),
         false => Err(StatusCode::NOT_FOUND),
     }

@@ -117,6 +117,7 @@ pub struct Rotation {
 struct StoredSecret {
     table_key: String,
     aad_owner: Uuid,
+    org_id: Option<Uuid>,
     name: String,
     ciphertext: Vec<u8>,
     nonce: Vec<u8>,
@@ -435,25 +436,26 @@ impl WorldStore {
         Ok(AgentKeys { values, vault_refs, owner_values })
     }
 
-    pub async fn list_environment(&self, owner: Uuid) -> Result<Vec<EnvironmentEntry>> {
+    pub async fn list_environment(&self, owner: Uuid, org: Uuid) -> Result<Vec<EnvironmentEntry>> {
         Ok(sqlx::query_as::<_, EnvironmentEntry>(
             "SELECT e.name, e.updated_at,
                     COALESCE(array_agg(g.agent_id ORDER BY g.agent_id)
-                      FILTER (WHERE g.agent_id IS NOT NULL), ARRAY[]::uuid[]) AS agent_ids,
+                        FILTER (WHERE g.agent_id IS NOT NULL), ARRAY[]::uuid[]) AS agent_ids,
                     e.vault
              FROM world_environment e
              LEFT JOIN world_environment_agents g
-               ON g.owner_user_id = e.owner_user_id AND g.name = e.name
-             WHERE e.owner_user_id = $1
-             GROUP BY e.owner_user_id, e.name, e.updated_at, e.vault
+               ON g.owner_user_id = e.owner_user_id AND g.org_id = e.org_id AND g.name = e.name
+             WHERE e.owner_user_id = $1 AND e.org_id = $2
+             GROUP BY e.owner_user_id, e.org_id, e.name, e.updated_at, e.vault
              ORDER BY e.name",
         )
         .bind(owner)
+        .bind(org)
         .fetch_all(self.pool())
         .await?)
     }
 
-    pub async fn save_environment(&self, owner: Uuid, name: &str, value: &str) -> Result<()> {
+    pub async fn save_environment(&self, owner: Uuid, org: Uuid, name: &str, value: &str) -> Result<()> {
         if !valid_name(name) || !valid_value(value) {
             return Err(anyhow!("invalid environment entry"));
         }
@@ -461,12 +463,13 @@ impl WorldStore {
         let value = if is_vault_reference(value) { value.trim() } else { value };
         let (ciphertext, nonce) = encrypt(key, owner, name, value.as_bytes())?;
         sqlx::query(
-            "INSERT INTO world_environment (owner_user_id, name, ciphertext, nonce, vault)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (owner_user_id, name) DO UPDATE
+            "INSERT INTO world_environment (owner_user_id, org_id, name, ciphertext, nonce, vault)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (owner_user_id, org_id, name) DO UPDATE
              SET ciphertext = EXCLUDED.ciphertext, nonce = EXCLUDED.nonce, vault = EXCLUDED.vault, updated_at = NOW()",
         )
         .bind(owner)
+        .bind(org)
         .bind(name)
         .bind(ciphertext)
         .bind(nonce)
@@ -476,7 +479,7 @@ impl WorldStore {
         Ok(())
     }
 
-    pub async fn save_environment_many(&self, owner: Uuid, entries: &[(String, String)]) -> Result<()> {
+    pub async fn save_environment_many(&self, owner: Uuid, org: Uuid, entries: &[(String, String)]) -> Result<()> {
         if entries.iter().any(|(name, value)| !valid_name(name) || !valid_value(value)) {
             return Err(anyhow!("invalid environment entry"));
         }
@@ -486,12 +489,13 @@ impl WorldStore {
             let value = if is_vault_reference(value) { value.trim() } else { value.as_str() };
             let (ciphertext, nonce) = encrypt(key, owner, name, value.as_bytes())?;
             sqlx::query(
-                "INSERT INTO world_environment (owner_user_id, name, ciphertext, nonce, vault)
-                 VALUES ($1, $2, $3, $4, $5)
-                 ON CONFLICT (owner_user_id, name) DO UPDATE
+                "INSERT INTO world_environment (owner_user_id, org_id, name, ciphertext, nonce, vault)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (owner_user_id, org_id, name) DO UPDATE
                  SET ciphertext = EXCLUDED.ciphertext, nonce = EXCLUDED.nonce, vault = EXCLUDED.vault, updated_at = NOW()",
             )
             .bind(owner)
+            .bind(org)
             .bind(name)
             .bind(ciphertext)
             .bind(nonce)
@@ -506,6 +510,7 @@ impl WorldStore {
     pub async fn set_environment_agents(
         &self,
         owner: Uuid,
+        org: Uuid,
         name: &str,
         agent_ids: &[Uuid],
     ) -> Result<bool> {
@@ -521,10 +526,11 @@ impl WorldStore {
         let mut tx = self.pool().begin().await?;
         let exists: Option<i32> = sqlx::query_scalar(
             "SELECT 1 FROM world_environment
-             WHERE owner_user_id = $1 AND name = $2
+             WHERE owner_user_id = $1 AND org_id = $2 AND name = $3
              FOR UPDATE",
         )
         .bind(owner)
+        .bind(org)
         .bind(name)
         .fetch_optional(&mut *tx)
         .await?;
@@ -533,26 +539,29 @@ impl WorldStore {
         }
         let owned: Vec<Uuid> = sqlx::query_scalar(
             "SELECT id FROM agent_profiles
-             WHERE id = ANY($1) AND owner_user_id = $2
+             WHERE id = ANY($1) AND owner_user_id = $2 AND org_id = $3
              FOR UPDATE",
         )
         .bind(&agent_ids)
         .bind(owner)
+        .bind(org)
         .fetch_all(&mut *tx)
         .await?;
         if owned.len() != agent_ids.len() {
             return Err(InvalidEnvironmentGrant.into());
         }
-        sqlx::query("DELETE FROM world_environment_agents WHERE owner_user_id = $1 AND name = $2")
+        sqlx::query("DELETE FROM world_environment_agents WHERE owner_user_id = $1 AND org_id = $2 AND name = $3")
             .bind(owner)
+            .bind(org)
             .bind(name)
             .execute(&mut *tx)
             .await?;
         sqlx::query(
-            "INSERT INTO world_environment_agents (owner_user_id, name, agent_id)
-             SELECT $1, $2, agent_id FROM UNNEST($3::uuid[]) AS agent_id",
+            "INSERT INTO world_environment_agents (owner_user_id, org_id, name, agent_id)
+             SELECT $1, $2, $3, agent_id FROM UNNEST($4::uuid[]) AS agent_id",
         )
         .bind(owner)
+        .bind(org)
         .bind(name)
         .bind(&agent_ids)
         .execute(&mut *tx)
@@ -561,13 +570,14 @@ impl WorldStore {
         Ok(true)
     }
 
-    pub async fn delete_environment(&self, owner: Uuid, name: &str) -> Result<bool> {
+    pub async fn delete_environment(&self, owner: Uuid, org: Uuid, name: &str) -> Result<bool> {
         if !valid_name(name) {
             return Err(anyhow!("invalid environment entry"));
         }
         Ok(
-            sqlx::query("DELETE FROM world_environment WHERE owner_user_id = $1 AND name = $2")
+            sqlx::query("DELETE FROM world_environment WHERE owner_user_id = $1 AND org_id = $2 AND name = $3")
                 .bind(owner)
+                .bind(org)
                 .bind(name)
                 .execute(self.pool())
                 .await?
@@ -576,11 +586,12 @@ impl WorldStore {
         )
     }
 
-    pub async fn environment_value(&self, owner: Uuid, name: &str) -> Result<Option<String>> {
+    pub async fn environment_value(&self, owner: Uuid, org: Uuid, name: &str) -> Result<Option<String>> {
         let row = sqlx::query_as::<_, EncryptedEntry>(
-            "SELECT owner_user_id, name, ciphertext, nonce FROM world_environment WHERE owner_user_id = $1 AND name = $2 AND NOT vault",
+            "SELECT owner_user_id, name, ciphertext, nonce FROM world_environment WHERE owner_user_id = $1 AND org_id = $2 AND name = $3 AND NOT vault",
         )
         .bind(owner)
+        .bind(org)
         .bind(name)
         .fetch_optional(self.pool())
         .await?;
@@ -600,8 +611,8 @@ impl WorldStore {
              FROM agent_profiles a
              JOIN world_environment_agents g ON g.agent_id = a.id
              JOIN world_environment e
-               ON e.owner_user_id = g.owner_user_id AND e.name = g.name
-             WHERE a.id = $1 AND a.owner_user_id = e.owner_user_id
+               ON e.owner_user_id = g.owner_user_id AND e.org_id = g.org_id AND e.name = g.name
+             WHERE a.id = $1 AND a.owner_user_id = e.owner_user_id AND a.org_id = e.org_id
              UNION
              SELECT s.name
              FROM world_shared_environment_agents g
@@ -624,12 +635,12 @@ impl WorldStore {
              FROM agent_profiles a
              JOIN world_environment_agents g ON g.agent_id = a.id
              JOIN world_environment e
-               ON e.owner_user_id = g.owner_user_id AND e.name = g.name
+               ON e.owner_user_id = g.owner_user_id AND e.org_id = g.org_id AND e.name = g.name
              LEFT JOIN world_environment_choices c
-               ON c.agent_id = a.id AND c.owner_user_id = e.owner_user_id AND c.name = e.name AND {}
+               ON c.agent_id = a.id AND c.owner_user_id = e.owner_user_id AND c.org_id = e.org_id AND c.name = e.name AND {}
              LEFT JOIN world_environment_variants v
-               ON v.owner_user_id = c.owner_user_id AND v.name = c.name AND v.environment = c.environment
-             WHERE a.id = $1 AND a.owner_user_id = e.owner_user_id
+               ON v.owner_user_id = c.owner_user_id AND v.org_id = c.org_id AND v.name = c.name AND v.environment = c.environment
+             WHERE a.id = $1 AND a.owner_user_id = e.owner_user_id AND a.org_id = e.org_id
              UNION ALL
              SELECT CASE WHEN s.org_id = $3 THEN $2::uuid ELSE s.org_id END, s.name, s.ciphertext, s.nonce, FALSE
              FROM world_shared_environment_agents g
@@ -690,17 +701,17 @@ impl WorldStore {
 
     pub(crate) async fn rotate_environment_key_with(&self, key: &[u8; 32], previous: &[[u8; 32]]) -> Result<Rotation> {
         let rows = sqlx::query_as::<_, StoredSecret>(
-            "SELECT 'user' AS table_key, owner_user_id AS aad_owner, name, ciphertext, nonce FROM world_environment
+            "SELECT 'user' AS table_key, owner_user_id AS aad_owner, org_id, name, ciphertext, nonce FROM world_environment
              UNION ALL
-             SELECT 'variant', owner_user_id, name || '@' || environment, ciphertext, nonce FROM world_environment_variants
+             SELECT 'variant', owner_user_id, org_id, name || '@' || environment, ciphertext, nonce FROM world_environment_variants
              UNION ALL
-             SELECT org_id::text, CASE WHEN org_id = $1 THEN $2::uuid ELSE org_id END, name, ciphertext, nonce FROM world_shared_environment
+             SELECT org_id::text, CASE WHEN org_id = $1 THEN $2::uuid ELSE org_id END, org_id, name, ciphertext, nonce FROM world_shared_environment
              UNION ALL
-             SELECT 'feed', id, $3, secret_ciphertext, secret_nonce FROM agent_feeds WHERE secret_ciphertext IS NOT NULL AND secret_nonce IS NOT NULL
+             SELECT 'feed', id, NULL::uuid, $3, secret_ciphertext, secret_nonce FROM agent_feeds WHERE secret_ciphertext IS NOT NULL AND secret_nonce IS NOT NULL
              UNION ALL
-             SELECT 'conn_access', id, $4, access_token_ciphertext, access_token_nonce FROM world_connections WHERE access_token_ciphertext IS NOT NULL AND access_token_nonce IS NOT NULL
+             SELECT 'conn_access', id, NULL::uuid, $4, access_token_ciphertext, access_token_nonce FROM world_connections WHERE access_token_ciphertext IS NOT NULL AND access_token_nonce IS NOT NULL
              UNION ALL
-             SELECT 'conn_refresh', id, $5, refresh_token_ciphertext, refresh_token_nonce FROM world_connections WHERE refresh_token_ciphertext IS NOT NULL AND refresh_token_nonce IS NOT NULL",
+             SELECT 'conn_refresh', id, NULL::uuid, $5, refresh_token_ciphertext, refresh_token_nonce FROM world_connections WHERE refresh_token_ciphertext IS NOT NULL AND refresh_token_nonce IS NOT NULL",
         )
         .bind(crate::orgs::DEFAULT_ORG)
         .bind(SHARED_OWNER)
@@ -742,8 +753,9 @@ impl WorldStore {
                             .await?
                     } else if row.table_key == "variant" {
                         let (name, environment) = row.name.split_once('@').ok_or_else(|| anyhow!("bad key environment row"))?;
-                        sqlx::query("UPDATE world_environment_variants SET ciphertext = $4, nonce = $5 WHERE owner_user_id = $1 AND name = $2 AND environment = $3 AND ciphertext = $6")
+                        sqlx::query("UPDATE world_environment_variants SET ciphertext = $5, nonce = $6 WHERE owner_user_id = $1 AND org_id = $2 AND name = $3 AND environment = $4 AND ciphertext = $7")
                             .bind(row.aad_owner)
+                            .bind(row.org_id)
                             .bind(name)
                             .bind(environment)
                             .bind(&ciphertext)
@@ -752,8 +764,9 @@ impl WorldStore {
                             .execute(self.pool())
                             .await?
                     } else if row.table_key == "user" {
-                        sqlx::query("UPDATE world_environment SET ciphertext = $3, nonce = $4 WHERE owner_user_id = $1 AND name = $2 AND ciphertext = $5")
+                        sqlx::query("UPDATE world_environment SET ciphertext = $4, nonce = $5 WHERE owner_user_id = $1 AND org_id = $2 AND name = $3 AND ciphertext = $6")
                             .bind(row.aad_owner)
+                            .bind(row.org_id)
                             .bind(&row.name)
                             .bind(&ciphertext)
                             .bind(&nonce)
@@ -783,12 +796,12 @@ impl WorldStore {
                SELECT 'u:' || g.name || ':' || e.updated_at::text AS part
                FROM world_environment_agents g
                JOIN agent_profiles a ON a.id = g.agent_id
-               JOIN world_environment e ON e.owner_user_id = g.owner_user_id AND e.name = g.name AND e.owner_user_id = a.owner_user_id
+               JOIN world_environment e ON e.owner_user_id = g.owner_user_id AND e.org_id = g.org_id AND e.name = g.name AND e.owner_user_id = a.owner_user_id AND e.org_id = a.org_id
                WHERE g.agent_id = $1
                UNION ALL
                SELECT 'c:' || c.name || ':' || c.environment || ':' || v.updated_at::text
                FROM world_environment_choices c
-               JOIN world_environment_variants v ON v.owner_user_id = c.owner_user_id AND v.name = c.name AND v.environment = c.environment
+               JOIN world_environment_variants v ON v.owner_user_id = c.owner_user_id AND v.org_id = c.org_id AND v.name = c.name AND v.environment = c.environment
                WHERE c.agent_id = $1 AND (c.expires_at IS NULL OR c.expires_at > NOW())
                UNION ALL
                SELECT 's:' || g.name || ':' || s.updated_at::text
@@ -814,8 +827,8 @@ impl WorldStore {
              FROM agent_profiles a
              JOIN world_environment_agents g ON g.agent_id = a.id
              JOIN world_environment e
-               ON e.owner_user_id = g.owner_user_id AND e.name = g.name
-             WHERE a.id = $1 AND a.owner_user_id = e.owner_user_id
+               ON e.owner_user_id = g.owner_user_id AND e.org_id = g.org_id AND e.name = g.name
+             WHERE a.id = $1 AND a.owner_user_id = e.owner_user_id AND a.org_id = e.org_id
              UNION
              SELECT g.name FROM world_shared_environment_agents g
              JOIN agent_profiles a ON a.id = g.agent_id AND a.org_id = g.org_id
@@ -826,7 +839,6 @@ impl WorldStore {
         .fetch_all(self.pool())
         .await?)
     }
-
     pub async fn list_shared_keys(&self, org: Uuid) -> Result<Vec<SharedKey>> {
         Ok(sqlx::query_as::<_, SharedKey>(
             "SELECT s.name, s.note, s.updated_at,
@@ -1042,18 +1054,19 @@ impl WorldStore {
         Ok(Ok((owner.unwrap_or(to_user), wanted)))
     }
 
-    pub async fn wanted_keys(&self, owner: Uuid) -> Result<Vec<WantedKeys>> {
+    pub async fn wanted_keys(&self, owner: Uuid, org: Uuid) -> Result<Vec<WantedKeys>> {
         Ok(sqlx::query_as::<_, WantedKeys>(
             "SELECT a.id AS agent_id, a.name AS agent_name,
                     ARRAY(SELECT k FROM unnest(a.wanted_keys) k
                           WHERE NOT EXISTS (SELECT 1 FROM world_environment_agents g
-                                            WHERE g.agent_id = a.id AND g.owner_user_id = $1 AND g.name = k)
+                                            WHERE g.agent_id = a.id AND g.owner_user_id = $1 AND g.org_id = $2 AND g.name = k)
                           ORDER BY k) AS keys
              FROM agent_profiles a
-             WHERE a.owner_user_id = $1 AND cardinality(a.wanted_keys) > 0
+             WHERE a.owner_user_id = $1 AND a.org_id = $2 AND cardinality(a.wanted_keys) > 0
              ORDER BY a.name",
         )
         .bind(owner)
+        .bind(org)
         .fetch_all(self.pool())
         .await?
         .into_iter()
@@ -1061,13 +1074,14 @@ impl WorldStore {
         .collect())
     }
 
-    pub async fn dismiss_wanted_key(&self, owner: Uuid, agent_id: Uuid, name: &str) -> Result<bool> {
+    pub async fn dismiss_wanted_key(&self, owner: Uuid, org: Uuid, agent_id: Uuid, name: &str) -> Result<bool> {
         Ok(sqlx::query(
-            "UPDATE agent_profiles SET wanted_keys = array_remove(wanted_keys, $3)
-             WHERE id = $2 AND owner_user_id = $1 AND $3 = ANY(wanted_keys)",
+            "UPDATE agent_profiles SET wanted_keys = array_remove(wanted_keys, $4)
+             WHERE id = $2 AND owner_user_id = $1 AND org_id = $3 AND $4 = ANY(wanted_keys)",
         )
         .bind(owner)
         .bind(agent_id)
+        .bind(org)
         .bind(name)
         .execute(self.pool())
         .await?
@@ -1257,12 +1271,14 @@ mod tests {
         .bind(a)
         .fetch_one(&pool)
         .await?;
-        sqlx::query("INSERT INTO world_environment (owner_user_id, name, ciphertext, nonce) VALUES ($1, 'LINEAR_API_KEY', '\\x00', '\\x000000000000000000000000')")
+        sqlx::query("INSERT INTO world_environment (owner_user_id, org_id, name, ciphertext, nonce) VALUES ($1, $2, 'LINEAR_API_KEY', '\\x00', '\\x000000000000000000000000')")
             .bind(a)
+            .bind(crate::orgs::DEFAULT_ORG)
             .execute(&pool)
             .await?;
-        sqlx::query("INSERT INTO world_environment_agents (owner_user_id, name, agent_id) VALUES ($1, 'LINEAR_API_KEY', $2)")
+        sqlx::query("INSERT INTO world_environment_agents (owner_user_id, org_id, name, agent_id) VALUES ($1, $2, 'LINEAR_API_KEY', $3)")
             .bind(a)
+            .bind(crate::orgs::DEFAULT_ORG)
             .bind(agent)
             .execute(&pool)
             .await?;
@@ -1292,13 +1308,13 @@ mod tests {
             .fetch_one(&pool)
             .await?;
         assert_eq!(grants, 0);
-        assert!(store.wanted_keys(a).await?.is_empty());
-        let listed = store.wanted_keys(b).await?;
+        assert!(store.wanted_keys(a, crate::orgs::DEFAULT_ORG).await?.is_empty());
+        let listed = store.wanted_keys(b, crate::orgs::DEFAULT_ORG).await?;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].keys, vec!["LINEAR_API_KEY".to_string(), "SLACK_TOKEN".to_string()]);
-        assert!(store.dismiss_wanted_key(b, agent, "LINEAR_API_KEY").await?);
-        assert!(!store.dismiss_wanted_key(a, agent, "SLACK_TOKEN").await?);
-        assert_eq!(store.wanted_keys(b).await?[0].keys, vec!["SLACK_TOKEN".to_string()]);
+        assert!(store.dismiss_wanted_key(b, crate::orgs::DEFAULT_ORG, agent, "LINEAR_API_KEY").await?);
+        assert!(!store.dismiss_wanted_key(a, crate::orgs::DEFAULT_ORG, agent, "SLACK_TOKEN").await?);
+        assert_eq!(store.wanted_keys(b, crate::orgs::DEFAULT_ORG).await?[0].keys, vec!["SLACK_TOKEN".to_string()]);
 
         sqlx::query("UPDATE users SET main_agent_id = $1 WHERE id = $2").bind(agent).bind(b).execute(&pool).await?;
         assert_eq!(store.transfer_agent(agent, a).await?, Err(TransferRefusal::MainAgent));
@@ -1390,22 +1406,22 @@ mod tests {
             ("PLAIN_KEY".to_string(), "sk-live-123".to_string()),
             ("VAULT_KEY".to_string(), "op://Private/GitHub/token".to_string()),
         ];
-        store.save_environment_many(owner, &first).await?;
+        store.save_environment_many(owner, crate::orgs::DEFAULT_ORG, &first).await?;
         assert_eq!(
-            vault_flags(store.list_environment(owner).await?),
+            vault_flags(store.list_environment(owner, crate::orgs::DEFAULT_ORG).await?),
             BTreeMap::from([("PLAIN_KEY".to_string(), false), ("VAULT_KEY".to_string(), true)])
         );
-        assert_eq!(store.environment_value(owner, "VAULT_KEY").await?, None);
+        assert_eq!(store.environment_value(owner, crate::orgs::DEFAULT_ORG, "VAULT_KEY").await?, None);
         let swapped = [
             ("PLAIN_KEY".to_string(), "op://Private/Linear/key".to_string()),
             ("VAULT_KEY".to_string(), "ghp_plain".to_string()),
         ];
-        store.save_environment_many(owner, &swapped).await?;
+        store.save_environment_many(owner, crate::orgs::DEFAULT_ORG, &swapped).await?;
         assert_eq!(
-            vault_flags(store.list_environment(owner).await?),
+            vault_flags(store.list_environment(owner, crate::orgs::DEFAULT_ORG).await?),
             BTreeMap::from([("PLAIN_KEY".to_string(), true), ("VAULT_KEY".to_string(), false)])
         );
-        assert_eq!(store.environment_value(owner, "VAULT_KEY").await?.as_deref(), Some("ghp_plain"));
+        assert_eq!(store.environment_value(owner, crate::orgs::DEFAULT_ORG, "VAULT_KEY").await?.as_deref(), Some("ghp_plain"));
         sqlx::query("DELETE FROM world_environment WHERE owner_user_id = $1").bind(owner).execute(&pool).await?;
         sqlx::query("DELETE FROM users WHERE id = $1").bind(owner).execute(&pool).await?;
         Ok(())
@@ -1427,8 +1443,8 @@ mod tests {
             ("OPENAI_API_KEY".to_string(), "sk-proj-plain-value-123456".to_string()),
             ("ANTHROPIC_API_KEY".to_string(), "op://Private/Anthropic/key".to_string()),
         ];
-        store.save_environment_many(owner, &keys).await?;
-        assert_eq!(store.own_provider_names(owner).await?, vec!["OPENAI_API_KEY".to_string()]);
+        store.save_environment_many(owner, crate::orgs::DEFAULT_ORG, &keys).await?;
+        assert_eq!(store.own_provider_names(owner, crate::orgs::DEFAULT_ORG).await?, vec!["OPENAI_API_KEY".to_string()]);
         sqlx::query("DELETE FROM world_environment WHERE owner_user_id = $1").bind(owner).execute(&pool).await?;
         sqlx::query("DELETE FROM users WHERE id = $1").bind(owner).execute(&pool).await?;
         Ok(())
@@ -1596,14 +1612,16 @@ mod tests {
         let old = [5u8; 32];
         let new = [6u8; 32];
         let (ciphertext, nonce) = encrypt(&old, user, "LINEAR_API_KEY", b"lin-secret")?;
-        sqlx::query("INSERT INTO world_environment (owner_user_id, name, ciphertext, nonce) VALUES ($1, 'LINEAR_API_KEY', $2, $3)")
+        sqlx::query("INSERT INTO world_environment (owner_user_id, org_id, name, ciphertext, nonce) VALUES ($1, $2, 'LINEAR_API_KEY', $3, $4)")
             .bind(user)
+            .bind(crate::orgs::DEFAULT_ORG)
             .bind(&ciphertext)
             .bind(&nonce)
             .execute(&pool)
             .await?;
-        sqlx::query("INSERT INTO world_environment_agents (owner_user_id, name, agent_id) VALUES ($1, 'LINEAR_API_KEY', $2)")
+        sqlx::query("INSERT INTO world_environment_agents (owner_user_id, org_id, name, agent_id) VALUES ($1, $2, 'LINEAR_API_KEY', $3)")
             .bind(user)
+            .bind(crate::orgs::DEFAULT_ORG)
             .bind(agent)
             .execute(&pool)
             .await?;
@@ -1764,10 +1782,10 @@ mod tests {
             sqlx::raw_sql(include_str!("../../migrations/096_shared_keys.sql"))
                 .execute(&pool)
                 .await?;
-            sqlx::raw_sql(crate::orgs::ORG_COLUMNS_FOR_TESTS).execute(&pool).await?;
             sqlx::raw_sql(include_str!("../../migrations/126_key_environments.sql"))
                 .execute(&pool)
                 .await?;
+            sqlx::raw_sql(crate::orgs::ORG_COLUMNS_FOR_TESTS).execute(&pool).await?;
             sqlx::raw_sql(include_str!("../../migrations/137_vault_references.sql"))
                 .execute(&pool)
                 .await?;
@@ -1871,27 +1889,28 @@ mod tests {
                 "replacement body"
             );
 
+            let org = crate::orgs::DEFAULT_ORG;
             store
-                .save_environment(owner, "LINEAR_API_KEY", "first-value")
+                .save_environment(owner, org, "LINEAR_API_KEY", "first-value")
                 .await?;
-            let entries = store.list_environment(owner).await?;
+            let entries = store.list_environment(owner, org).await?;
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].name, "LINEAR_API_KEY");
             assert!(entries[0].agent_ids.is_empty());
-            assert!(store.set_environment_agents(owner, "LINEAR_API_KEY", &[public_agent]).await?);
+            assert!(store.set_environment_agents(owner, org, "LINEAR_API_KEY", &[public_agent]).await?);
             assert_eq!(
                 store.environment_for_agent(public_agent).await?,
                 BTreeMap::from([("LINEAR_API_KEY".to_string(), "first-value".to_string())])
             );
             assert!(store
-                .set_environment_agents(owner, "LINEAR_API_KEY", &[foreign_agent])
+                .set_environment_agents(owner, org, "LINEAR_API_KEY", &[foreign_agent])
                 .await
                 .unwrap_err()
                 .is::<InvalidEnvironmentGrant>());
 
             assert!(
                 store
-                    .set_environment_agents(owner, "LINEAR_API_KEY", &[private_agent])
+                    .set_environment_agents(owner, org, "LINEAR_API_KEY", &[private_agent])
                     .await?
             );
             assert_eq!(
@@ -1904,10 +1923,10 @@ mod tests {
             );
 
             store
-                .save_environment(owner, "LINEAR_API_KEY", "replacement-value")
+                .save_environment(owner, org, "LINEAR_API_KEY", "replacement-value")
                 .await?;
             assert_eq!(
-                store.list_environment(owner).await?[0].agent_ids,
+                store.list_environment(owner, org).await?[0].agent_ids,
                 vec![private_agent]
             );
             assert_eq!(
@@ -1920,20 +1939,20 @@ mod tests {
 
             assert!(
                 store
-                    .set_environment_agents(owner, "LINEAR_API_KEY", &[])
+                    .set_environment_agents(owner, org, "LINEAR_API_KEY", &[])
                     .await?
             );
             assert!(store.environment_for_agent(private_agent).await?.is_empty());
             assert!(
                 store
-                    .set_environment_agents(owner, "LINEAR_API_KEY", &[private_agent])
+                    .set_environment_agents(owner, org, "LINEAR_API_KEY", &[private_agent])
                     .await?
             );
             sqlx::query("UPDATE agent_profiles SET visibility = 'public' WHERE id = $1")
                 .bind(private_agent)
                 .execute(&pool)
                 .await?;
-            assert_eq!(store.list_environment(owner).await?[0].agent_ids, vec![private_agent]);
+            assert_eq!(store.list_environment(owner, org).await?[0].agent_ids, vec![private_agent]);
             sqlx::query("UPDATE agent_profiles SET visibility = 'private' WHERE id = $1")
                 .bind(private_agent)
                 .execute(&pool)
@@ -1941,7 +1960,7 @@ mod tests {
 
             assert!(
                 store
-                    .set_environment_agents(owner, "LINEAR_API_KEY", &[private_agent])
+                    .set_environment_agents(owner, org, "LINEAR_API_KEY", &[private_agent])
                     .await?
             );
             sqlx::query("UPDATE agent_profiles SET owner_user_id = $2 WHERE id = $1")
@@ -1949,7 +1968,7 @@ mod tests {
                 .bind(other_owner)
                 .execute(&pool)
                 .await?;
-            assert!(store.list_environment(owner).await?[0].agent_ids.is_empty());
+            assert!(store.list_environment(owner, org).await?[0].agent_ids.is_empty());
             sqlx::query("UPDATE agent_profiles SET owner_user_id = $2 WHERE id = $1")
                 .bind(private_agent)
                 .bind(owner)
@@ -1959,7 +1978,7 @@ mod tests {
 
             assert!(
                 store
-                    .set_environment_agents(owner, "LINEAR_API_KEY", &[private_agent])
+                    .set_environment_agents(owner, org, "LINEAR_API_KEY", &[private_agent])
                     .await?
             );
             assert!(store.environment_for_agent(public_agent).await?.is_empty());
@@ -1992,8 +2011,8 @@ mod tests {
             assert!(store.delete_shared_key(crate::orgs::DEFAULT_ORG, "TEAM_TOKEN").await?);
             assert!(store.environment_for_agent(foreign_agent).await?.is_empty());
             assert!(store.delete_shared_key(crate::orgs::DEFAULT_ORG, "LINEAR_API_KEY").await?);
-            assert!(store.delete_environment(owner, "LINEAR_API_KEY").await?);
-            assert!(store.list_environment(owner).await?.is_empty());
+            assert!(store.delete_environment(owner, org, "LINEAR_API_KEY").await?);
+            assert!(store.list_environment(owner, org).await?.is_empty());
             Ok(())
         }
         .await;

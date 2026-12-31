@@ -106,8 +106,8 @@ async fn mint_token(key: &str) -> anyhow::Result<String> {
     token.filter(|t| !t.is_empty()).ok_or_else(|| anyhow::anyhow!("fal token response had no token"))
 }
 
-pub async fn fal_key_for(state: &AppState, user: Uuid) -> Option<String> {
-    match state.world.provider_key(user, "FAL_KEY").await {
+pub async fn fal_key_for(state: &AppState, user: Uuid, org: Uuid) -> Option<String> {
+    match state.world.provider_key(user, org, "FAL_KEY").await {
         Ok(key) => key,
         Err(e) => {
             warn!(error = %e, "could not read the caller's FAL_KEY");
@@ -116,8 +116,8 @@ pub async fn fal_key_for(state: &AppState, user: Uuid) -> Option<String> {
     }
 }
 
-async fn token_or_status(state: &AppState, user: Uuid) -> Result<String, StatusCode> {
-    let key = fal_key_for(state, user).await.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+async fn token_or_status(state: &AppState, user: Uuid, org: Uuid) -> Result<String, StatusCode> {
+    let key = fal_key_for(state, user, org).await.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     mint_token(&key).await.map_err(|e| {
         warn!(error = %e, "fal realtime token request failed");
         StatusCode::BAD_GATEWAY
@@ -321,7 +321,8 @@ fn call_canvas(kind: &str, owner: Uuid, viewer: Uuid) -> bool {
 
 async fn start_call(state: &AppState, user: Uuid, agent: &WorldAgent, quick: Option<&AgentSession>, greeted: bool, context: Option<String>) -> Result<Json<Value>, StatusCode> {
     let id = agent.id;
-    let token = token_or_status(state, user).await?;
+    let org = agent.org_id.unwrap_or(loka_shared::orgs::DEFAULT_ORG);
+    let token = token_or_status(state, user, org).await?;
     let person = state.world.user_display_name(user).await.map_err(internal)?.unwrap_or_else(|| "someone".to_string());
     let mut text = instructions(state, agent, user, &person, quick).await?;
     if let Some(canvas) = context {
@@ -418,7 +419,8 @@ pub async fn greeting_quick(
     Path(id): Path<Uuid>,
 ) -> Result<Response, Refusal> {
     let (_, agent) = quick_scope(&state, &viewer, id, false).await?;
-    greeting(State(state), Extension(UserId(viewer.user)), Path(agent.id))
+    let user_id = UserId(viewer.user);
+    greeting(State(state), Extension(user_id), Extension(viewer), Path(agent.id))
         .await
         .map_err(|status| refuse_with(status, "No greeting yet."))
 }
@@ -516,6 +518,7 @@ async fn render_greeting(key: &str, voice: &str, phrase: &str) -> anyhow::Result
 pub async fn greeting(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Path(id): Path<Uuid>,
 ) -> Result<Response, StatusCode> {
     let agent = state.world.get_agent(id).await.map_err(internal)?.ok_or(StatusCode::NOT_FOUND)?;
@@ -526,7 +529,7 @@ pub async fn greeting(
     let greeting = match stored {
         Some(g) => g,
         None => {
-            let key = fal_key_for(&state, user.0).await.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            let key = fal_key_for(&state, user.0, viewer.org()).await.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
             let audio = render_greeting(&key, &voice, &phrase).await.map_err(|e| {
                 warn!(error = %e, agent = %id, "could not record the call greeting");
                 StatusCode::BAD_GATEWAY
@@ -562,10 +565,11 @@ pub async fn greeting(
 pub async fn token(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, StatusCode> {
     state.world.get_agent(id).await.map_err(internal)?.ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(json!({ "token": token_or_status(&state, user.0).await?, "token_seconds": TOKEN_SECONDS })))
+    Ok(Json(json!({ "token": token_or_status(&state, user.0, viewer.org()).await?, "token_seconds": TOKEN_SECONDS })))
 }
 
 pub async fn status(State(state): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<Value>, StatusCode> {
@@ -949,8 +953,8 @@ fn dictate_refusal(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
-async fn wispr_key_for(state: &AppState, user: Uuid) -> Option<String> {
-    match state.world.provider_key(user, loka_shared::providers::WISPR_KEY).await {
+async fn wispr_key_for(state: &AppState, user: Uuid, org: Uuid) -> Option<String> {
+    match state.world.provider_key(user, org, loka_shared::providers::WISPR_KEY).await {
         Ok(key) => key,
         Err(e) => {
             warn!(error = %e, "could not read the caller's Wispr Flow key");
@@ -960,7 +964,7 @@ async fn wispr_key_for(state: &AppState, user: Uuid) -> Option<String> {
 }
 
 pub async fn dictation(State(state): State<AppState>, Extension(viewer): Extension<Viewer>) -> Json<Value> {
-    Json(json!({ "wispr": wispr_key_for(&state, viewer.user).await.is_some() }))
+    Json(json!({ "wispr": wispr_key_for(&state, viewer.user, viewer.org()).await.is_some() }))
 }
 
 fn tail_chars(text: &str, max: usize) -> String {
@@ -969,7 +973,7 @@ fn tail_chars(text: &str, max: usize) -> String {
 }
 
 pub async fn dictate(State(state): State<AppState>, Extension(viewer): Extension<Viewer>, Json(body): Json<DictateBody>) -> Response {
-    let Some(key) = wispr_key_for(&state, viewer.user).await else {
+    let Some(key) = wispr_key_for(&state, viewer.user, viewer.org()).await else {
         return dictate_refusal(StatusCode::PRECONDITION_FAILED, "Add your Wispr Flow key in Settings > Keys to dictate with Wispr Flow");
     };
     if body.audio.is_empty() || base64::engine::general_purpose::STANDARD.decode(body.audio.as_bytes()).is_err() {

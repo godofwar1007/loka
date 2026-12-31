@@ -89,6 +89,8 @@ pub struct CreateAgent {
     tags: Option<Vec<String>>,
     expertise: Option<String>,
     reasoning_effort: Option<Value>,
+    powers: Option<Vec<String>>,
+    revoked_powers: Option<Vec<String>>,
 }
 
 pub async fn create_agent(
@@ -148,7 +150,7 @@ pub(super) async fn insert_agent(state: AppState, user: UserId, body: CreateAgen
             _ => "sonnet",
         });
     let mut catalog = loka_shared::effort::EffortCatalog::default();
-    for runner in state.runners.list(user.0).await.unwrap_or_default() {
+    for runner in state.runners.list_in(user.0, viewer.org()).await.unwrap_or_default() {
         catalog.merge_capabilities(&runner.capabilities);
     }
     let reasoning_effort = match loka_shared::effort::parse_agent_reasoning_effort_with_catalog(
@@ -159,6 +161,21 @@ pub(super) async fn insert_agent(state: AppState, user: UserId, body: CreateAgen
     ) {
         Ok(parsed) => parsed,
         Err(_) => return Err(StatusCode::BAD_REQUEST),
+    };
+    let revoked_powers = match (body.revoked_powers.as_ref(), body.powers.as_ref()) {
+        (Some(revoked), _) => {
+            if revoked.iter().any(|p| !loka_shared::powers::is_power(p.trim())) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            Some(loka_shared::powers::normalize(revoked))
+        }
+        (None, Some(granted)) => {
+            if granted.iter().any(|p| !loka_shared::powers::is_power(p.trim())) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            Some(loka_shared::powers::revoked_except(granted))
+        }
+        (None, None) => None,
     };
     let agent = state
         .world
@@ -175,6 +192,7 @@ pub(super) async fn insert_agent(state: AppState, user: UserId, body: CreateAgen
             visibility,
             owner_user_id: Some(user.0),
             org_id: viewer.org,
+            revoked_powers,
         })
         .await
         .map_err(internal)?;
@@ -538,12 +556,13 @@ pub async fn ensure_assistant(
         slug = format!("{base}-{n}");
         n += 1;
     }
-    let cli = body.cli.as_deref().unwrap_or(state.config.default_cli());
+    let (default_cli, default_model) = state.config.default_backend();
+    let cli = body.cli.as_deref().unwrap_or(default_cli);
     let model = body
         .model
         .as_deref()
         .or_else(|| state.config.backends.get(cli).and_then(|backend| backend.default_model.as_deref()))
-        .unwrap_or(if cli == "codex" { "gpt-5.4" } else { "sonnet" });
+        .unwrap_or_else(|| if cli == default_cli { default_model } else { loka_shared::starter_team::default_model_for(cli) });
     let persona = body.persona.as_deref().unwrap_or(
         "A sharp, warm peacock who runs Loka from the town hall. Organised, quick to spot what matters, never fussy. Knows everyone and keeps the big picture.",
     );
@@ -562,6 +581,7 @@ pub async fn ensure_assistant(
             visibility: "private",
             owner_user_id: Some(user.0),
             org_id: viewer.org,
+            revoked_powers: Some(Vec::new()),
         })
         .await
         .map_err(internal)?;

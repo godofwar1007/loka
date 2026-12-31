@@ -488,6 +488,7 @@ type FieldProps = {
   ariaLabel?: string;
   inputRef?: React.RefObject<HTMLElement | null>;
   onKey?: (e: React.KeyboardEvent<HTMLElement>) => boolean;
+  onEscape?: () => void;
   tools?: { start?: React.ReactNode; end?: React.ReactNode };
   mention?: MentionPickerHandle;
 };
@@ -526,7 +527,7 @@ function warmDevice() {
   if (dictationEngine() === "device") speech().warm("stt");
 }
 
-export function VoiceField({ value, onChange, onDictated, multiline, composer, className, placeholder, ariaLabel, inputRef, onKey, tools, mention }: FieldProps) {
+export function VoiceField({ value, onChange, onDictated, multiline, composer, className, placeholder, ariaLabel, inputRef, onKey, onEscape, tools, mention }: FieldProps) {
   const stacked = !!composer && (!!tools || !!mention);
   const latest = useRef(value);
   latest.current = value;
@@ -808,6 +809,7 @@ export function VoiceField({ value, onChange, onDictated, multiline, composer, c
           inputRef={inputRef}
           onRawKey={pushToTalk}
           onKey={onKey ?? mention?.onKey}
+          onEscape={onEscape}
           mentionSets={mention?.sets}
           onMentionQuery={mention?.onQuery}
           onSubmit={() => {
@@ -838,7 +840,7 @@ export function VoiceField({ value, onChange, onDictated, multiline, composer, c
       )}
       </div>
       {stacked ? (
-        <div data-composer-bar="" className="flex items-center gap-0.5 px-1.5 pb-1.5 pt-0.5 @[22rem]/composer:gap-1 @[22rem]/composer:px-2">
+        <div data-composer-bar="" className="flex items-center gap-1 px-2 pb-2 pt-0.5">
           {tools?.start}
           {mention && (
             <button

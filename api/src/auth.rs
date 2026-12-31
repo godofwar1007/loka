@@ -243,7 +243,7 @@ pub async fn app_session_handoff(Query(handoff): Query<AppSessionHandoff>, req: 
 fn safe_next(next: Option<&str>) -> String {
     match next.map(str::trim) {
         Some(path) if path.starts_with('/') && !path.starts_with("//") && !path.contains('\\') && !path.chars().any(char::is_control) => path.to_string(),
-        _ => "/world".to_string(),
+        _ => "/app".to_string(),
     }
 }
 
@@ -666,12 +666,12 @@ mod tests {
 
     #[test]
     fn handoff_only_redirects_inside_the_app() {
-        assert_eq!(safe_next(None), "/world");
-        assert_eq!(safe_next(Some("/world?quest=1")), "/world?quest=1");
-        assert_eq!(safe_next(Some("//evil.example")), "/world");
-        assert_eq!(safe_next(Some("https://evil.example")), "/world");
-        assert_eq!(safe_next(Some("/\\evil.example")), "/world");
-        assert_eq!(safe_next(Some("/world\r\nSet-Cookie: x=y")), "/world");
+        assert_eq!(safe_next(None), "/app");
+        assert_eq!(safe_next(Some("/app?quest=1")), "/app?quest=1");
+        assert_eq!(safe_next(Some("//evil.example")), "/app");
+        assert_eq!(safe_next(Some("https://evil.example")), "/app");
+        assert_eq!(safe_next(Some("/\\evil.example")), "/app");
+        assert_eq!(safe_next(Some("/app\r\nSet-Cookie: x=y")), "/app");
     }
 
     #[test]

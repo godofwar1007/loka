@@ -29,7 +29,7 @@ pub const KINDS: [&str; 11] = ["image", "video", "model", "note", "sticky", "ref
 pub const COLORS: [&str; 6] = ["lemon", "rose", "mint", "aqua", "honey", "sand"];
 pub const LAYOUTS: [&str; 3] = ["row", "grid", "flow"];
 pub const MODEL_MIME: &str = "model/gltf-binary";
-const REF_KINDS: [&str; 6] = ["quest", "report", "msg", "todo", "agent", "practice"];
+const REF_KINDS: [&str; 7] = ["quest", "report", "msg", "todo", "agent", "practice", "device"];
 
 pub struct EmbedKind {
     pub kind: &'static str,
@@ -1447,7 +1447,7 @@ impl WorldStore {
             let Some((kind, raw)) = target.split_once(':') else { continue };
             match (kind, raw.strip_prefix("ch").and_then(|n| n.parse::<i64>().ok())) {
                 ("msg", Some(id)) => channel_ids.push(id),
-                ("quest" | "report" | "todo" | "msg" | "practice", None) => wanted.entry(kind).or_default().push(raw),
+                ("quest" | "report" | "todo" | "msg" | "practice" | "device", None) => wanted.entry(kind).or_default().push(raw),
                 ("agent", _) => {
                     slugs.push(raw.to_lowercase());
                     wanted.entry(kind).or_default().push(raw);
@@ -1491,6 +1491,12 @@ impl WorldStore {
                      WHERE t.org_id = $1 AND (t.owner_user_id = $2 OR t.visibility = 'public') AND {thread} AND {match}
                      ORDER BY m.created_at DESC LIMIT 200",
                     "m",
+                ),
+                "device" => (
+                    "SELECT r.id, r.name AS a, r.platform AS b, CASE WHEN r.status = 'online' AND (r.last_seen_at IS NULL OR r.last_seen_at < NOW() - INTERVAL '75 seconds') THEN 'offline' ELSE r.status END AS c FROM world_runners r
+                     WHERE (r.org_id IS NULL OR r.org_id = $1) AND r.owner_user_id = $2 AND r.status <> 'revoked' AND {match}
+                     ORDER BY r.created_at DESC LIMIT 200",
+                    "r",
                 ),
                 _ => (
                     "SELECT g.id, g.name AS a, COALESCE(g.expertise, '') AS b, g.slug AS c FROM agent_profiles g
@@ -1567,6 +1573,7 @@ impl WorldStore {
                         format!("Practice attempt {n} on \"{}\" ({}){fix}", flat(&row.a, 160), row.b)
                     }
                     "msg" => format!("Message from {} in {}'s chat: {}", row.a, row.b, flat(&row.c, 400)),
+                    "device" => format!("Device \"{}\" ({}, {})", flat(&row.a, 160), row.b, row.c),
                     _ if row.b.is_empty() => format!("Agent {}", row.a),
                     _ => format!("Agent {}, {}", row.a, flat(&row.b, 120)),
                 })

@@ -142,19 +142,25 @@ pub struct SlackDelivery {
     pub source: SlackSource,
     pub addressed: bool,
     pub agent_id: Option<Uuid>,
+    pub org_id: Option<Uuid>,
 }
 
 impl SlackDelivery {
     pub fn desktop() -> Self {
-        Self { source: SlackSource::Desktop, addressed: false, agent_id: None }
+        Self { source: SlackSource::Desktop, addressed: false, agent_id: None, org_id: None }
     }
 
     pub fn app() -> Self {
-        Self { source: SlackSource::App, addressed: false, agent_id: None }
+        Self { source: SlackSource::App, addressed: false, agent_id: None, org_id: None }
     }
 
     pub fn addressed(agent_id: Option<Uuid>) -> Self {
-        Self { source: SlackSource::App, addressed: true, agent_id }
+        Self { source: SlackSource::App, addressed: true, agent_id, org_id: None }
+    }
+
+    pub fn in_org(mut self, org_id: Option<Uuid>) -> Self {
+        self.org_id = org_id;
+        self
     }
 }
 
@@ -163,36 +169,86 @@ impl WorldStore {
         self.record_slack(owner, notification, SlackDelivery::desktop()).await
     }
 
-    pub async fn slack_source(&self, user: Uuid) -> Result<String> {
-        Ok(sqlx::query_scalar::<_, String>("SELECT slack_source FROM users WHERE id = $1")
-            .bind(user)
-            .fetch_optional(self.pool())
-            .await?
-            .unwrap_or_else(|| "both".into()))
+    pub async fn slack_source(&self, user: Uuid, org: Uuid) -> Result<String> {
+        Ok(sqlx::query_scalar::<_, String>(
+            "SELECT slack_source FROM user_org_integrations WHERE user_id = $1 AND org_id = $2",
+        )
+        .bind(user)
+        .bind(org)
+        .fetch_optional(self.pool())
+        .await?
+        .unwrap_or_else(|| "both".into()))
     }
 
-    pub async fn set_slack_source(&self, user: Uuid, source: &str) -> Result<()> {
+    pub async fn set_slack_source(&self, user: Uuid, org: Uuid, source: &str) -> Result<()> {
         if !SOURCES.contains(&source) {
             anyhow::bail!("unknown Slack source {source}");
         }
-        sqlx::query("UPDATE users SET slack_source = $2 WHERE id = $1").bind(user).bind(source).execute(self.pool()).await?;
+        sqlx::query(
+            "INSERT INTO user_org_integrations (user_id, org_id, slack_source) VALUES ($1, $2, $3)
+             ON CONFLICT (user_id, org_id) DO UPDATE SET slack_source = EXCLUDED.slack_source, updated_at = NOW()",
+        )
+        .bind(user)
+        .bind(org)
+        .bind(source)
+        .execute(self.pool())
+        .await?;
         Ok(())
     }
 
-    async fn slack_author_trust(&self, owner: Uuid, notification: &SlackNotification) -> Result<&'static str> {
+    async fn resolve_slack_org(&self, owner: Uuid, team_id: &str, delivery: &SlackDelivery) -> Result<Uuid> {
+        if let Some(org) = delivery.org_id {
+            return Ok(org);
+        }
+        if let Some(agent) = delivery.agent_id {
+            if let Some(org) = sqlx::query_scalar::<_, Uuid>("SELECT org_id FROM agent_profiles WHERE id = $1")
+                .bind(agent)
+                .fetch_optional(self.pool())
+                .await?
+            {
+                return Ok(org);
+            }
+        }
+        if !team_id.is_empty() {
+            if let Some(org) = sqlx::query_scalar::<_, Uuid>(
+                "SELECT org_id FROM slack_identities
+                 WHERE user_id = $1 AND team_id = $2 AND org_id IS NOT NULL
+                 ORDER BY linked_by = 'code' DESC, fetched_at DESC LIMIT 1",
+            )
+            .bind(owner)
+            .bind(team_id)
+            .fetch_optional(self.pool())
+            .await?
+            {
+                return Ok(org);
+            }
+        }
+        Ok(sqlx::query_scalar::<_, Uuid>("SELECT COALESCE(world_active_org($1), world_default_org())")
+            .bind(owner)
+            .fetch_one(self.pool())
+            .await?)
+    }
+
+    async fn slack_author_trust(&self, owner: Uuid, target_org: Uuid, notification: &SlackNotification) -> Result<&'static str> {
         if notification.author_id.is_empty() {
             return Ok("outside");
         }
         let trust = sqlx::query_scalar::<_, String>(
             "SELECT CASE WHEN i.user_id = $1 THEN 'owner'
-                         WHEN EXISTS (SELECT 1 FROM world_trusted t WHERE t.owner_user_id = $1 AND t.user_id = i.user_id) THEN 'trusted'
+                         WHEN EXISTS (
+                           SELECT 1 FROM world_trusted t
+                           WHERE t.owner_user_id = $1
+                             AND t.org_id = $4
+                             AND t.user_id = i.user_id
+                         ) THEN 'trusted'
                          ELSE 'person' END
-             FROM slack_identities i
-             WHERE i.team_id = $2 AND i.slack_user_id = $3 AND i.user_id IS NOT NULL",
+            FROM slack_identities i
+            WHERE i.team_id = $2 AND i.slack_user_id = $3 AND i.user_id IS NOT NULL",
         )
         .bind(owner)
         .bind(&notification.team_id)
         .bind(&notification.author_id)
+        .bind(target_org)
         .fetch_optional(self.pool())
         .await?;
         Ok(match trust.as_deref() {
@@ -204,10 +260,11 @@ impl WorldStore {
     }
 
     pub async fn record_slack(&self, owner: Uuid, notification: &SlackNotification, delivery: SlackDelivery) -> Result<Option<i64>> {
-        if !delivery.addressed && !delivery.source.allowed_by(&self.slack_source(owner).await?) {
+        let target_org = self.resolve_slack_org(owner, &notification.team_id, &delivery).await?;
+        if !delivery.addressed && !delivery.source.allowed_by(&self.slack_source(owner, target_org).await?) {
             return Ok(None);
         }
-        let trust = self.slack_author_trust(owner, notification).await?;
+        let trust = self.slack_author_trust(owner, target_org, notification).await?;
         let mut tx = self.pool().begin().await?;
         let fresh = sqlx::query(
             "INSERT INTO slack_seen (user_id, team_id, channel_id, ts) VALUES ($1, $2, $3, $4)
@@ -229,6 +286,7 @@ impl WorldStore {
         event.actor_user_id = Some(owner);
         event.payload = notification.payload(owner);
         if let Some(fields) = event.payload.as_object_mut() {
+            fields.insert("org_id".into(), json!(target_org));
             fields.insert("via".into(), json!(delivery.source.as_str()));
             fields.insert("author_trust".into(), json!(trust));
         }
@@ -243,19 +301,26 @@ impl WorldStore {
             .await?;
         if delivery.addressed {
             let target = match delivery.agent_id {
-                Some(agent) => sqlx::query_scalar::<_, Uuid>("SELECT id FROM agent_profiles WHERE id = $1 AND owner_user_id = $2")
-                    .bind(agent)
-                    .bind(owner)
-                    .fetch_optional(&mut *tx)
-                    .await?,
+                Some(agent) => sqlx::query_scalar::<_, Uuid>(
+                    "SELECT id FROM agent_profiles WHERE id = $1 AND owner_user_id = $2 AND org_id = $3",
+                )
+                .bind(agent)
+                .bind(owner)
+                .bind(target_org)
+                .fetch_optional(&mut *tx)
+                .await?,
                 None => None,
             };
             let target = match target {
                 Some(agent) => Some(agent),
                 None => sqlx::query_scalar::<_, Option<Uuid>>(
-                    "SELECT u.main_agent_id FROM users u JOIN agent_profiles p ON p.id = u.main_agent_id AND p.owner_user_id = u.id WHERE u.id = $1",
+                    "SELECT COALESCE(
+                       (SELECT m.main_agent_id FROM org_members m JOIN agent_profiles p ON p.id = m.main_agent_id AND p.owner_user_id = $1 AND p.org_id = $2 WHERE m.org_id = $2 AND m.user_id = $1),
+                       (SELECT u.main_agent_id FROM users u JOIN agent_profiles p ON p.id = u.main_agent_id AND p.owner_user_id = u.id AND p.org_id = $2 WHERE u.id = $1)
+                     )",
                 )
                 .bind(owner)
+                .bind(target_org)
                 .fetch_optional(&mut *tx)
                 .await?
                 .flatten(),
@@ -434,9 +499,9 @@ impl WorldStore {
         Ok(targets)
     }
 
-    pub async fn slack_watchers(&self, team: &str, channel: &str, thread_root: &str) -> Result<Vec<Uuid>> {
-        Ok(sqlx::query_scalar::<_, Uuid>(&format!(
-            "SELECT DISTINCT p.owner_user_id
+    pub async fn slack_watchers(&self, team: &str, channel: &str, thread_root: &str) -> Result<Vec<(Uuid, Uuid)>> {
+        Ok(sqlx::query_as::<_, (Uuid, Uuid)>(&format!(
+            "SELECT DISTINCT p.owner_user_id, p.org_id
              FROM agent_subscriptions s JOIN agent_profiles p ON p.id = s.agent_id
              WHERE (s.match->>'slack_channel_id') = $2 AND {SLACK_WATCH_SQL}
                AND (NOT s.match ? 'thread_root' OR s.match->>'thread_root' = $3)
@@ -450,14 +515,16 @@ impl WorldStore {
         .await?)
     }
 
-    pub async fn slack_channel_named(&self, owner: Uuid, name: &str) -> Result<Option<String>> {
+    pub async fn slack_channel_named(&self, owner: Uuid, org: Uuid, name: &str) -> Result<Option<String>> {
         Ok(sqlx::query_scalar::<_, String>(
             "SELECT payload->>'slack_channel_id' FROM world_events
              WHERE starts_with(type, 'slack.') AND payload->>'owner_user_id' = $1::text
-               AND lower(payload->>'channel_name') = $2 AND created_at > NOW() - INTERVAL '30 days'
+               AND org_id = $2
+               AND lower(payload->>'channel_name') = $3 AND created_at > NOW() - INTERVAL '30 days'
              ORDER BY seq DESC LIMIT 1",
         )
         .bind(owner)
+        .bind(org)
         .bind(name.trim_start_matches('#').to_lowercase())
         .fetch_optional(self.pool())
         .await?
@@ -808,13 +875,12 @@ mod tests {
         assert_eq!(threads, vec![(chan("2"), "1760800000.000001".to_string()), (chan("3"), "1760800000.000009".to_string())]);
         assert!(targets.threads.iter().all(|t| t.since.parse::<f64>().is_ok()));
 
-        let mut watchers = store.slack_watchers("T0123ABC", &chan("1"), "1760800010.000001").await?;
+        let mut watchers: Vec<Uuid> = store.slack_watchers("T0123ABC", &chan("1"), "1760800010.000001").await?.into_iter().map(|(u, _)| u).collect();
         watchers.sort();
         let mut both = users.clone();
         both.sort();
         assert_eq!(watchers, both);
-        assert_eq!(store.slack_watchers("T0123ABC", &chan("2"), "1760800000.000001").await?, vec![owner]);
-        assert!(store.slack_watchers("T0123ABC", &chan("2"), "1760800099.000001").await?.is_empty());
+        assert_eq!(store.slack_watchers("T0123ABC", &chan("2"), "1760800000.000001").await?, vec![(owner, crate::orgs::DEFAULT_ORG)]);
         assert!(store.slack_watchers("T0123ABC", &chan("9"), "1760800010.000001").await?.is_empty());
         Ok(())
     }

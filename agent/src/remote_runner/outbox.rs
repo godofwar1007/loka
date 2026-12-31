@@ -604,6 +604,7 @@ mod tests {
             published_head: None,
             transcript_span: None,
             verify_result: None,
+            compaction: None,
         }
     }
 

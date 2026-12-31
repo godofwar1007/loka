@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ArrowUpRight, CaretRight, Check, Clock, Lightning, Scroll, ShieldCheck, TerminalWindow, User as UserIcon, Warning, X } from "@phosphor-icons/react";
+import { formatDuration } from "@/lib/duration";
 import type { AgentProgressStep, AgentProgressStore } from "@/lib/agent-chat";
 import { effortOptionsFor } from "@/lib/effort";
 import { declaredAccessories, unknownAccessories } from "@/lib/looks";
@@ -11,6 +12,7 @@ import { mixProblem, type MixSlot } from "@/lib/quest-board";
 import { askingServed, CREW_SIZES, DEFAULT_CREW } from "@/lib/quest-room-api";
 import { questNeedsYou } from "@/lib/quest-status";
 import { RUN_END_EVENTS } from "@/lib/thread-wait";
+import { useOnline } from "@/lib/use-online";
 import { cn } from "@/lib/utils";
 import { OPENCODE_DISABLED_NOTE, tradeFor, TRADES, worldApi, WorldApiError, type AgentMessage, type BackendModels, type QuestContext, type TaskBrief, type TurnOptions, type WorldAgent } from "@/lib/world";
 import {
@@ -48,18 +50,19 @@ import { HIGHLIGHT, LinkButton } from "../message-links";
 import { MessageAuthor, MessageRow } from "../message-row";
 import { draftsFrom, MilestoneDraftEditor, MilestoneList, milestoneProgress } from "../milestones-ui";
 import { OmpModelsSection } from "../omp-models";
-import { AssigneeBadge, assigneeName, paceLabel, SelectionBar, StatusIcon, statusLabel, useQuestControls, type QuestViewer } from "../quest-ui";
+import { AssigneeBadge, assigneeName, paceLabel, SelectionBar, StatusBadge, StatusIcon, statusLabel, statusTone, useQuestControls, type QuestViewer } from "../quest-ui";
 import { runCommandFor, useRunCommand } from "../run-command";
 import { CliPicker, ModelPicker, cliModelsFor, useAgentEfforts, useOmpAgentModels } from "../runtime-controls";
+import { LoadingState, StateReveal } from "../skeleton";
 import { Disclose, EmptyState, InfoNote, SettingsGroup } from "../settings-shell";
 import { speech, voiceFor, VOICES } from "../speech";
-import { BTN_PRIMARY, BTN_SECONDARY, CHUNKY, FOCUS, INPUT, NAV_GLIDE, NAV_OFF, NAV_ON, NAV_PILL, SIDEBAR } from "../styles";
+import { BTN_PRIMARY, BTN_SECONDARY, CHUNKY, FOCUS, INPUT, NAV_GLIDE, NAV_OFF, NAV_ON, NAV_PILL, PILL_WARN, SIDEBAR } from "../styles";
 import { ThreadPanel, type ThreadItem } from "../thread-panel";
 import type { Accessory, Trade } from "../types";
 import { VoiceField } from "../voice-ui";
 import { Shimmer } from "../work-ui";
 import { SelfAvatar } from "./board-view";
-import { approachOptions, elapsed, normalizeTag } from "./helpers";
+import { approachOptions, normalizeTag } from "./helpers";
 import { ASKING_APPROACHES, NOOP, QUEST_APPROACHES, QUEST_TIME_LIMITS, type AgentMessageFocus } from "./types";
 
 const EMPTY_PROGRESS_STEPS: readonly AgentProgressStep[] = [];
@@ -67,7 +70,7 @@ const EMPTY_PROGRESS_STEPS: readonly AgentProgressStep[] = [];
 function formatStepDuration(step: AgentProgressStep): string | null {
   if (step.finishedAt === null) return null;
   const secs = Math.max(0, Math.round((step.finishedAt - step.startedAt) / 1000));
-  return secs > 0 ? elapsed(secs) : null;
+  return secs > 0 ? formatDuration(secs) : null;
 }
 
 export function TypingBubble({
@@ -148,11 +151,11 @@ function useElapsedSince(since: number | null): string | null {
     const id = window.setInterval(sync, 1000);
     return () => window.clearInterval(id);
   }, [since]);
-  return since !== null && secs >= 1 ? elapsed(secs) : null;
+  return since !== null && secs >= 1 ? formatDuration(secs) : null;
 }
 
 function ProgressSteps({
-  text,
+  text: said,
   steps,
   since,
   className,
@@ -163,15 +166,16 @@ function ProgressSteps({
   className?: string;
 }) {
   const [open, setOpen] = useState(false);
+  const text = useOnline() ? said : "Reconnecting";
   const time = useElapsedSince(since);
   if (steps.length === 0) {
     return (
       <span role="status" aria-live="polite" className={cn("inline-flex min-w-0 max-w-full items-center gap-2 overflow-hidden text-w-xs", className)}>
-        <span aria-hidden className="grid size-5 shrink-0 place-items-center">
+        <span aria-hidden className="grid h-5 w-3.5 shrink-0 place-items-center">
           <ThoughtMatrix mode="badge" badgeVariant="wave" className="size-3.5" />
         </span>
         <PhaseText text={text} live className="min-w-0 flex-1 font-medium text-w-strong" />
-        {time && <span className="shrink-0 font-mono text-w-2xs tabular-nums text-w-muted">{time}</span>}
+        {time && <span className="shrink-0 tabular-nums text-w-muted">{time}</span>}
       </span>
     );
   }
@@ -211,7 +215,7 @@ function ProgressSteps({
                 <span className={cn("min-w-0 flex-1 truncate", active ? "font-medium text-w-strong" : "text-w-muted")}>
                   {active ? <Shimmer>{step.text}</Shimmer> : step.text}
                 </span>
-                {dur && <span className="shrink-0 font-mono text-w-3xs tabular-nums text-w-faint">{dur}</span>}
+                {dur && <span className="shrink-0 text-w-3xs tabular-nums text-w-faint">{dur}</span>}
               </li>
             );
           })}
@@ -237,15 +241,18 @@ export function AgentRelay({
   highlighted?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const isOpen = open || highlighted;
   const who = other ? other.name : "another agent";
   const preview = message.body.replace(/\s+/g, " ").trim();
   return (
-    <div data-message-id={message.id} className={cn("@container/relay max-w-[min(92%,46rem)] rounded-lg", highlighted && HIGHLIGHT)}>
+    <div
+      data-message-id={message.id}
+      className={cn("@container/relay max-w-[min(92%,46rem)] rounded-lg", highlighted && HIGHLIGHT)}
+    >
       <div
         className={cn(
-          "group/relay min-w-0 max-w-full overflow-hidden rounded-lg transition-[border-color,background-color] duration-200 ease-w-out",
-          "-ml-2.5 border",
-          open ? "border-w-line2 bg-w-card/90" : "border-transparent hover:border-w-line/80 hover:bg-w-sand/55",
+          "group/relay -ml-2.5 min-w-0 max-w-full overflow-hidden rounded-lg border transition-[border-color,background-color] duration-200 ease-w-out motion-reduce:transition-none",
+          isOpen ? "border-w-line2 bg-w-card/90" : "border-transparent hover:border-w-line/80 hover:bg-w-sand/55",
         )}
       >
         <div className="flex min-w-0 items-center gap-1.5 px-2.5 py-1">
@@ -253,11 +260,11 @@ export function AgentRelay({
           <button
             type="button"
             onClick={() => setOpen((v) => !v)}
-            aria-expanded={open}
+            aria-expanded={isOpen}
             className="group flex min-w-0 flex-1 items-center gap-2 text-left text-w-xs text-w-muted transition-colors hover:text-w-strong"
           >
             <span className="shrink-0 font-medium text-w-text2 group-hover:text-w-strong">{direction === "from" ? `From ${who}` : `To ${who}`}</span>
-            {!open && preview && (
+            {!isOpen && preview && (
               <>
                 <span aria-hidden className="hidden shrink-0 text-w-faint @sm/relay:inline">·</span>
                 <span className="hidden min-w-0 flex-1 truncate text-w-muted @sm/relay:inline">{preview}</span>
@@ -265,17 +272,17 @@ export function AgentRelay({
             )}
             <CaretRight
               aria-hidden
-              size={11}
+              size={12}
               weight="bold"
-              className={cn("ml-auto shrink-0 text-w-faint transition-transform duration-200 ease-w-out group-hover:text-w-strong motion-reduce:transition-none", open && "rotate-90 text-w-text2")}
+              className={cn("ml-auto shrink-0 text-w-faint transition-transform duration-200 ease-w-out group-hover:text-w-strong motion-reduce:transition-none", isOpen && "rotate-90 text-w-text2")}
             />
           </button>
           <MessageStamp
             createdAt={message.created_at}
-            className={cn("shrink-0 transition-opacity duration-150", open ? "opacity-100" : "opacity-0 group-hover/relay:opacity-100 [@media(hover:none)]:opacity-100")}
+            className={cn("shrink-0 transition-opacity duration-150", isOpen ? "opacity-100" : "opacity-0 group-hover/relay:opacity-100 [@media(hover:none)]:opacity-100")}
           />
         </div>
-        <CollapsibleContent open={open} contentClassName="px-3 pb-2.5">
+        <CollapsibleContent open={isOpen} contentClassName="px-3 pb-2.5">
           <RichText text={message.body} handles={handles} onOpenAgent={onOpenAgent} className="text-w-sm text-w-text" />
           <div className="mt-2 flex items-center gap-1">
             <CopyButton text={message.body} className="shrink-0" />
@@ -291,13 +298,70 @@ export function AgentRelay({
                 )}
               >
                 Open {other.name}
-                <ArrowUpRight size={11} weight="bold" aria-hidden className="shrink-0" />
+                <ArrowUpRight size={12} weight="bold" aria-hidden className="shrink-0" />
               </button>
             )}
           </div>
         </CollapsibleContent>
       </div>
     </div>
+  );
+}
+
+export function AgentRelayFold({
+  messages,
+  others,
+  open,
+  onToggle,
+  children,
+}: {
+  messages: AgentMessage[];
+  others: WorldAgent[];
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  const names = others.length > 2 ? `${others.length} agents` : others.map((other) => other.name).join(" and ");
+  return (
+    <>
+      <div className="@container/relay max-w-[min(92%,46rem)]">
+        <button
+          type="button"
+          onClick={onToggle}
+          aria-expanded={open}
+          className={cn(
+            "group/relay -ml-2.5 flex w-full min-w-0 items-center gap-1.5 rounded-lg border border-transparent px-2.5 py-1 text-left text-w-xs text-w-muted transition-colors duration-200 ease-w-out hover:border-w-line/80 hover:bg-w-sand/55 hover:text-w-strong motion-reduce:transition-none",
+            FOCUS,
+            "focus-visible:ring-offset-0",
+          )}
+        >
+          {others.length > 0 && (
+            <span aria-hidden className="flex shrink-0 -space-x-1.5">
+              {others.slice(0, 3).map((other) => (
+                <AgentFace key={other.id} agent={other} size={18} rounded="rounded-[0.3125rem]" className={cn(others.length > 1 && "ring-2 ring-w-paper")} />
+              ))}
+            </span>
+          )}
+          <span className="min-w-0 truncate font-medium">
+            {open ? "Hide earlier messages" : `${messages.length} earlier messages`}
+            {!open && names && <span className="hidden font-normal @sm/relay:inline"> with {names}</span>}
+          </span>
+          <CaretRight
+            aria-hidden
+            size={12}
+            weight="bold"
+            className={cn("ml-auto shrink-0 text-w-faint transition-transform duration-200 ease-w-out group-hover/relay:text-w-strong motion-reduce:transition-none", open && "rotate-90 text-w-text2")}
+          />
+          <MessageStamp
+            createdAt={messages[0].created_at}
+            className="shrink-0 opacity-0 transition-opacity duration-150 group-hover/relay:opacity-100 group-focus-visible/relay:opacity-100 [@media(hover:none)]:opacity-100"
+          />
+        </button>
+      </div>
+      <CollapsibleContent open={open} className="-ml-2.5" contentClassName="pl-2.5">
+        {children}
+      </CollapsibleContent>
+    </>
   );
 }
 
@@ -572,7 +636,7 @@ export function AgentSettings({ agent, onUpdated }: { agent: WorldAgent; onUpdat
                   aria-label={`Remove ${tag} tag`}
                   className="rounded p-0.5 hover:bg-w-sand"
                 >
-                  <X size={11} weight="bold" />
+                  <X size={12} weight="bold" />
                 </button>
               </span>
             ))}
@@ -849,6 +913,7 @@ export function AgentSettingsPanel({
 export function AgentQuestList({
   active,
   tasks,
+  loading = false,
   setTasks,
   agents,
   viewer,
@@ -858,6 +923,7 @@ export function AgentQuestList({
 }: {
   active: boolean;
   tasks: TaskBrief[];
+  loading?: boolean;
   setTasks: (update: (prev: TaskBrief[]) => TaskBrief[]) => void;
   agents: WorldAgent[];
   viewer: QuestViewer | null;
@@ -868,6 +934,10 @@ export function AgentQuestList({
   const order = useMemo(() => tasks.map((t) => t.id), [tasks]);
   const q = useQuestControls({ active, tasks, setTasks, agents, viewer, order });
   return (
+    <StateReveal stateKey={loading ? "loading" : tasks.length === 0 ? "empty" : "ready"}>
+      {loading ? (
+        <LoadingState label="Loading tasks" rows={3} />
+      ) : (
     <div className="relative">
       <ul className="space-y-2">
         {tasks.length === 0 && (
@@ -911,21 +981,21 @@ export function AgentQuestList({
                     }}
                     title={canEdit ? `${statusLabel(t.status)}. Change status (S)` : statusLabel(t.status)}
                     aria-label={`Status: ${statusLabel(t.status)}`}
-                    className="flex items-center gap-1 rounded-md border border-w-line2 bg-w-field/70 px-1.5 py-0.5 text-w-2xs font-semibold text-w-text2 transition-colors enabled:hover:border-w-ink disabled:cursor-default"
+                    className={cn(statusTone(t.status), "shrink-0 transition-colors enabled:hover:border-w-ink disabled:cursor-default")}
                   >
-                    <StatusIcon status={t.status} size={11} />
+                    <StatusIcon status={t.status} size={12} />
                     {statusLabel(t.status)}
                   </button>
                   <span className="min-w-0 flex-1 font-medium">{t.title}</span>
                   {questNeedsYou(t) ? (
-                    <span className="rounded-md bg-w-warn/20 px-1.5 py-0.5 text-w-2xs font-semibold text-w-warn" title="This task is waiting for you">Needs you</span>
+                    <StatusBadge status="review" label="Needs you" size={12} title="This task is waiting for you" />
                   ) : t.plan_first && t.status !== "done" ? (
                     <span className="text-w-2xs text-w-muted">Plan first</span>
                   ) : null}
                   {!!t.attempts && t.attempts > 1 && <span className="text-w-2xs text-w-muted">Best of {t.attempts}</span>}
                   {t.pace && t.pace !== "normal" && <span className="text-w-2xs text-w-muted">{paceLabel(t.pace)}</span>}
                   {milestoneProgress(t.milestones) && (
-                    <span className="font-mono text-w-2xs text-w-muted">{milestoneProgress(t.milestones)}</span>
+                    <span className="tabular-nums text-w-2xs text-w-muted">{milestoneProgress(t.milestones)}</span>
                   )}
                   {t.pr_url && (
                     <a href={t.pr_url} target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()} className="text-w-xs text-w-ok underline">
@@ -974,6 +1044,8 @@ export function AgentQuestList({
       />
       {q.overlay}
     </div>
+      )}
+    </StateReveal>
   );
 }
 
@@ -984,6 +1056,7 @@ export function AgentWorkTab({
   setBusy,
   setError,
   tasks,
+  tasksLoading = false,
   setTasks,
   agents,
   viewer,
@@ -997,6 +1070,7 @@ export function AgentWorkTab({
   setBusy: (busy: boolean) => void;
   setError: (error: string | null) => void;
   tasks: TaskBrief[];
+  tasksLoading?: boolean;
   setTasks: (update: (prev: TaskBrief[]) => TaskBrief[]) => void;
   agents: WorldAgent[];
   viewer: QuestViewer | null;
@@ -1097,6 +1171,7 @@ export function AgentWorkTab({
       <AgentQuestList
         active={active}
         tasks={tasks}
+        loading={tasksLoading}
         setTasks={setTasks}
         agents={agents}
         viewer={viewer}

@@ -75,16 +75,11 @@ pub(crate) async fn emit_notifications_sync_in(
 pub(crate) async fn mark_conversation_read_in(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
+    org: Option<Uuid>,
     scope_kind: ConversationScope,
     scope_id: Uuid,
     up_to_seq: Option<i64>,
 ) -> Result<(i64, Option<Uuid>, Vec<i64>)> {
-    let effective_seq = match up_to_seq {
-        Some(seq) => seq,
-        None => sqlx::query_scalar::<_, i64>("SELECT COALESCE(MAX(seq), 0) FROM world_events")
-            .fetch_one(&mut **tx)
-            .await?,
-    };
     let org_id: Option<Uuid> = match scope_kind {
         ConversationScope::Agent => sqlx::query_scalar("SELECT org_id FROM agent_profiles WHERE id = $1")
             .bind(scope_id)
@@ -96,6 +91,17 @@ pub(crate) async fn mark_conversation_read_in(
             .fetch_optional(&mut **tx)
             .await?
             .flatten(),
+    };
+    if org.is_some() && org_id != org {
+        return Ok((0, None, Vec::new()));
+    }
+    let effective_org = org.or(org_id);
+    let effective_seq = match up_to_seq {
+        Some(seq) => seq,
+        None => sqlx::query_scalar::<_, i64>("SELECT COALESCE(MAX(seq), 0) FROM world_events WHERE ($1::uuid IS NULL OR org_id = $1)")
+            .bind(effective_org)
+            .fetch_one(&mut **tx)
+            .await?,
     };
     sqlx::query(
         "INSERT INTO conversation_reads (user_id, scope_kind, scope_id, last_read_seq, updated_at)
@@ -116,6 +122,7 @@ pub(crate) async fn mark_conversation_read_in(
             "UPDATE world_notifications
                 SET cleared_at = NOW()
               WHERE user_id = $1
+                AND ($4::uuid IS NULL OR org_id = $4)
                 AND agent_id = $2
                 AND kind IN ('message', 'mention', 'quest', 'alert', 'reminder')
                 AND event_seq <= $3
@@ -125,6 +132,7 @@ pub(crate) async fn mark_conversation_read_in(
         .bind(user_id)
         .bind(scope_id)
         .bind(effective_seq)
+        .bind(effective_org)
         .fetch_all(&mut **tx)
         .await?,
         ConversationScope::Channel => {
@@ -162,6 +170,7 @@ pub(crate) async fn mark_conversation_read_in(
                 "UPDATE world_notifications
                     SET cleared_at = NOW()
                   WHERE user_id = $1
+                    AND ($4::uuid IS NULL OR org_id = $4)
                     AND kind = 'mention'
                     AND ref = $2::text
                     AND event_seq <= $3
@@ -171,11 +180,12 @@ pub(crate) async fn mark_conversation_read_in(
             .bind(user_id)
             .bind(scope_id)
             .bind(effective_seq)
+            .bind(effective_org)
             .fetch_all(&mut **tx)
             .await?
         }
     };
-    Ok((effective_seq, org_id, cleared_ids))
+    Ok((effective_seq, effective_org, cleared_ids))
 }
 
 impl WorldStore {
@@ -401,13 +411,18 @@ impl WorldStore {
     pub async fn mark_conversation_read(
         &self,
         user_id: Uuid,
+        org: Option<Uuid>,
         scope_kind: ConversationScope,
         scope_id: Uuid,
         up_to_seq: Option<i64>,
     ) -> Result<Vec<i64>> {
         let mut tx = self.pool.begin().await?;
         let (effective_seq, org_id, cleared_ids) =
-            mark_conversation_read_in(&mut tx, user_id, scope_kind, scope_id, up_to_seq).await?;
+            mark_conversation_read_in(&mut tx, user_id, org, scope_kind, scope_id, up_to_seq).await?;
+        if org.is_some() && org_id != org {
+            tx.rollback().await?;
+            return Ok(Vec::new());
+        }
         emit_notifications_sync_in(
             &mut tx,
             user_id,
@@ -426,7 +441,8 @@ impl WorldStore {
         let mut tx = self.pool.begin().await?;
         let effective_seq = match up_to_seq {
             Some(seq) => seq,
-            None => sqlx::query_scalar::<_, i64>("SELECT COALESCE(MAX(seq), 0) FROM world_events")
+            None => sqlx::query_scalar::<_, i64>("SELECT COALESCE(MAX(seq), 0) FROM world_events WHERE ($1::uuid IS NULL OR org_id = $1)")
+                .bind(org)
                 .fetch_one(&mut *tx)
                 .await?,
         };
@@ -506,7 +522,7 @@ impl WorldStore {
     }
 
     pub async fn mark_agent_thread_seen(&self, user_id: Uuid, agent_id: Uuid) -> Result<()> {
-        self.mark_conversation_read(user_id, ConversationScope::Agent, agent_id, None).await?;
+        self.mark_conversation_read(user_id, None, ConversationScope::Agent, agent_id, None).await?;
         Ok(())
     }
 

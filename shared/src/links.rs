@@ -456,7 +456,7 @@ mod tests {
 
     #[test]
     fn finds_refs_in_text() {
-        let text = "as I said [here](msg:3f2a91c0), see msg:ch12 and https://loka.ygpt.dev/world?msg=abcdef12. not xmsg:abcdef12 or msg:zz";
+        let text = "as I said [here](msg:3f2a91c0), see msg:ch12 and https://loka.ygpt.dev/app?msg=abcdef12. not xmsg:abcdef12 or msg:zz";
         assert_eq!(refs_in(text), vec!["3f2a91c0", "ch12", "abcdef12"]);
     }
 

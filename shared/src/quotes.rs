@@ -6,7 +6,7 @@ use crate::{access::{Role, Viewer}, world::WorldStore};
 pub const TEXT_CHARS: usize = 2000;
 pub const CONTEXT_CHARS: usize = 4000;
 const LABEL_CHARS: usize = 120;
-const SOURCE_KINDS: &[&str] = &["msg:ch", "msg:", "report:", "todo:", "quest:", "agent:", "practice:", "team:", "list:", "challenge:", "course:", "run:"];
+const SOURCE_KINDS: &[&str] = &["msg:ch", "msg:", "report:", "todo:", "quest:", "agent:", "practice:", "team:", "list:", "challenge:", "course:", "run:", "device:"];
 
 fn capped(value: Option<&Value>, max: usize) -> Option<String> {
     let text = value?.as_str()?.trim();
@@ -66,6 +66,15 @@ impl WorldStore {
                 .await?
                 .is_some_and(|item| matches!(item.kind.as_str(), "list" | "timer")),
             Some((kind @ ("challenge" | "course"), id)) => self.academy_item_for(viewer.user, viewer.org(), kind, id.parse()?).await?.is_some(),
+            Some(("device", id)) => {
+                let runners = crate::runners::RunnerStore::new(self.pool().clone());
+                let norm = id.replace('-', "").to_ascii_lowercase();
+                runners
+                    .list_in(viewer.user, viewer.org())
+                    .await?
+                    .iter()
+                    .any(|r| r.id.to_string().eq_ignore_ascii_case(id) || (norm.len() >= 6 && r.id.to_string().replace('-', "").starts_with(&norm)))
+            }
             _ => true,
         };
         if !visible {
@@ -110,6 +119,9 @@ mod tests {
         let quote = clean(Some(&raw)).unwrap();
         assert_eq!(quote["text"], "the cache misses");
         assert_eq!(quote["source"], "msg:ch42");
+        let dev_id = Uuid::new_v4();
+        let dev_quote = clean(Some(&json!({ "text": "Devbox online", "label": "Devbox", "source": format!("device:{dev_id}") }))).unwrap();
+        assert_eq!(dev_quote["source"], format!("device:{dev_id}"));
         let rendered = render(&json!({ "quote": quote }));
         assert!(rendered.contains("from Forge's message (msg:ch42)") && rendered.contains("> the cache misses") && rendered.contains("> Huge win."));
         assert!(clean(Some(&json!({ "text": "  " }))).is_none());

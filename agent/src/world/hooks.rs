@@ -1040,6 +1040,18 @@ mod tests {
         });
         assert_eq!(verified_done.decision, StopDecision::Complete(StopReason::SubmittedReport));
 
+        let non_persistent_done = pipeline.run_stop(&StopCtx {
+            kind: "task",
+            session: &task_session,
+            output: "Done.",
+            submitted_report: Some(&done_report),
+            submitted_verdict: None,
+            yielded_to_wait: false,
+            pr_merged: false,
+            persistent: None,
+        });
+        assert_eq!(non_persistent_done.decision, StopDecision::Complete(StopReason::SubmittedReport));
+
         let cap_hit = pipeline.run_stop(&StopCtx {
             kind: "task",
             session: &task_session,

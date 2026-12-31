@@ -6,7 +6,7 @@ import { latestOnly } from "@/lib/latest";
 import { LruCache } from "@/lib/lru-cache";
 import { externalFeatureHref, featureLinkFromHref } from "@/lib/feature-links";
 import { cn, safeDecode } from "@/lib/utils";
-import { messageTime, dayLabel, prActionState, worldApi, type ChannelSummary, type TaskBrief, type Todo, type WorldAgent, type WorldEvent } from "@/lib/world";
+import { messageTime, dayLabel, prActionState, worldApi, type ChannelSummary, type RunnerView, type TaskBrief, type Todo, type WorldAgent, type WorldEvent } from "@/lib/world";
 import { AgentFace } from "./channel-ui";
 import { MessageLink, messageRefFromHref, openWorldLink, peekList, worldRefFromHref } from "./message-links";
 import { requestSetup, SetupCard } from "./setup-hint";
@@ -36,9 +36,11 @@ import { ExternalLink } from "./external-link";
 import { EMBED_ARROW_CLASS, EMBED_CARD_CLASS, plainReportExcerpt, ReportEmbedContent } from "./report-embed-content";
 import { milestoneProgress } from "./milestones-ui";
 import { companionSourceProps, companionWebSource, type CompanionSource } from "./companion-source";
-import { BTN_SECONDARY_SM, MEDIA_FRAME_INTERACTIVE, PILL_NEUTRAL } from "./styles";
+import { BTN_SECONDARY_SM, MEDIA_FRAME_INTERACTIVE, PILL_DANGER, PILL_INFO, PILL_NEUTRAL, PILL_OK, PILL_WARN } from "./styles";
 import { parseLinkSite, PlainSiteCard, PREVIEW_CARD_SURFACE, RichLinkCard, type LinkDetail } from "./link-preview-card";
-
+import { ConnectionMark, deviceConnection } from "./connection-mark";
+import { quoteProps } from "./quote";
+import { DEVICES_STALE_EVENT, openDeviceSettings, t3DeviceSummary } from "@/lib/t3-devices";
 const REF_SOURCE = "ch\\d{1,18}|[0-9a-fA-F][0-9a-fA-F-]{5,35}";
 const ID_SOURCE = "[0-9a-fA-F][0-9a-fA-F-]{5,35}";
 const ID = new RegExp(`^(?:${ID_SOURCE})$`);
@@ -63,6 +65,7 @@ export type Embed =
   | { kind: "challenge" | "course"; ref: string }
   | { kind: "schedule"; ref: string }
   | { kind: "agent"; ref: string }
+  | { kind: "device"; ref: string }
   | { kind: "setup"; key: string }
   | { kind: "connect"; provider: string }
   | { kind: "catalog"; slug: string }
@@ -124,9 +127,9 @@ export function embedFromHref(href?: string | null): Embed | null {
   if (item) return { kind: "report", ref: item[1].toLowerCase(), item: item[2].slice(1) };
   const agent = href.match(/^agent:([A-Za-z0-9][A-Za-z0-9_-]{0,63})$/i);
   if (agent) return { kind: "agent", ref: agent[1].toLowerCase() };
-  const scheme = href.match(/^(todo|quest|report|practice|team|list|place|region|challenge|course|schedule):(.+)$/i);
+  const scheme = href.match(/^(todo|quest|report|practice|team|list|place|region|challenge|course|schedule|device):(.+)$/i);
   if (scheme) {
-    const kind = scheme[1].toLowerCase() as "todo" | "quest" | "report" | "practice" | "team" | "list" | "place" | "region" | "challenge" | "course" | "schedule";
+    const kind = scheme[1].toLowerCase() as "todo" | "quest" | "report" | "practice" | "team" | "list" | "place" | "region" | "challenge" | "course" | "schedule" | "device";
     const valid = kind === "practice" ? ATTEMPT_ID : ["team", "list", "place", "region", "challenge", "course", "schedule"].includes(kind) ? EXACT_ID : ID;
     return valid.test(scheme[2]) ? { kind, ref: scheme[2].toLowerCase() } : null;
   }
@@ -148,15 +151,15 @@ export function embedFromHref(href?: string | null): Embed | null {
 }
 
 export function allowedEmbedUrl(url: string): boolean {
-  return /^(msg|todo|quest|report|practice|team|list|place|region|challenge|course|schedule):/i.test(url) || /^open:(terminal|devices|marketplace)$/i.test(url) || SETUP.test(url) || CONNECT.test(url) || CATALOG.test(url) || KIT_REF.test(url) || url.startsWith("#channel-");
+  return /^(msg|todo|quest|report|practice|team|list|place|region|challenge|course|schedule|device):/i.test(url) || /^open:(terminal|devices|marketplace)$/i.test(url) || SETUP.test(url) || CONNECT.test(url) || CATALOG.test(url) || KIT_REF.test(url) || url.startsWith("#channel-");
 }
 
-const SETUP = /^setup:([a-z][a-z_-]{1,31})$/i;
+const SETUP = /^setup:([a-z][a-z0-9_-]{1,31})$/i;
 const CONNECT = /^connect:([a-z][a-z0-9_-]{1,31})$/i;
 const CATALOG = /^catalog:([a-z0-9][a-z0-9_-]{0,63})$/i;
 const KIT_REF = /^kit:([a-f0-9]{16,64})$/i;
-const CARD_LINE = new RegExp(`^([ \\t]*)((?:msg|todo|quest|report):(?:${REF_SOURCE})(?:${ITEM_SOURCE})?|(?:team|list|place|region|challenge|course|schedule):(?:${EXACT_ID_SOURCE})|practice:(?:${ATTEMPT_ID_SOURCE})|setup:[A-Za-z][A-Za-z_-]{1,31}|connect:[A-Za-z][A-Za-z0-9_-]{1,31}|catalog:[A-Za-z0-9][A-Za-z0-9_-]{0,63}|kit:[a-fA-F0-9]{16,64}|open:(?:terminal|devices|marketplace)|https?:\\/\\/\\S+)[ \\t\\r]*$`, "gim");
-const BARE = new RegExp(`(^|[\\s(])(msg|todo|quest|report):(${REF_SOURCE})(${ITEM_SOURCE})?`, "gi");
+const CARD_LINE = new RegExp(`^([ \\t]*)((?:msg|todo|quest|report|device):(?:${REF_SOURCE})(?:${ITEM_SOURCE})?|(?:team|list|place|region|challenge|course|schedule):(?:${EXACT_ID_SOURCE})|practice:(?:${ATTEMPT_ID_SOURCE})|setup:[A-Za-z][A-Za-z0-9_-]{1,31}|connect:[A-Za-z][A-Za-z0-9_-]{1,31}|catalog:[A-Za-z0-9][A-Za-z0-9_-]{0,63}|kit:[a-fA-F0-9]{16,64}|open:(?:terminal|devices|marketplace)|https?:\\/\\/\\S+)[ \\t\\r]*$`, "gim");
+const BARE = new RegExp(`(^|[\\s(])(msg|todo|quest|report|device):(${REF_SOURCE})(${ITEM_SOURCE})?`, "gi");
 const WORLD_BARE = new RegExp(`(^|[\\s(])(team|list|place|region|challenge|course|schedule):(${EXACT_ID_SOURCE})(?![0-9a-fA-F-])`, "gi");
 const PRACTICE_BARE = new RegExp(`(^|[\\s(])practice:(${ATTEMPT_ID_SOURCE})(?![0-9a-fA-F-])`, "gi");
 const CATALOG_BARE = /(^|[\s(])catalog:([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?![A-Za-z0-9_-])/gi;
@@ -255,6 +258,12 @@ const agentsOnce = cached<WorldAgent[]>(
   60_000,
   undefined,
   (ev) => ev.type === "agent.updated" || ev.type === "agent.created" || ev.type === "agent.archived",
+);
+const devicesOnce = cached<RunnerView[]>(
+  () => worldApi.runners(),
+  30_000,
+  DEVICES_STALE_EVENT,
+  (ev) => ev.type.startsWith("runner.") || ev.type === "org.switched",
 );
 const slackCache = new LruCache<string, Promise<SlackDetail | null>>(512);
 const slackSeen = new LruCache<string, SlackDetail | null>(512);
@@ -478,12 +487,20 @@ function TodoEmbed({ refId, label, card }: { refId: string; label?: string; card
 function QuestBadge({ quest, progress }: { quest: TaskBrief; progress?: string | null }) {
   const stage = questStage(quest);
   const text = QUEST_STAGE_LABEL[stage];
-  const color = stage === "needs_you" ? "text-w-alert" : stage === "stuck" ? "text-w-danger" : stage === "done" ? "text-w-ok" : stage === "working" ? "text-w-link" : stage === "in_review" ? "text-w-warn" : undefined;
+  const pill =
+    stage === "needs_you" || stage === "in_review"
+      ? PILL_WARN
+      : stage === "stuck"
+        ? PILL_DANGER
+        : stage === "done"
+          ? PILL_OK
+          : stage === "working"
+            ? PILL_INFO
+            : PILL_NEUTRAL;
   return (
     <span className="flex min-w-0 flex-1 items-center gap-1.5">
       <span className="shrink-0">Task</span>
-      <span aria-hidden className="text-w-faint">·</span>
-      <span className={cn("shrink-0", color)}>
+      <span className={cn(pill, "shrink-0")}>
         {stage === "working" ? <Shimmer>{text}</Shimmer> : text}
       </span>
       {quest.repo && (
@@ -492,7 +509,7 @@ function QuestBadge({ quest, progress }: { quest: TaskBrief; progress?: string |
           <span className="min-w-0 truncate font-mono text-w-2xs font-medium">{quest.repo}</span>
         </>
       )}
-      {progress && <span className="ml-auto shrink-0 font-mono text-w-2xs font-semibold tabular-nums text-w-text2">{progress}</span>}
+      {progress && <span className="ml-auto shrink-0 text-w-2xs font-semibold tabular-nums text-w-text2">{progress}</span>}
     </span>
   );
 }
@@ -746,6 +763,50 @@ function AgentEmbed({ refId, label, card }: { refId: string; label?: string; car
   );
 }
 
+function DeviceEmbed({ refId, label, card }: { refId: string; label?: string; card: boolean }) {
+  const devices = useLoaded(devicesOnce, refId);
+  const icon = <Devices size={13} weight="bold" />;
+  if (!devices) return <Shell card={card} loading icon={icon} label={label || "device"} />;
+  const runner = devices.find((entry) => matchesId(entry.id, refId));
+  if (!runner) return <Missing label={label || "a device you cannot access"} />;
+  const isT3 = runner.platform === "t3code";
+  const summary = isT3 ? t3DeviceSummary(runner, devices) : null;
+  const platformText = isT3
+    ? summary?.bridgeName
+      ? `T3 Code · via ${summary.bridgeName}`
+      : "T3 Code"
+    : runner.platform === "macos"
+      ? "Mac"
+      : runner.platform;
+  const providers = summary
+    ? summary.providers
+    : Object.entries((runner.capabilities?.backends ?? {}) as Record<string, unknown>)
+        .filter(([, enabled]) => enabled === true)
+        .map(([key]) => key);
+  const detailParts = [
+    platformText,
+    providers.length > 0 ? providers.join(", ") : null,
+    summary ? (summary.projectsCount === 1 ? "1 project" : `${summary.projectsCount} projects`) : null,
+  ].filter(Boolean);
+  const statusState = isT3 && summary?.status === "connected" ? "ok" : deviceConnection(runner.status);
+  return (
+    <span {...quoteProps(`device:${runner.id}`, runner.name)} className="inline-block max-w-full align-middle select-text">
+      <Shell
+        card={card}
+        icon={<ConnectionMark state={statusState} />}
+        label={label || runner.name}
+        byline={isT3 ? "T3 Code" : platformText}
+        body={
+          <>
+            <span className="font-semibold text-w-strong">{runner.name}</span>
+            {detailParts.length > 0 && <span className="text-w-text2"> · {detailParts.join(" · ")}</span>}
+          </>
+        }
+        onClick={() => openDeviceSettings(runner.id)}
+      />
+    </span>
+  );
+}
 const reportCache = new LruCache<string, Promise<ReportBrief | null>>(512);
 const reportSeen = new LruCache<string, ReportBrief | null>(512);
 if (typeof window !== "undefined")
@@ -778,6 +839,7 @@ export function clearEmbedCaches() {
   todosOnce.clear();
   channelsOnce.clear();
   agentsOnce.clear();
+  devicesOnce.clear();
   slackCache.clear();
   slackSeen.clear();
   reportCache.clear();
@@ -1446,6 +1508,8 @@ export function EmbedView({ embed, label, card }: { embed: Embed; label?: string
       return <QuestEmbed refId={embed.ref} label={label} card={card} />;
     case "agent":
       return <AgentEmbed refId={embed.ref} label={label} card={card} />;
+    case "device":
+      return <DeviceEmbed refId={embed.ref} label={label} card={card} />;
     case "report":
       return <ReportEmbed refId={embed.ref} item={embed.item} label={label} card={card} />;
     case "workspace":

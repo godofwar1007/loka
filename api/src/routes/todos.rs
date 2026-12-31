@@ -4,7 +4,7 @@ use axum::{
     Extension, Json,
 };
 use chrono::{DateTime, Utc};
-use loka_shared::access::Role;
+use loka_shared::access::{Role, Viewer};
 use loka_shared::todos::{clean_proposals, NewTodo, Proposal, Todo, TodoActor, TodoPatch};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -27,14 +27,15 @@ pub struct ListQuery {
 pub async fn list(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<Vec<Todo>>, StatusCode> {
     let days = q.done_days.unwrap_or(7).clamp(0, 90);
-    Ok(Json(state.world.todos_for(user.0, days).await.map_err(internal)?))
+    Ok(Json(state.world.todos_for(user.0, viewer.org(), days).await.map_err(internal)?))
 }
 
-async fn owned(state: &AppState, user: Uuid, id: Uuid) -> Result<Todo, StatusCode> {
-    state.world.get_todo(id).await.map_err(internal)?
+async fn owned(state: &AppState, user: Uuid, org: Uuid, id: Uuid) -> Result<Todo, StatusCode> {
+    state.world.get_todo(id, org).await.map_err(internal)?
         .filter(|todo| todo.owner_user_id == user)
         .ok_or(StatusCode::NOT_FOUND)
 }
@@ -42,9 +43,10 @@ async fn owned(state: &AppState, user: Uuid, id: Uuid) -> Result<Todo, StatusCod
 pub async fn get(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Todo>, StatusCode> {
-    owned(&state, user.0, id).await.map(Json)
+    owned(&state, user.0, viewer.org(), id).await.map(Json)
 }
 
 #[derive(Deserialize)]
@@ -62,6 +64,7 @@ pub struct CreateTodo {
 pub async fn create(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Json(body): Json<CreateTodo>,
 ) -> Result<Json<Todo>, StatusCode> {
     if body.text.trim().is_empty() {
@@ -75,6 +78,7 @@ pub async fn create(
         .world
         .add_todo(NewTodo {
             owner_user_id: user.0,
+            org_id: viewer.org(),
             text: body.text,
             priority: body.priority,
             added_by_user: Some(user.0),
@@ -100,10 +104,12 @@ pub struct UpdateTodo {
 pub async fn update(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateTodo>,
 ) -> Result<Json<Todo>, StatusCode> {
-    let todo = owned(&state, user.0, id).await?;
+    let org = viewer.org();
+    let todo = owned(&state, user.0, org, id).await?;
     if body.status.as_deref().is_some_and(|s| !matches!(s, "open" | "done" | "dismissed")) {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -111,10 +117,10 @@ pub async fn update(
     let p = &body.patch;
     let mut current = todo;
     if p.text.is_some() || p.priority.is_some() || p.due_at.is_some() || p.nudge_at.is_some() || p.repeat_nudge.is_some() || p.started.is_some() || p.proposals.is_some() {
-        current = state.world.update_todo(id, p, by).await.map_err(|_| StatusCode::BAD_REQUEST)?.ok_or(StatusCode::NOT_FOUND)?;
+        current = state.world.update_todo(id, org, p, by).await.map_err(|_| StatusCode::BAD_REQUEST)?.ok_or(StatusCode::NOT_FOUND)?;
     }
     if let Some(status) = body.status.as_deref() {
-        current = state.world.set_todo_status(id, status, by).await.map_err(internal)?.ok_or(StatusCode::NOT_FOUND)?;
+        current = state.world.set_todo_status(id, org, status, by).await.map_err(internal)?.ok_or(StatusCode::NOT_FOUND)?;
     }
     Ok(Json(current))
 }
@@ -144,7 +150,8 @@ pub async fn decide(
     if role < Role::Write {
         return Err(StatusCode::FORBIDDEN);
     }
-    let todo = state.world.get_todo(id).await.map_err(internal)?.ok_or(StatusCode::NOT_FOUND)?;
+    let org = viewer.org();
+    let todo = state.world.get_todo(id, org).await.map_err(internal)?.ok_or(StatusCode::NOT_FOUND)?;
     if todo.owner_user_id != user.0 {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -168,7 +175,7 @@ pub async fn decide(
         chosen.push((pick.index, made, original));
     }
     let adder = match todo.added_by_agent {
-        Some(a) => state.world.get_agent(a).await.map_err(internal)?.filter(|a| a.owner_user_id == Some(user.0)).map(|a| a.id),
+        Some(a) => state.world.get_agent(a).await.map_err(internal)?.filter(|a| a.owner_user_id == Some(user.0) && a.org_id == Some(org)).map(|a| a.id),
         None => None,
     };
     let agent = match adder {
@@ -182,7 +189,7 @@ pub async fn decide(
         .map(|(index, made, original)| json!({ "index": index, "kind": made.kind, "label": made.label, "edited": made != original }))
         .collect();
     let decision = json!({ "index": chosen[0].0, "kind": chosen[0].1.kind, "label": label, "edited": edited, "agent_id": agent, "at": Utc::now(), "picked": picked });
-    let decided = state.world.decide_todo(id, user.0, decision).await.map_err(internal)?.ok_or(StatusCode::CONFLICT)?;
+    let decided = state.world.decide_todo(id, user.0, org, decision).await.map_err(internal)?.ok_or(StatusCode::CONFLICT)?;
     let name = todo.text.replace(['[', ']'], "");
     let text = if chosen.len() == 1 {
         let (_, made, original) = &chosen[0];
@@ -213,7 +220,7 @@ pub async fn decide(
     };
     let message = serde_json::from_value(json!({ "body": text })).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if let Err(status) = crate::routes::world::post_message(State(state.clone()), Extension(user), Extension(role), Extension(viewer), Path(agent), Json(message)).await {
-        state.world.clear_todo_decision(id).await.map_err(internal)?;
+        state.world.clear_todo_decision(id, org).await.map_err(internal)?;
         return Err(status);
     }
     Ok(Json(decided))
@@ -222,14 +229,16 @@ pub async fn decide(
 pub async fn clear_proposals(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Todo>, StatusCode> {
-    let todo = state.world.get_todo(id).await.map_err(internal)?.ok_or(StatusCode::NOT_FOUND)?;
+    let org = viewer.org();
+    let todo = state.world.get_todo(id, org).await.map_err(internal)?.ok_or(StatusCode::NOT_FOUND)?;
     if todo.owner_user_id != user.0 {
         return Err(StatusCode::NOT_FOUND);
     }
     let by = TodoActor { agent: None, user: Some(user.0) };
-    Ok(Json(state.world.set_todo_proposals(id, &[], by).await.map_err(internal)?.ok_or(StatusCode::NOT_FOUND)?))
+    Ok(Json(state.world.set_todo_proposals(id, org, &[], by).await.map_err(internal)?.ok_or(StatusCode::NOT_FOUND)?))
 }
 
 #[derive(Deserialize)]
@@ -240,11 +249,12 @@ pub struct Order {
 pub async fn reorder(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Json(body): Json<Order>,
 ) -> Result<StatusCode, StatusCode> {
     if body.ids.len() > 500 {
         return Err(StatusCode::BAD_REQUEST);
     }
-    state.world.reorder_todos(user.0, &body.ids).await.map_err(internal)?;
+    state.world.reorder_todos(user.0, viewer.org(), &body.ids).await.map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -3,15 +3,13 @@
 import dynamic from "next/dynamic";
 import { cn } from "@/lib/utils";
 import { PANEL } from "./styles";
-import { Shimmer } from "./work-ui";
+import { LoadingState } from "./skeleton";
 
 function PanelLoading() {
   return (
     <div aria-busy="true" className={cn(PANEL, "pointer-events-auto flex h-full w-full flex-col overflow-hidden")}>
-      <div className="h-17 shrink-0 border-b border-w-line" />
-      <div className="grid flex-1 place-items-center text-w-sm text-w-muted">
-        <Shimmer>Opening</Shimmer>
-      </div>
+      <div className="h-12 shrink-0 border-b border-w-line" />
+      <LoadingState variant="panel" label="Opening" />
     </div>
   );
 }

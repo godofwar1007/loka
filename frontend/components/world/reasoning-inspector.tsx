@@ -3,6 +3,7 @@
 import { memo, useEffect, useMemo, useState } from "react";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
 import { CaretDown, CaretRight, Check, ClockCounterClockwise, GitBranch, GitCommit, PencilSimple, PushPin, Repeat, WarningCircle } from "@phosphor-icons/react";
+import { formatDuration } from "@/lib/duration";
 import { cn } from "@/lib/utils";
 import { runtimeName } from "@/lib/model-names";
 import { classifyAttemptCheckpoints, evalVerdictMeta, formatEvalMetric, formatReasoningCountdown, hasEvalGuardMetrics, type AttemptCheckpointNode, type EvalVerdictTone } from "@/lib/persistent-reasoning";
@@ -45,7 +46,7 @@ function EvalVerdictInline({ verdict }: { verdict: string | null | undefined }) 
   const tone = evalToneClass(meta.tone);
   return (
     <span className={cn("inline-flex items-center gap-1 font-semibold", tone)}>
-      {meta.tone === "ok" ? <Check size={11} weight="bold" aria-hidden /> : <WarningCircle size={11} weight="bold" aria-hidden />}
+      {meta.tone === "ok" ? <Check size={12} weight="bold" aria-hidden /> : <WarningCircle size={12} weight="bold" aria-hidden />}
       <span>{meta.label}</span>
     </span>
   );
@@ -96,7 +97,7 @@ export function ReasoningSummaryControl({
         {canEdit && (
           <PopoverPrimitive.Trigger asChild>
             <button type="button" aria-label="Extend deadline" className={cn("whitespace-nowrap border-l-2 border-w-ink px-2.5 py-1.5 font-semibold text-w-strong hover:bg-w-sand", FOCUS)}>
-              <ReasoningCountdown deadlineAt={deadlineAt} pausedRemainingSecs={pausedRemainingSecs} /> <CaretDown size={11} weight="bold" className="ml-1 inline" />
+              <ReasoningCountdown deadlineAt={deadlineAt} pausedRemainingSecs={pausedRemainingSecs} /> <CaretDown size={12} weight="bold" className="ml-1 inline" />
             </button>
           </PopoverPrimitive.Trigger>
         )}
@@ -105,7 +106,7 @@ export function ReasoningSummaryControl({
         {(bestTestScore != null || evalVerdict) && (
           <button type="button" onClick={onOpen} className={cn("inline-flex items-center gap-1.5 whitespace-nowrap border-l-2 border-w-ink px-2.5 py-1.5 hover:bg-w-sand/50", FOCUS)}>
             {formatEvalMetric(bestTestScore) !== null && (
-              <span className="font-mono font-semibold tabular-nums text-w-strong">Test {formatEvalMetric(bestTestScore)}</span>
+              <span className="font-semibold tabular-nums text-w-strong">Test {formatEvalMetric(bestTestScore)}</span>
             )}
             <EvalVerdictInline verdict={evalVerdict} />
           </button>
@@ -306,7 +307,7 @@ function CheckpointCard({
   const { attempt, isBest, isHead, hasFailure, faded, handoff, passedChecks, totalChecks, hasPrev, hasNext } = node;
   const [open, setOpen] = useState(isBest || isHead);
   const hasDetails = Boolean(attempt.approach || attempt.outcome || attempt.key_learning || totalChecks > 0);
-  const durationLabel = attempt.duration_secs < 60 ? `${Math.max(1, attempt.duration_secs)}s` : `${Math.round(attempt.duration_secs / 60)}m`;
+  const durationLabel = formatDuration(Math.max(1, attempt.duration_secs));
 
   return (
     <li className="grid min-w-0 grid-cols-[2rem_minmax(0,1fr)] items-stretch gap-x-2.5">
@@ -324,7 +325,7 @@ function CheckpointCard({
         )}
         <span
           className={cn(
-            "absolute left-1 top-2.5 grid size-6 place-items-center rounded-md border-2 font-mono text-w-3xs font-bold shadow-[0_1px_0_rgb(var(--w-ink)/0.14)]",
+            "absolute left-1 top-2.5 grid size-6 place-items-center rounded-md border-2 tabular-nums text-w-3xs font-bold shadow-[0_1px_0_rgb(var(--w-ink)/0.14)]",
             isBest
               ? "border-w-ok bg-w-mint text-w-ok"
               : isHead
@@ -340,9 +341,9 @@ function CheckpointCard({
       <div className="min-w-0 pb-3">
         {handoff && (
           <div className="mb-1.5 inline-flex max-w-full items-center gap-1.5 rounded-[0.3125rem] border border-w-teal/40 bg-w-aqua/55 px-2 py-0.5 text-w-3xs font-semibold text-w-link">
-            <GitBranch size={11} weight="bold" aria-hidden className="shrink-0" />
+            <GitBranch size={12} weight="bold" aria-hidden className="shrink-0" />
             <span className="shrink-0">Branched to</span>
-            <CliMark cli={attempt.cli} size={11} />
+            <CliMark cli={attempt.cli} size={12} />
             <span className="truncate">{runtimeName(attempt.cli, attempt.model)}</span>
           </div>
         )}
@@ -393,22 +394,22 @@ function CheckpointCard({
                     </span>
                   )}
                   {formatEvalMetric(attempt.test_score) !== null && (
-                    <span className="font-mono font-semibold tabular-nums text-w-strong">Test {formatEvalMetric(attempt.test_score)}</span>
+                    <span className="font-semibold tabular-nums text-w-strong">Test {formatEvalMetric(attempt.test_score)}</span>
                   )}
                   {formatEvalMetric(attempt.train_score) !== null && (
-                    <span className="font-mono tabular-nums text-w-text2">Train {formatEvalMetric(attempt.train_score)}</span>
+                    <span className="tabular-nums text-w-text2">Train {formatEvalMetric(attempt.train_score)}</span>
                   )}
                   {attempt.score !== null && attempt.score !== attempt.test_score && (
-                    <span className="font-mono font-semibold tabular-nums text-w-strong">Score {attempt.score}</span>
+                    <span className="font-semibold tabular-nums text-w-strong">Score {attempt.score}</span>
                   )}
                   <EvalVerdictInline verdict={attempt.eval_verdict} />
                   {totalChecks > 0 && (
-                    <span className={cn("font-mono tabular-nums", hasFailure ? "text-w-danger" : "text-w-ok")}>
+                    <span className={cn("tabular-nums", hasFailure ? "text-w-danger" : "text-w-ok")}>
                       {passedChecks}/{totalChecks} checks
                     </span>
                   )}
                   {attempt.git_sha && <span className="hidden font-mono text-w-muted @sm/attempts:inline">{attempt.git_sha.slice(0, 8)}</span>}
-                  <span className="font-mono tabular-nums text-w-muted">{durationLabel}</span>
+                  <span className="tabular-nums text-w-muted">{durationLabel}</span>
                 </div>
                 {attempt.hypothesis && (
                   <p className="mt-1 wrap-break-word text-w-sm font-medium text-w-strong">{attempt.hypothesis}</p>
@@ -520,16 +521,16 @@ export function ReasoningInspector({
             {hasEvalGuardMetrics(state) && (
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-w-line/70 pt-2 text-w-xs">
                 {formatEvalMetric(state.best_test_score) !== null && (
-                  <span className="font-mono font-semibold tabular-nums text-w-strong">Test {formatEvalMetric(state.best_test_score)}</span>
+                  <span className="font-semibold tabular-nums text-w-strong">Test {formatEvalMetric(state.best_test_score)}</span>
                 )}
                 {formatEvalMetric(state.best_train_score) !== null && (
-                  <span className="font-mono tabular-nums text-w-text2">Train {formatEvalMetric(state.best_train_score)}</span>
+                  <span className="tabular-nums text-w-text2">Train {formatEvalMetric(state.best_train_score)}</span>
                 )}
                 {formatEvalMetric(state.noise_band) !== null && (
-                  <span className="font-mono tabular-nums text-w-muted">Noise ±{formatEvalMetric(state.noise_band)}</span>
+                  <span className="tabular-nums text-w-muted">Noise ±{formatEvalMetric(state.noise_band)}</span>
                 )}
                 {formatEvalMetric(state.quality_floor) !== null && (
-                  <span className="font-mono tabular-nums text-w-muted">Floor {formatEvalMetric(state.quality_floor)}</span>
+                  <span className="tabular-nums text-w-muted">Floor {formatEvalMetric(state.quality_floor)}</span>
                 )}
                 <EvalVerdictInline verdict={state.latest_eval_verdict} />
               </div>
@@ -555,7 +556,7 @@ export function ReasoningInspector({
           summary={
             <span className="inline-flex items-center gap-2">
               Ruled-out dead ends
-              <span className="font-mono text-w-2xs tabular-nums">{state.dead_ends.length}</span>
+              <span className="text-w-2xs tabular-nums">{state.dead_ends.length}</span>
             </span>
           }
         >
@@ -578,7 +579,7 @@ export function ReasoningInspector({
             <h3 className="text-w-base font-semibold text-w-strong">Checkpoints</h3>
             <p className="mt-0.5 text-w-xs text-w-muted">Verified attempts and model handoff branches.</p>
           </div>
-          <span className="font-mono text-w-xs tabular-nums text-w-muted">{checkpoints.length}</span>
+          <span className="text-w-xs tabular-nums text-w-muted">{checkpoints.length}</span>
         </div>
         {checkpoints.length ? (
           <ol className="min-w-0">

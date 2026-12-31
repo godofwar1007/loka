@@ -65,6 +65,7 @@ pub mod redaction;
 pub mod text;
 pub mod shell;
 pub mod factory_reset;
+pub mod stopped;
 pub mod withdraw;
 pub mod terminal;
 pub mod slack;

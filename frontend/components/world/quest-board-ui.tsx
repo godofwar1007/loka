@@ -543,7 +543,7 @@ export function DecisionsList({
         <li key={thread.question.id} className="rounded-md border-2 border-w-line bg-w-card px-2.5 py-1.5 text-w-sm">
           <button type="button" onClick={() => onJump(thread.question.id)} className={cn("block w-full rounded text-left", FOCUS)}>
             <span className="flex items-baseline gap-1.5">
-              <span className="font-mono text-w-2xs text-w-muted">{i + 1}</span>
+              <span className="tabular-nums text-w-2xs text-w-muted">{i + 1}</span>
               <span className="line-clamp-2 min-w-0 flex-1 text-w-text">{thread.answerText?.trim() || thread.question.meta?.question?.assumption || thread.question.body}</span>
             </span>
             <span className={cn("mt-0.5 block text-w-2xs", thread.status === "assumed" ? "text-w-warn" : "text-w-muted")}>{settledLine(thread, askerOf(thread), lead)}</span>
@@ -601,7 +601,7 @@ export function CrewCard({
                   </span>
                   <span className={cn("block truncate", stateTone(entry.state))}>{live ? <Shimmer>{step || crewStateText(entry.state)}</Shimmer> : crewStateText(entry.state)}</span>
                 </span>
-                {session && session.cost_usd > 0 && <span className="shrink-0 font-mono text-w-2xs text-w-muted">${session.cost_usd.toFixed(2)}</span>}
+                {session && session.cost_usd > 0 && <span className="shrink-0 text-w-2xs tabular-nums text-w-muted">${session.cost_usd.toFixed(2)}</span>}
               </li>
             );
           })}

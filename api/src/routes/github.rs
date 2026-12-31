@@ -3,6 +3,7 @@ use axum::{
     http::StatusCode,
     Extension, Json,
 };
+use loka_shared::access::Viewer;
 use loka_shared::watches::Watch;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -36,8 +37,8 @@ pub struct GithubSettings {
     devices: Vec<GithubDevice>,
 }
 
-async fn settings(state: &AppState, user: Uuid) -> Result<GithubSettings, StatusCode> {
-    let feed = state.world.github_feed_settings(user).await.map_err(internal)?;
+async fn settings(state: &AppState, user: Uuid, org: Uuid) -> Result<GithubSettings, StatusCode> {
+    let feed = state.world.github_feed_settings(user, org).await.map_err(internal)?;
     let devices = state
         .runners
         .list(user)
@@ -62,8 +63,12 @@ async fn settings(state: &AppState, user: Uuid) -> Result<GithubSettings, Status
     Ok(GithubSettings { enabled: feed.enabled, primed_at: feed.primed_at, last_item_at: feed.last_item_at, devices })
 }
 
-pub async fn get(State(state): State<AppState>, Extension(user): Extension<UserId>) -> Result<Json<GithubSettings>, StatusCode> {
-    Ok(Json(settings(&state, user.0).await?))
+pub async fn get(
+    State(state): State<AppState>,
+    Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
+) -> Result<Json<GithubSettings>, StatusCode> {
+    Ok(Json(settings(&state, user.0, viewer.org()).await?))
 }
 
 #[derive(Deserialize)]
@@ -74,10 +79,11 @@ pub struct SetGithub {
 pub async fn update(
     State(state): State<AppState>,
     Extension(user): Extension<UserId>,
+    Extension(viewer): Extension<Viewer>,
     Json(body): Json<SetGithub>,
 ) -> Result<Json<GithubSettings>, StatusCode> {
-    state.world.set_github_feed(user.0, body.enabled).await.map_err(internal)?;
-    Ok(Json(settings(&state, user.0).await?))
+    state.world.set_github_feed(user.0, viewer.org(), body.enabled).await.map_err(internal)?;
+    Ok(Json(settings(&state, user.0, viewer.org()).await?))
 }
 
 pub async fn watches(State(state): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<Vec<Watch>>, StatusCode> {

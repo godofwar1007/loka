@@ -18,7 +18,7 @@ const ACTIVE_QUERY = /(^|\s)([@#])([a-zA-Z0-9_-]*)$/;
 const MARK_PATTERN = /(^|[\s(])([@#])([A-Za-z0-9_.-]*[A-Za-z0-9_-])/g;
 const CODE_FENCE_OPEN = /^```([a-zA-Z0-9_+-]+)?$/;
 const CODE_FENCE_CLOSE = /^```[ \t]*$/;
-const UNESCAPED_TOKENS = /\[\[[^\]\n]+\]\]|(?:^|[\s(])(?:[@#][A-Za-z0-9_.-]+|(?:msg|todo|quest|report|practice|team|list|place|region|challenge|course|schedule):(?:ch\d{1,18}|[0-9a-fA-F][0-9a-fA-F-]{5,35})(?:#[A-Za-z0-9_-]{1,40})?|open:(?:terminal|devices)|setup:[A-Za-z][A-Za-z_-]{1,31})/g;
+const UNESCAPED_TOKENS = /\[\[[^\]\n]+\]\]|(?:^|[\s(])(?:[@#][A-Za-z0-9_.-]+|(?:msg|todo|quest|report|practice|team|list|place|region|challenge|course|schedule|device):(?:ch\d{1,18}|[0-9a-fA-F][0-9a-fA-F-]{5,35})(?:#[A-Za-z0-9_-]{1,40})?|open:(?:terminal|devices)|setup:[A-Za-z][A-Za-z0-9_-]{1,31})/g;
 
 export function mentionQuery(before: string, caret = before.length): MentionQueryMatch | null {
   const slice = before.slice(0, caret);
@@ -42,12 +42,13 @@ export function findMentionMarks(
   const out: MentionSpan[] = [];
   for (const match of text.matchAll(MARK_PATTERN)) {
     const name = match[3].toLowerCase();
+    const compact = name.replace(/[^a-z0-9]/g, "");
     const trigger = match[2];
     const kind: MentionMarkKind | null =
       trigger === "@"
         ? broadcasts.has(name)
           ? "broadcast"
-          : people.has(name)
+          : people.has(name) || (compact !== "" && people.has(compact))
             ? "mention"
             : null
         : channels.has(name)
@@ -58,6 +59,27 @@ export function findMentionMarks(
     out.push({ start, end: start + 1 + match[3].length, kind });
   }
   return out;
+}
+
+export function mentionChipLabel(
+  handle: string,
+  kind: MentionMarkKind,
+  labels?: ReadonlyMap<string, string>,
+): string {
+  if (kind !== "mention" || !labels) return handle;
+  const lower = handle.toLowerCase();
+  const compact = lower.replace(/[^a-z0-9]/g, "");
+  return labels.get(lower) ?? (compact ? labels.get(compact) : undefined) ?? handle;
+}
+
+export function mentionCompleted(
+  spanStart: number,
+  spanEnd: number,
+  cursor: number | null,
+  hydrate: boolean,
+): boolean {
+  if (hydrate || cursor === null) return true;
+  return !(cursor > spanStart && cursor <= spanEnd);
 }
 
 export function codeFenceCommand(before: string): { language: string | null } | null {

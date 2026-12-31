@@ -166,6 +166,13 @@ impl WorldStore {
         Ok(Viewer { user, org: Some(org), role: org_role.ladder(), org_role: Some(org_role), instance_admin })
     }
 
+    pub async fn active_org_of(&self, user: Uuid) -> Result<Option<Uuid>> {
+        Ok(sqlx::query_scalar::<_, Option<Uuid>>("SELECT world_active_org($1)")
+            .bind(user)
+            .fetch_one(self.pool())
+            .await?)
+    }
+
     pub async fn role_in_org(&self, user: Uuid, org: Option<Uuid>) -> Result<Option<OrgRole>> {
         let Some(org) = org else { return Ok(None) };
         let role: Option<String> = sqlx::query_scalar(
@@ -336,6 +343,8 @@ impl WorldStore {
 pub(crate) const ORG_COLUMNS_FOR_TESTS: &str = "
 ALTER TABLE IF EXISTS agent_profiles ADD COLUMN IF NOT EXISTS org_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000001';
 ALTER TABLE IF EXISTS world_mcp_servers ADD COLUMN IF NOT EXISTS org_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000001';
+ALTER TABLE IF EXISTS world_mcp_servers DROP CONSTRAINT IF EXISTS world_mcp_servers_name_key;
+DO $$ BEGIN IF to_regclass('world_mcp_servers') IS NOT NULL THEN CREATE UNIQUE INDEX IF NOT EXISTS world_mcp_servers_org_name_key ON world_mcp_servers (org_id, name); END IF; END $$;
 ALTER TABLE IF EXISTS world_skills ADD COLUMN IF NOT EXISTS org_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000001';
 ALTER TABLE IF EXISTS world_skills DROP CONSTRAINT IF EXISTS world_skills_name_key;
 DO $$ BEGIN IF to_regclass('world_skills') IS NOT NULL THEN CREATE UNIQUE INDEX IF NOT EXISTS world_skills_org_name_key ON world_skills (org_id, name); END IF; END $$;
@@ -347,6 +356,28 @@ ALTER TABLE world_shared_environment_agents ADD COLUMN IF NOT EXISTS org_id UUID
 ALTER TABLE world_shared_environment_agents DROP CONSTRAINT IF EXISTS world_shared_environment_agents_pkey;
 ALTER TABLE world_shared_environment_agents ADD PRIMARY KEY (org_id, name, agent_id);
 ALTER TABLE world_shared_environment_agents ADD FOREIGN KEY (org_id, name) REFERENCES world_shared_environment(org_id, name) ON DELETE CASCADE;
+ALTER TABLE world_environment_agents DROP CONSTRAINT IF EXISTS world_environment_agents_owner_user_id_name_fkey;
+ALTER TABLE IF EXISTS world_environment_variants DROP CONSTRAINT IF EXISTS world_environment_variants_owner_user_id_name_fkey;
+ALTER TABLE IF EXISTS world_environment_choices DROP CONSTRAINT IF EXISTS world_environment_choices_owner_user_id_name_environment_fkey;
+ALTER TABLE world_environment ADD COLUMN IF NOT EXISTS org_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000001';
+ALTER TABLE world_environment DROP CONSTRAINT IF EXISTS world_environment_pkey;
+ALTER TABLE world_environment ADD PRIMARY KEY (owner_user_id, org_id, name);
+ALTER TABLE world_environment_agents ADD COLUMN IF NOT EXISTS org_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000001';
+ALTER TABLE world_environment_agents DROP CONSTRAINT IF EXISTS world_environment_agents_pkey;
+ALTER TABLE world_environment_agents ADD PRIMARY KEY (owner_user_id, org_id, name, agent_id);
+ALTER TABLE world_environment_agents ADD FOREIGN KEY (owner_user_id, org_id, name) REFERENCES world_environment(owner_user_id, org_id, name) ON DELETE CASCADE;
+ALTER TABLE IF EXISTS world_environment_variants ADD COLUMN IF NOT EXISTS org_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000001';
+ALTER TABLE IF EXISTS world_environment_variants DROP CONSTRAINT IF EXISTS world_environment_variants_pkey;
+DO $$ BEGIN IF to_regclass('world_environment_variants') IS NOT NULL THEN
+  ALTER TABLE world_environment_variants ADD PRIMARY KEY (owner_user_id, org_id, name, environment);
+  ALTER TABLE world_environment_variants ADD FOREIGN KEY (owner_user_id, org_id, name) REFERENCES world_environment(owner_user_id, org_id, name) ON DELETE CASCADE;
+END IF; END $$;
+ALTER TABLE IF EXISTS world_environment_choices ADD COLUMN IF NOT EXISTS org_id UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000001';
+DO $$ BEGIN IF to_regclass('world_environment_choices') IS NOT NULL THEN
+  ALTER TABLE world_environment_choices DROP CONSTRAINT IF EXISTS world_environment_choices_pkey;
+  ALTER TABLE world_environment_choices ADD PRIMARY KEY (agent_id, org_id, name);
+  ALTER TABLE world_environment_choices ADD FOREIGN KEY (owner_user_id, org_id, name, environment) REFERENCES world_environment_variants(owner_user_id, org_id, name, environment) ON DELETE CASCADE;
+END IF; END $$;
 ";
 
 #[cfg(test)]

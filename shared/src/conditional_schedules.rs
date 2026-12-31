@@ -3336,7 +3336,7 @@ mod tests {
         .unwrap();
         let task_id: Uuid = sqlx::query_scalar(
             "INSERT INTO agent_tasks (user_id, title, description, status, assigned_agent_id, repo)
-             VALUES ($1, 'Wait in missing infra dir', 'check rollout', 'in_progress', $2, 'fal-ai/infra') RETURNING id",
+             VALUES ($1, 'Wait in missing infra dir', 'check rollout', 'in_progress', $2, 'acme/infra') RETURNING id",
         )
         .bind(user_id)
         .bind(agent_id)

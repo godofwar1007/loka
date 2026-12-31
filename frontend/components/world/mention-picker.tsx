@@ -1,12 +1,14 @@
 "use client";
 
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
 import { cn } from "@/lib/utils";
 import { scrollWithin } from "@/lib/scroll";
 import {
   findMentionMarks,
   mentionQuery,
+  type MentionMarkKind,
   type MentionTrigger,
 } from "@/lib/composer-markdown";
 import type { ChannelDetail, Person, WorldAgent } from "@/lib/world";
@@ -30,6 +32,14 @@ export interface MentionSets {
   people: Set<string>;
   broadcasts: Set<string>;
   channels: Set<string>;
+  labels?: Map<string, string>;
+}
+
+export interface MentionInsert {
+  trigger: MentionTrigger;
+  handle: string;
+  label: string;
+  kind: MentionMarkKind;
 }
 
 export interface MentionRange {
@@ -104,22 +114,37 @@ export function buildMentionCandidates({
   return list.filter((c) => c.handle);
 }
 
-const mentionTargets = new WeakMap<HTMLElement, (from: number, to: number, text: string) => void>();
+const mentionTargets = new WeakMap<HTMLElement, (from: number, to: number, item: MentionInsert) => void>();
 
 export function registerMentionTarget(
   el: HTMLElement,
-  replace: (from: number, to: number, text: string) => void,
+  replace: (from: number, to: number, item: MentionInsert) => void,
 ) {
   mentionTargets.set(el, replace);
 }
 
 const LIMIT = 8;
 
-const PICKER_MOTION = {
+const PICKER_MOTION_ABOVE = {
   initial: { opacity: 0, transform: "translateY(6px) scale(0.98)" },
   animate: { opacity: 1, transform: "translateY(0px) scale(1)", transition: { type: "spring", bounce: 0, visualDuration: 0.18, opacity: { duration: 0.12, ease: "linear" } } },
   exit: { opacity: 0, transform: "translateY(4px) scale(0.985)", transition: { duration: 0.12, ease: EASE_SMOOTH } },
 } as const;
+
+const PICKER_MOTION_BELOW = {
+  initial: { opacity: 0, transform: "translateY(-6px) scale(0.98)" },
+  animate: { opacity: 1, transform: "translateY(0px) scale(1)", transition: { type: "spring", bounce: 0, visualDuration: 0.18, opacity: { duration: 0.12, ease: "linear" } } },
+  exit: { opacity: 0, transform: "translateY(-4px) scale(0.985)", transition: { duration: 0.12, ease: EASE_SMOOTH } },
+} as const;
+
+interface PortalBox {
+  left: number;
+  width: number;
+  top?: number;
+  bottom?: number;
+  above: boolean;
+  maxH: number;
+}
 
 function grouped(list: MentionCandidate[]): MentionCandidate[] {
   const order: string[] = [];
@@ -152,11 +177,15 @@ export function useMentionPicker({
   onChange,
   inputRef,
   candidates,
+  portal = false,
+  anchorRef,
 }: {
   value: string;
   onChange: (value: string) => void;
   inputRef: RefObject<HTMLElement | null>;
   candidates: MentionCandidate[];
+  portal?: boolean;
+  anchorRef?: RefObject<HTMLElement | null>;
 }): MentionPickerHandle {
   const channelNames = useChannelNames();
   const channelCandidates = useMemo<MentionCandidate[]>(
@@ -166,12 +195,16 @@ export function useMentionPicker({
   const sets = useMemo<MentionSets>(() => {
     const people = new Set<string>();
     const broadcasts = new Set<string>();
+    const labels = new Map<string, string>();
     for (const c of candidates) {
       const h = c.handle.toLowerCase();
       if (c.key === "here" || c.key === "channel") broadcasts.add(h);
-      else people.add(h);
+      else {
+        people.add(h);
+        if (c.label) labels.set(h, c.label);
+      }
     }
-    return { people, broadcasts, channels: new Set(channelNames.keys()) };
+    return { people, broadcasts, channels: new Set(channelNames.keys()), labels };
   }, [candidates, channelNames]);
   const marks = useCallback(
     (text: string): [number, number][] => findMentionMarks(text, sets.people, sets.channels, sets.broadcasts).map((s) => [s.start, s.end]),
@@ -260,14 +293,21 @@ export function useMentionPicker({
   const pick = useCallback(
     (candidate: MentionCandidate) => {
       if (!active) return;
-      const inserted = `${active.trigger}${candidate.handle} `;
+      const kind: MentionMarkKind =
+        active.trigger === "#"
+          ? "channel"
+          : candidate.key === "here" || candidate.key === "channel"
+            ? "broadcast"
+            : "mention";
+      const label = kind === "mention" ? candidate.label : candidate.handle;
       const target = inputRef.current;
       const replace = target ? mentionTargets.get(target) : undefined;
       if (replace) {
-        replace(active.start, active.end, inserted);
+        replace(active.start, active.end, { trigger: active.trigger, handle: candidate.handle, label, kind });
         setEditorRange(null);
         return;
       }
+      const inserted = `${active.trigger}${candidate.handle} `;
       const before = value.slice(0, active.start);
       const after = value.slice(active.end).replace(/^\s*/, "");
       placeCaret.current = before.length + inserted.length;
@@ -314,12 +354,35 @@ export function useMentionPicker({
   const popoverRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const [listMaxH, setListMaxH] = useState<number | null>(null);
+  const [portalBox, setPortalBox] = useState<PortalBox | null>(null);
   useLayoutEffect(() => {
     if (!open) {
       setListMaxH(null);
+      setPortalBox(null);
       return;
     }
     const measure = () => {
+      if (portal) {
+        const anchor = anchorRef?.current ?? inputRef.current;
+        if (!anchor) return;
+        const rect = anchor.getBoundingClientRect();
+        const clip = anchor.closest<HTMLElement>("[data-companion-pane], .app-window, [role='dialog'], main");
+        const clipRect = clip?.getBoundingClientRect();
+        const clipTop = Math.max(8, clipRect ? clipRect.top + 8 : 8);
+        const clipBottom = Math.min(window.innerHeight - 8, clipRect ? clipRect.bottom - 8 : window.innerHeight - 8);
+        const spaceAbove = Math.floor(rect.top - clipTop - 12);
+        const spaceBelow = Math.floor(clipBottom - rect.bottom - 12);
+        const above = spaceAbove >= 220 || spaceAbove >= spaceBelow;
+        const maxH = Math.max(96, Math.min(352, above ? spaceAbove : spaceBelow));
+        const width = Math.max(224, Math.min(rect.width, window.innerWidth - 16));
+        const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+        setPortalBox(
+          above
+            ? { left, width, bottom: Math.max(8, window.innerHeight - rect.top + 8), above: true, maxH }
+            : { left, width, top: Math.max(8, rect.bottom + 8), above: false, maxH },
+        );
+        return;
+      }
       const pop = popoverRef.current;
       if (!pop) return;
       const anchor = pop.parentElement ?? pop;
@@ -331,7 +394,7 @@ export function useMentionPicker({
     };
     measure();
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
-    const anchor = popoverRef.current?.parentElement;
+    const anchor = portal ? (anchorRef?.current ?? inputRef.current) : popoverRef.current?.parentElement;
     if (ro && anchor) {
       ro.observe(anchor);
       const clip = anchor.closest<HTMLElement>("[data-companion-pane], .app-window, [role='dialog'], main");
@@ -339,13 +402,15 @@ export function useMentionPicker({
     }
     const vv = window.visualViewport;
     window.addEventListener("resize", measure);
+    if (portal) window.addEventListener("scroll", measure, true);
     vv?.addEventListener("resize", measure);
     return () => {
       ro?.disconnect();
       window.removeEventListener("resize", measure);
+      if (portal) window.removeEventListener("scroll", measure, true);
       vv?.removeEventListener("resize", measure);
     };
-  }, [open]);
+  }, [open, portal, anchorRef, inputRef]);
   useEffect(() => {
     if (!open) return;
     scrollWithin(listRef.current?.querySelector('[aria-selected="true"]'), { block: "nearest" });
@@ -354,21 +419,39 @@ export function useMentionPicker({
   const shownTrigger = useRef<MentionTrigger>("@");
   if (open && active) shownTrigger.current = active.trigger;
   const channelMode = shownTrigger.current === "#";
+  const maxHeight = portal ? portalBox?.maxH ?? null : listMaxH;
+  const openAbove = !portal || (portalBox?.above ?? true);
 
-  const popover = (
+  const popup = (
     <AnimatePresence>
-      {open && (
+      {open && (!portal || portalBox) && (
         <motion.div
           ref={popoverRef}
           key="mentions"
-          {...PICKER_MOTION}
-          className="absolute inset-x-0 bottom-full z-30 mb-2 origin-bottom overflow-hidden rounded-lg border border-w-line2 bg-w-paper text-w-text shadow-[0_1px_2px_rgb(var(--w-ink)/0.1),0_12px_32px_-10px_rgb(var(--w-ink)/0.4)]"
+          {...(openAbove ? PICKER_MOTION_ABOVE : PICKER_MOTION_BELOW)}
+          style={
+            portal && portalBox
+              ? {
+                  position: "fixed",
+                  left: portalBox.left,
+                  width: portalBox.width,
+                  top: portalBox.top,
+                  bottom: portalBox.bottom,
+                }
+              : undefined
+          }
+          className={cn(
+            portal
+              ? "@container/composer z-60 overflow-hidden rounded-lg border border-w-line2 bg-w-paper text-w-text shadow-[0_1px_2px_rgb(var(--w-ink)/0.1),0_12px_32px_-10px_rgb(var(--w-ink)/0.4)]"
+              : "absolute inset-x-0 bottom-full z-30 mb-2 overflow-hidden rounded-lg border border-w-line2 bg-w-paper text-w-text shadow-[0_1px_2px_rgb(var(--w-ink)/0.1),0_12px_32px_-10px_rgb(var(--w-ink)/0.4)]",
+            openAbove ? "origin-bottom" : "origin-top",
+          )}
         >
           <div
             ref={listRef}
             role="listbox"
             aria-label={channelMode ? "Link a channel" : "Mention someone"}
-            style={listMaxH !== null ? { maxHeight: `${listMaxH}px` } : undefined}
+            style={maxHeight !== null ? { maxHeight: `${maxHeight}px` } : undefined}
             className="relative max-h-[min(22rem,42dvh)] overflow-y-auto overscroll-contain p-1.5 scrollbar-thin"
           >
             <Glide target='[role="option"][aria-selected="true"]' className="rounded-lg bg-w-sand shadow-[inset_0_0_0_1px_rgb(var(--w-line2))]" />
@@ -388,10 +471,7 @@ export function useMentionPicker({
                   className="relative z-1 flex min-h-9 w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left outline-hidden @[22rem]/composer:h-10 @[22rem]/composer:gap-2.5 @[22rem]/composer:px-2.5 @[22rem]/composer:py-0 touch:min-h-11"
                 >
                   <span className="flex shrink-0">{c.icon}</span>
-                  <span className="flex min-w-0 flex-1 items-baseline gap-2">
-                    <span className="min-w-0 max-w-[70%] shrink-0 truncate text-w-sm font-semibold text-w-strong">{c.label}</span>
-                    {!channelMode && <span className="hidden min-w-0 flex-1 truncate text-w-xs text-w-muted @[16rem]/composer:inline">@{c.handle}</span>}
-                  </span>
+                  <span className="min-w-0 flex-1 truncate text-w-sm font-semibold text-w-strong">{c.label}</span>
                   {c.hint && (
                     <span className="hidden max-w-[45%] shrink-0 truncate text-w-2xs text-w-faint @[26rem]/composer:block">{c.hint}</span>
                   )}
@@ -403,6 +483,8 @@ export function useMentionPicker({
       )}
     </AnimatePresence>
   );
+
+  const popover = portal && typeof document !== "undefined" ? createPortal(popup, document.body) : popup;
 
   return { popover, onKey, marks, sets, onQuery: setEditorRange, open };
 }

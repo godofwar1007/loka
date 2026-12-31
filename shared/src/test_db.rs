@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +14,11 @@ static MIGRATOR: Migrator = sqlx::migrate!("../migrations");
 static MIGRATED_URL: OnceCell<String> = OnceCell::const_new();
 static TEMPLATE_READY: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    static OWN: RefCell<Option<TestDb>> = const { RefCell::new(None) };
+}
+
+const ISOLATED_PREFIX: &str = "loka_iso_";
 const MIGRATE_LOCK: i64 = 0x6c6f_6b61_7464_6231;
 const TEMPLATE_LOCK: i64 = 0x6c6f_6b61_7464_6232;
 
@@ -129,10 +135,30 @@ async fn migrate_url(raw_url: &str) -> Result<()> {
     result
 }
 
+fn names_a_test(thread: Option<&str>) -> bool {
+    thread.is_some_and(|name| name.contains("::"))
+}
+
 pub async fn url() -> Result<Option<String>> {
     let Some(raw) = resolve_url() else {
         return Ok(None);
     };
+    if database_name(&raw)?.starts_with(ISOLATED_PREFIX) {
+        return Ok(Some(raw));
+    }
+    if names_a_test(std::thread::current().name()) {
+        if let Some(own) = OWN.with_borrow(|own| own.as_ref().map(|db| db.url.clone())) {
+            return Ok(Some(own));
+        }
+        return match clone_template(&raw).await {
+            Ok(db) => {
+                let url = db.url.clone();
+                OWN.with_borrow_mut(|own| *own = Some(db));
+                Ok(Some(url))
+            }
+            Err(err) => fail_or_err(err, "TEST_DATABASE_URL failed to provision a database for this test"),
+        };
+    }
     let migrated = MIGRATED_URL
         .get_or_try_init(|| async {
             migrate_url(&raw).await?;
@@ -197,12 +223,32 @@ async fn drop_database(admin_url: &str, db_name: &str) -> Result<()> {
     Ok(())
 }
 
-pub struct IsolatedDb {
-    pool: PgPool,
+struct TestDb {
     url: String,
     admin_url: String,
-    db_name: String,
+    name: String,
     cleaned: AtomicBool,
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        if self.cleaned.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let admin_url = self.admin_url.clone();
+        let name = self.name.clone();
+        let _ = std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                let _ = rt.block_on(drop_database(&admin_url, &name));
+            }
+        })
+        .join();
+    }
+}
+
+pub struct IsolatedDb {
+    pool: PgPool,
+    db: TestDb,
 }
 
 impl IsolatedDb {
@@ -211,13 +257,13 @@ impl IsolatedDb {
     }
 
     pub fn url(&self) -> &str {
-        &self.url
+        &self.db.url
     }
 
     pub async fn cleanup(self) -> Result<()> {
-        self.cleaned.store(true, Ordering::SeqCst);
+        self.db.cleaned.store(true, Ordering::SeqCst);
         self.pool.close().await;
-        drop_database(&self.admin_url, &self.db_name).await
+        drop_database(&self.db.admin_url, &self.db.name).await
     }
 }
 
@@ -229,28 +275,12 @@ impl Deref for IsolatedDb {
     }
 }
 
-impl Drop for IsolatedDb {
-    fn drop(&mut self) {
-        if self.cleaned.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let admin_url = self.admin_url.clone();
-        let db_name = self.db_name.clone();
-        let _ = std::thread::spawn(move || {
-            if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                let _ = rt.block_on(drop_database(&admin_url, &db_name));
-            }
-        })
-        .join();
-    }
-}
-
-async fn create_isolated_db(raw: &str, max_connections: u32) -> Result<IsolatedDb> {
+async fn clone_template(raw: &str) -> Result<TestDb> {
     let base_db = database_name(raw)?;
     let template_db = template_db_name(&base_db);
     let admin_url = with_database(raw, "postgres")?;
     let template_url = with_database(raw, &template_db)?;
-    let isolated_name = format!("loka_iso_{}", Uuid::new_v4().simple());
+    let isolated_name = format!("{ISOLATED_PREFIX}{}", Uuid::new_v4().simple());
     let isolated_url = with_database(raw, &isolated_name)?;
 
     let admin_opts = PgConnectOptions::from_str(&admin_url)?;
@@ -306,26 +336,22 @@ async fn create_isolated_db(raw: &str, max_connections: u32) -> Result<IsolatedD
     let _ = admin.close().await;
     create_res?;
 
-    let pool = match PgPoolOptions::new()
-        .max_connections(max_connections.max(1))
-        .connect(&isolated_url)
-        .await
-        .context("failed to connect to isolated test database")
-    {
-        Ok(pool) => pool,
-        Err(err) => {
-            let _ = drop_database(&admin_url, &isolated_name).await;
-            return Err(err);
-        }
-    };
-
-    Ok(IsolatedDb {
-        pool,
+    Ok(TestDb {
         url: isolated_url,
         admin_url,
-        db_name: isolated_name,
+        name: isolated_name,
         cleaned: AtomicBool::new(false),
     })
+}
+
+async fn create_isolated_db(raw: &str, max_connections: u32) -> Result<IsolatedDb> {
+    let db = clone_template(raw).await?;
+    let pool = PgPoolOptions::new()
+        .max_connections(max_connections.max(1))
+        .connect(&db.url)
+        .await
+        .context("failed to connect to isolated test database")?;
+    Ok(IsolatedDb { pool, db })
 }
 
 pub async fn connect_isolated_db_with_max(max_connections: u32) -> Result<Option<IsolatedDb>> {
@@ -395,8 +421,8 @@ mod tests {
             .fetch_one(db.pool())
             .await?;
         assert_eq!(count, 0);
-        let db_name = db.db_name.clone();
-        let admin_url = db.admin_url.clone();
+        let db_name = db.db.name.clone();
+        let admin_url = db.db.admin_url.clone();
         drop(db);
         let opts = PgConnectOptions::from_str(&admin_url)?;
         let mut conn = PgConnection::connect_with(&opts).await?;
@@ -407,5 +433,28 @@ mod tests {
         let _ = conn.close().await;
         assert!(!still_exists);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_test_keeps_one_database_that_no_other_test_shares() -> Result<()> {
+        let Some(first) = url().await? else {
+            return Ok(());
+        };
+        assert_eq!(url().await?.as_deref(), Some(first.as_str()));
+        let other = std::thread::Builder::new()
+            .name("another::test".into())
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(url()))?
+            .join()
+            .unwrap()?;
+        assert_ne!(other.as_deref(), Some(first.as_str()));
+        Ok(())
+    }
+
+    #[test]
+    fn only_test_threads_get_their_own_database() {
+        assert!(names_a_test(Some("runners::tests::a_lease_expires")));
+        assert!(!names_a_test(Some("main")));
+        assert!(!names_a_test(Some("tokio-runtime-worker")));
+        assert!(!names_a_test(None));
     }
 }

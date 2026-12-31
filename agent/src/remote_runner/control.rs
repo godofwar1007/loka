@@ -300,7 +300,7 @@ mod tests {
 
     #[tokio::test]
     async fn control_socket_reports_status_active_leases_and_drain_transition() {
-        let dir = std::env::temp_dir().join(format!("loka-ctrl-{}", Uuid::new_v4().simple()));
+        let dir = std::path::Path::new(crate::cli::SHORT_TEMP_ROOT).join(format!("loka-ctrl-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let running = Arc::new(Mutex::new(BTreeMap::new()));
         let outbox = Outbox::open(&dir, Arc::new(NoopDeliver)).unwrap();

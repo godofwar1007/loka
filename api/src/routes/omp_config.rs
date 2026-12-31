@@ -71,8 +71,9 @@ async fn describe(state: &AppState, user: Uuid, agent_id: Uuid) -> Result<OmpCon
         .and_then(|text| omp_config::secret_names(text).ok())
         .unwrap_or_default();
     let owner = agent.owner_user_id;
+    let org = agent.org_id.unwrap_or(loka_shared::orgs::DEFAULT_ORG);
     let entries = match owner {
-        Some(owner) if !names.is_empty() => state.world.list_environment(owner).await.map_err(internal)?,
+        Some(owner) if !names.is_empty() => state.world.list_environment(owner, org).await.map_err(internal)?,
         _ => Vec::new(),
     };
     let secrets = names
@@ -152,7 +153,8 @@ pub async fn equip(
     if wanted.is_empty() || wanted.len() > 64 || !wanted.iter().all(|name| environment::valid_name(name)) {
         return Err(fail(StatusCode::BAD_REQUEST, "Give the key names to equip."));
     }
-    let entries = state.world.list_environment(user.0).await.map_err(internal)?;
+    let org = agent.org_id.unwrap_or(loka_shared::orgs::DEFAULT_ORG);
+    let entries = state.world.list_environment(user.0, org).await.map_err(internal)?;
     for name in &wanted {
         let entry = entries
             .iter()
@@ -163,7 +165,7 @@ pub async fn equip(
         }
         let mut agent_ids = entry.agent_ids.clone();
         agent_ids.push(id);
-        match state.world.set_environment_agents(user.0, name, &agent_ids).await {
+        match state.world.set_environment_agents(user.0, org, name, &agent_ids).await {
             Ok(true) => {}
             Ok(false) => return Err(fail(StatusCode::NOT_FOUND, &format!("{name} is not in your environment yet."))),
             Err(e) if e.is::<InvalidEnvironmentGrant>() => return Err(fail(StatusCode::BAD_REQUEST, "Only your own agents can hold your keys.")),

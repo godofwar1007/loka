@@ -17,8 +17,8 @@ import StarterKit from "@tiptap/starter-kit";
 import Text from "@tiptap/extension-text";
 import Placeholder from "@tiptap/extension-placeholder";
 import CodeBlock from "@tiptap/extension-code-block";
-import { textblockTypeInputRule, InputRule } from "@tiptap/core";
-import { Plugin, PluginKey } from "@tiptap/pm/state";
+import { textblockTypeInputRule, InputRule, Node } from "@tiptap/core";
+import { Plugin, PluginKey, type EditorState, type Transaction } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import type { Node as PmNode, Slice } from "@tiptap/pm/model";
 import { Markdown } from "tiptap-markdown";
@@ -29,10 +29,13 @@ import {
   closingCodeFence,
   codeFenceCommand,
   findMentionMarks,
+  mentionChipLabel,
+  mentionCompleted,
   mentionQuery,
   mentionTriggerAction,
   normalizeComposerMarkdown,
   serializePlainText,
+  type MentionMarkKind,
 } from "@/lib/composer-markdown";
 import { MENU } from "./controls";
 import { isMac } from "./keycap";
@@ -40,6 +43,7 @@ import { useChannelNames } from "./embeds";
 import { registerMentionTarget, type MentionRange, type MentionSets } from "./mention-picker";
 
 const MENTION_KEY = new PluginKey("composerMentions");
+const MENTION_HYDRATE = "composerMentionHydrate";
 const PROVISIONAL_KEY = new PluginKey("composerProvisional");
 
 const ComposerText = Text.extend({
@@ -54,6 +58,119 @@ const ComposerText = Text.extend({
     };
   },
 });
+
+const ComposerMention = Node.create({
+  name: "composerMention",
+  group: "inline",
+  inline: true,
+  atom: true,
+  selectable: false,
+  addAttributes() {
+    return {
+      handle: { default: "" },
+      label: { default: "" },
+      kind: { default: "mention" },
+    };
+  },
+  parseHTML() {
+    return [
+      {
+        tag: "span[data-composer-mention]",
+        getAttrs: (el) => {
+          const dom = el as HTMLElement;
+          return {
+            handle: dom.getAttribute("data-handle") ?? "",
+            label: dom.getAttribute("data-label") ?? "",
+            kind: dom.getAttribute("data-kind") ?? "mention",
+          };
+        },
+      },
+    ];
+  },
+  renderHTML({ node }) {
+    const kind = (node.attrs.kind as MentionMarkKind) || "mention";
+    const handle = (node.attrs.handle as string) || "";
+    const label = (node.attrs.label as string) || handle;
+    const trigger = kind === "channel" ? "#" : "@";
+    const cls =
+      kind === "broadcast"
+        ? "composer-broadcast"
+        : kind === "channel"
+          ? "composer-channel"
+          : "composer-mention";
+    return [
+      "span",
+      {
+        "data-composer-mention": "",
+        "data-handle": handle,
+        "data-label": label,
+        "data-kind": kind,
+        class: cls,
+      },
+      `${trigger}${label}`,
+    ];
+  },
+  renderText({ node }) {
+    const trigger = node.attrs.kind === "channel" ? "#" : "@";
+    return `${trigger}${node.attrs.handle}`;
+  },
+  addStorage() {
+    return {
+      markdown: {
+        serialize(state: { write: (s: string) => void }, node: PmNode) {
+          const trigger = node.attrs.kind === "channel" ? "#" : "@";
+          state.write(`${trigger}${node.attrs.handle}`);
+        },
+        parse: {},
+      },
+    };
+  },
+});
+
+function promoteMentions(state: EditorState, sets: MentionSets, hydrate: boolean): Transaction | null {
+  const mentionType = state.schema.nodes.composerMention;
+  if (!mentionType) return null;
+  const cursor = !hydrate && state.selection.empty ? state.selection.from : null;
+  const replacements: { from: number; to: number; node: PmNode }[] = [];
+  const labelUpdates: { pos: number; label: string }[] = [];
+  state.doc.descendants((node, pos) => {
+    if (node.type.spec.code) return false;
+    if (node.type === mentionType) {
+      const kind = (node.attrs.kind as MentionMarkKind) || "mention";
+      const handle = (node.attrs.handle as string) || "";
+      const nextLabel = mentionChipLabel(handle, kind, sets.labels);
+      if (nextLabel && nextLabel !== node.attrs.label) {
+        labelUpdates.push({ pos, label: nextLabel });
+      }
+      return;
+    }
+    if (!node.isText || !node.text) return;
+    if (node.marks.some((m) => m.type.name === "code" || m.type.name === "link")) return;
+    for (const span of findMentionMarks(node.text, sets.people, sets.channels, sets.broadcasts)) {
+      const absFrom = pos + span.start;
+      const absTo = pos + span.end;
+      if (!mentionCompleted(absFrom, absTo, cursor, hydrate)) continue;
+      const handle = node.text.slice(span.start + 1, span.end);
+      const label = mentionChipLabel(handle, span.kind, sets.labels);
+      replacements.push({
+        from: absFrom,
+        to: absTo,
+        node: mentionType.create({ handle, label, kind: span.kind }, null, node.marks),
+      });
+    }
+  });
+  if (!replacements.length && !labelUpdates.length) return null;
+  const tr = state.tr;
+  for (const update of labelUpdates) {
+    tr.setNodeAttribute(update.pos, "label", update.label);
+  }
+  for (let i = replacements.length - 1; i >= 0; i--) {
+    const rep = replacements[i];
+    tr.replaceWith(rep.from, rep.to, rep.node);
+  }
+  if (hydrate) tr.setMeta("addToHistory", false);
+  return tr;
+}
 
 const ComposerCodeBlock = CodeBlock.extend({
   addInputRules() {
@@ -153,6 +270,12 @@ function createExtensions(
               return this.getState(state);
             },
           },
+          appendTransaction(transactions, _oldState, newState) {
+            const changed = transactions.some((tr) => tr.docChanged || tr.selectionSet || Boolean(tr.getMeta(MENTION_KEY)));
+            if (!changed) return null;
+            const hydrate = transactions.some((tr) => Boolean(tr.getMeta(MENTION_HYDRATE)));
+            return promoteMentions(newState, setsRef.current, hydrate);
+          },
         }),
         new Plugin({
           key: PROVISIONAL_KEY,
@@ -173,6 +296,12 @@ function createExtensions(
             decorations(state) {
               return this.getState(state);
             },
+          },
+          appendTransaction(transactions, _oldState, newState) {
+            const changed = transactions.some((tr) => tr.docChanged || tr.selectionSet || Boolean(tr.getMeta(MENTION_KEY)));
+            if (!changed) return null;
+            const hydrate = transactions.some((tr) => Boolean(tr.getMeta(MENTION_HYDRATE)));
+            return promoteMentions(newState, setsRef.current, hydrate);
           },
         }),
       ];
@@ -198,6 +327,7 @@ function createExtensions(
       },
     }),
     ComposerText,
+    ComposerMention,
     BoldItalic,
     ComposerCodeBlock.configure({
       enableTabIndentation: true,
@@ -261,8 +391,8 @@ function syntheticKeyEvent(event: KeyboardEvent): ReactKeyboardEvent<HTMLElement
 }
 
 const COMPOSER_STYLES = cn(
-  "max-h-[min(9.5rem,28dvh)] w-full overflow-y-auto rounded-lg bg-transparent font-sans text-w-sm font-normal leading-snug tracking-[-0.01em] text-w-text outline-hidden @[22rem]/composer:text-w-md [@media(max-height:540px)]:max-h-[min(6rem,26dvh)] scroll-pb-3 scrollbar-thin [scrollbar-color:rgb(var(--w-line2))_transparent]",
-  "[&_.ProseMirror]:min-h-8.25 [&_.ProseMirror]:min-w-0 [&_.ProseMirror]:px-2.5 [&_.ProseMirror]:pb-1 [&_.ProseMirror]:pt-1.75 [&_.ProseMirror]:outline-hidden [&_.ProseMirror]:wrap-anywhere! [&_.ProseMirror]:transition-[padding] [&_.ProseMirror]:duration-150 [&_.ProseMirror]:ease-w-out motion-reduce:[&_.ProseMirror]:transition-none @[22rem]/composer:[&_.ProseMirror]:px-3",
+  "max-h-[min(9.5rem,28dvh)] w-full overflow-y-auto rounded-lg bg-transparent font-sans text-w-md font-normal leading-snug tracking-[-0.01em] text-w-text outline-hidden [@media(max-height:540px)]:max-h-[min(6rem,26dvh)] scroll-pb-3 scrollbar-thin [scrollbar-color:rgb(var(--w-line2))_transparent]",
+  "[&_.ProseMirror]:min-h-8.25 [&_.ProseMirror]:min-w-0 [&_.ProseMirror]:px-3 [&_.ProseMirror]:pb-1 [&_.ProseMirror]:pt-1.75 [&_.ProseMirror]:outline-hidden [&_.ProseMirror]:wrap-anywhere! [&_.ProseMirror]:transition-[padding] [&_.ProseMirror]:duration-150 [&_.ProseMirror]:ease-w-out motion-reduce:[&_.ProseMirror]:transition-none",
   "[&_.ProseMirror>*:first-child]:mt-0 [&_.ProseMirror>*:last-child]:mb-0",
   "[&_p]:my-1",
   "[&_h1]:my-1 [&_h1]:origin-left [&_h1]:animate-w-md-heading [&_h1]:text-w-lg [&_h1]:font-semibold [&_h1]:leading-tight [&_h1]:tracking-[-0.01em] [&_h1]:text-w-strong",
@@ -410,7 +540,7 @@ export const ComposerEditor = forwardRef<
           setLinking((editorRef.current?.getAttributes("link").href as string | undefined) ?? "");
           return true;
         }
-        if (event.key === "Escape" && escapeRef.current) {
+        if (event.key === "Escape" && !event.isComposing && escapeRef.current) {
           takeEscape(event);
           event.preventDefault();
           event.stopPropagation();
@@ -480,8 +610,10 @@ export const ComposerEditor = forwardRef<
     },
     onUpdate: ({ editor: ed }) => {
       const md = markdownOf(ed);
-      lastRef.current = md;
-      changeRef.current(md);
+      if (md !== lastRef.current) {
+        lastRef.current = md;
+        changeRef.current(md);
+      }
       queryRef.current?.(currentMentionRange(ed));
     },
     onSelectionUpdate: ({ editor: ed }) => {
@@ -495,6 +627,7 @@ export const ComposerEditor = forwardRef<
       window.setTimeout(() => {
         queryRef.current?.(null);
         if (ed.isDestroyed || ed.view.hasFocus()) return;
+        ed.view.dispatch(ed.state.tr.setMeta(MENTION_KEY, true).setMeta(MENTION_HYDRATE, true));
         const sel = window.getSelection();
         if (sel && sel.anchorNode && ed.view.dom.contains(sel.anchorNode)) {
           sel.removeAllRanges();
@@ -510,19 +643,33 @@ export const ComposerEditor = forwardRef<
     if (!editor || editor.isDestroyed) return;
     const dom = editor.view.dom;
     if (inputRef) inputRef.current = dom;
-    registerMentionTarget(dom, (from, to, text) => {
+    registerMentionTarget(dom, (from, to, item) => {
       const ed = editorRef.current;
       if (!ed || ed.isDestroyed) return;
       const docSize = ed.state.doc.content.size;
       const clampedTo = Math.min(to, docSize);
       const after = ed.state.doc.textBetween(clampedTo, Math.min(clampedTo + 1, docSize), undefined, "\ufffc");
       const replaceTo = after === " " ? clampedTo + 1 : clampedTo;
-      ed.chain().focus().insertContentAt({ from, to: replaceTo }, text).run();
+      ed.chain()
+        .focus()
+        .insertContentAt({ from, to: replaceTo }, [
+          {
+            type: "composerMention",
+            attrs: { handle: item.handle, label: item.label, kind: item.kind },
+          },
+          { type: "text", text: " " },
+        ])
+        .run();
     });
     return () => {
       if (inputRef && inputRef.current === dom) inputRef.current = null;
     };
   }, [editor, inputRef]);
+
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    editor.view.dispatch(editor.state.tr.setMeta(MENTION_KEY, true).setMeta(MENTION_HYDRATE, true));
+  }, [editor]);
 
   useEffect(() => {
     if (!editor || editor.isDestroyed) return;
@@ -545,6 +692,7 @@ export const ComposerEditor = forwardRef<
     lastRef.current = value;
     dictationRef.current = null;
     editor.commands.setContent(value, { emitUpdate: false });
+    editor.view.dispatch(editor.state.tr.setMeta(MENTION_KEY, true).setMeta(MENTION_HYDRATE, true));
     if (value && editor.view.hasFocus()) {
       editor.commands.setTextSelection(editor.state.doc.content.size);
     }

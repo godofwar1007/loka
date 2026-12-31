@@ -6,6 +6,7 @@ import { collectRunEventPages } from "./run-event-pages";
 import { runCommandPayload, type RunShell } from "./run-device";
 import { rememberAvatars } from "./avatars";
 import { formatDateTime } from "./date-format";
+import { postT3Pair, postT3Repair, postT3Retry, type T3PairBody, type T3RepairBody } from "./t3-devices";
 import type {
   ScheduleCheckConfig,
   ScheduleCompareOp,
@@ -341,6 +342,8 @@ export interface CreateWorldAgent {
   tags?: string[];
   expertise?: string;
   reasoning_effort?: string | null;
+  powers?: string[];
+  revoked_powers?: string[];
 }
 
 
@@ -400,6 +403,7 @@ export interface RuleOfferMeta {
   target: "agent" | "all" | "org";
   agent_id: string;
   agent_name: string;
+  domain?: string | null;
   reason?: string | null;
 }
 
@@ -409,6 +413,7 @@ export interface RuleOfferAnswer {
   body?: string | null;
   scope?: string | null;
   target?: string | null;
+  domain?: string | null;
 }
 
 export interface OutcomeOfferMeta {
@@ -424,6 +429,38 @@ export interface OutcomeOfferAnswer {
   key: string;
 }
 
+export interface QuestCardHistoryEntry {
+  at?: string | null;
+  status?: string | null;
+  summary?: string | null;
+  verdict?: string | null;
+  pr_url?: string | null;
+  error?: string | null;
+}
+
+export type CardStatus = "waiting" | "running" | "failed" | "settled" | "dismissed";
+export type CardStepStatus = "pending" | "running" | "done" | "failed";
+export type CardRisk = "low" | "high";
+
+export interface CardStep {
+  id: string;
+  label: string;
+  service?: string | null;
+  detail?: string | null;
+  status: CardStepStatus;
+  error?: string | null;
+}
+
+export interface CardState {
+  status: CardStatus;
+  steps?: CardStep[];
+  approved_at?: string | null;
+  approved_choice?: string | null;
+  policy_note?: string | null;
+  risk: CardRisk;
+  decline_choice?: string | null;
+}
+
 export interface MessageMeta {
   quote?: { text: string; label?: string; source?: string };
   kind?: "ask" | "quest" | "voice" | "shell" | "reset" | "equip" | "ui" | "rule_offer" | "outcome_offer";
@@ -431,6 +468,9 @@ export interface MessageMeta {
   keys?: string[];
   voice_request?: boolean;
   partial?: boolean;
+  stopped?: boolean;
+  stopped_by?: string;
+  system?: boolean;
   spoken?: boolean;
   choices?: string[];
   clarify_request?: boolean | { request?: string; message_id?: string | number | null; task_id?: string | null };
@@ -452,6 +492,7 @@ export interface MessageMeta {
   session_id?: string;
   watching?: boolean;
   merged?: boolean;
+  history?: QuestCardHistoryEntry[];
   answers?: string;
   answers_question?: string;
   refs?: string[];
@@ -478,14 +519,88 @@ export interface MessageMeta {
   memory?: { line: string };
   memory_answered?: "kept" | "skipped";
   failed?: boolean;
+  failure?: string | null;
+  resets_at?: string | null;
   browser_help?: { task_id: string; session_id: string; site: string; url: string; title?: string };
   host_access?: { task_id: string; session_id: string; command: string; similar?: string | null; repo?: string | null; scopes?: string[] };
+  t3_runtime_request?: {
+    request_id: string;
+    kind: string;
+    device_id: string;
+    thread_id: string;
+    turn_id?: string | null;
+    item_id?: string | null;
+    command?: string | null;
+    cwd?: string | null;
+    path?: string | null;
+    allow_reply?: boolean;
+    question_ids?: string[];
+    resolved?: boolean;
+  };
+  card_state?: CardState | null;
+  reply_context?: string | null;
+  ask_prompt?: string | null;
+  draft_title?: string | null;
+  superseded_at?: string | null;
+  revision?: number | null;
+  apps?: { task_id: string; session_id: string } | null;
+  plan?: { task_id: string; session_id: string } | null;
+  quest_cap?: {
+    task_id: string;
+    kind?: string | null;
+    pace?: string | null;
+    next_step?: string | null;
+    wakes_used?: number | null;
+    max_wakes?: number | null;
+    spend_usd?: number | null;
+    max_spend_usd?: number | null;
+  } | null;
   rule_offer?: RuleOfferMeta;
   rule_offer_answered?: RuleOfferAnswer;
   outcome_offer?: OutcomeOfferMeta;
   outcome_offer_answered?: OutcomeOfferAnswer;
 }
+export interface T3ProjectItem {
+  id: string;
+  name: string;
+  cwd?: string | null;
+  branch?: string | null;
+  repo?: string | null;
+}
 
+export interface T3ProjectsListResult {
+  projects: T3ProjectItem[];
+}
+
+export interface T3ProjectEntry {
+  name: string;
+  path: string;
+  kind: string;
+  size?: number | null;
+}
+
+export interface T3ProjectsListEntriesResult {
+  project_id?: string | null;
+  cwd?: string | null;
+  path: string;
+  entries: T3ProjectEntry[];
+  truncated?: boolean;
+}
+
+export interface T3DiffFileSummary {
+  path: string;
+  status: string;
+  additions?: number;
+  deletions?: number;
+}
+
+export interface T3ThreadDiffResult {
+  thread_id: string;
+  turn_id?: string | null;
+  diff: string;
+  files: T3DiffFileSummary[];
+  truncated?: boolean;
+}
 
 export interface QuickChat {
   id: string;
@@ -1216,7 +1331,7 @@ export interface SearchResults {
   places?: { id: string; kind: "building" | "npc" | "challenge" | "adventure"; name: string; region_id: string | null; region_name: string | null; data: Record<string, unknown> }[];
   rules?: { id: string; scope: string; excerpt: string; enabled: boolean; global: boolean }[];
   kit?: { id: string; kind: "skill" | "mcp"; name: string; description: string; agent_id: string }[];
-  devices?: { id: string; name: string; platform: string; status: string }[];
+  devices?: { id: string; name: string; platform: string; status: string; bridge_name?: string | null; remote_url?: string | null }[];
   people?: { id: string; name: string | null; email: string; role: string }[];
   shared_kits?: { id: string; token: string; kind: "agent" | "team"; title: string; summary: string; version: number; install_count: number; revoked_at: string | null }[];
   connections?: { id: string; provider: string; name: string; account: string | null; state: string }[];
@@ -1302,8 +1417,8 @@ export interface LinearWebhookResult {
 }
 
 export const worldApi = {
-  search: (q: string, signal?: AbortSignal, options: { skipAgents?: boolean } = {}) => {
-    const query = new URLSearchParams({ q, limit: "8" });
+  search: (q: string, signal?: AbortSignal, options: { skipAgents?: boolean; limit?: number } = {}) => {
+    const query = new URLSearchParams({ q, limit: String(options.limit ?? 8) });
     if (options.skipAgents) query.set("skip_agents", "true");
     return fetch(`/api/world/search?${query}`, { cache: "no-store", signal }).then((r) => json<SearchResults>(r));
   },
@@ -1322,6 +1437,57 @@ export const worldApi = {
       throw new WorldApiError(res.status, body?.message ?? res.statusText, body?.error);
     }
     return res.json() as Promise<RunnerView>;
+  },
+  t3ProjectsList: async (deviceId: string) => {
+    const res = await fetch(`/api/world/runners/${deviceId}/t3/projects`, { cache: "no-store" });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
+      throw new WorldApiError(res.status, body?.message ?? body?.error ?? res.statusText, body?.error);
+    }
+    return res.json() as Promise<T3ProjectsListResult>;
+  },
+  t3ProjectsListEntries: async (deviceId: string, projectId: string, path?: string) => {
+    const query = new URLSearchParams({ project_id: projectId });
+    if (path) query.set("path", path);
+    const res = await fetch(`/api/world/runners/${deviceId}/t3/projects/entries?${query.toString()}`, { cache: "no-store" });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
+      throw new WorldApiError(res.status, body?.message ?? body?.error ?? res.statusText, body?.error);
+    }
+    return res.json() as Promise<T3ProjectsListEntriesResult>;
+  },
+  t3ThreadDiff: async (deviceId: string, threadId: string, turnId?: string | null, signal?: AbortSignal) => {
+    const query = turnId ? `?turn_id=${encodeURIComponent(turnId)}` : "";
+    const res = await fetch(`/api/world/runners/${deviceId}/t3/threads/${encodeURIComponent(threadId)}/diff${query}`, { cache: "no-store", signal });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
+      throw new WorldApiError(res.status, body?.message ?? body?.error ?? res.statusText, body?.error);
+    }
+    return res.json() as Promise<T3ThreadDiffResult>;
+  },
+  t3SessionDiff: async (sessionId: string, turnId?: string | null, signal?: AbortSignal) => {
+    const query = turnId ? `?turn_id=${encodeURIComponent(turnId)}` : "";
+    const res = await fetch(`/api/world/sessions/${sessionId}/t3/diff${query}`, { cache: "no-store", signal });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
+      throw new WorldApiError(res.status, body?.message ?? body?.error ?? res.statusText, body?.error);
+    }
+    return res.json() as Promise<T3ThreadDiffResult>;
+  },
+  t3RespondRuntimeRequest: async (
+    deviceId: string,
+    body: { request_id: string; kind?: string; thread_id?: string; decision?: string; response?: string; answers?: Record<string, unknown> },
+  ) => {
+    const res = await fetch(`/api/world/runners/${deviceId}/t3/runtime-requests/respond`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const data = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
+      throw new WorldApiError(res.status, data?.message ?? data?.error ?? res.statusText, data?.error);
+    }
+    return res.json() as Promise<{ ok: boolean; already_resolved?: boolean }>;
   },
   openTerminal: async (runnerId: string, cols: number, rows: number) => {
     const res = await fetch("/api/world/terminal/sessions", {
@@ -1353,6 +1519,36 @@ export const worldApi = {
       throw new WorldApiError(res.status, body?.message ?? res.statusText, body?.error);
     }
     return res.json() as Promise<TerminalOpened>;
+  },
+  createRunner: (name: string, platform: string) =>
+    fetch("/api/world/runners", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name, platform }),
+    }).then((r) => json<RunnerRegistration>(r)),
+  t3Pair: async (body: T3PairBody) => {
+    const res = await postT3Pair(body);
+    if (!res.ok) throw new WorldApiError(res.status, res.message, res.code);
+    return res.data;
+  },
+  t3Repair: async (id: string, body: T3RepairBody) => {
+    const res = await postT3Repair(id, body);
+    if (!res.ok) throw new WorldApiError(res.status, res.message, res.code);
+    return res.data;
+  },
+  t3Retry: async (id: string) => {
+    const res = await postT3Retry(id);
+    if (!res.ok) throw new WorldApiError(res.status, res.message, res.code);
+    return res.data;
+  },
+  revokeRunner: async (id: string) => {
+    const res = await fetch(`/api/world/runners/${id}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
+      throw new WorldApiError(res.status, err?.message ?? res.statusText, err?.error);
+    }
   },
   agentRunner: (id: string) =>
     fetch(`/api/world/agents/${id}/runner`, { cache: "no-store" }).then((r) => json<{ runner: RunnerView | null }>(r)),
@@ -1553,7 +1749,7 @@ export const worldApi = {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ question, ...choice, spoken }),
     }).then((r) => json<{ session_id: string }>(r)),
-  startDirect: async (id: string, body: { folder_id: string; folder_name?: string; text?: string; cli?: string; model?: string }) => {
+  startDirect: async (id: string, body: { folder_id?: string; folder_name?: string; runner_id?: string; project_id?: string; remote_path?: string; text?: string; cli?: string; model?: string }) => {
     const res = await fetch(`/api/world/agents/${id}/direct`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -1823,6 +2019,18 @@ export const worldApi = {
       body: JSON.stringify({ mode }),
     });
     if (!res.ok) throw new Error(res.status === 409 ? "That run already finished." : "Could not stop it. Try again.");
+  },
+  stopReply: async (agentId: string, target: { run_id?: string; session_id?: string } = {}) => {
+    const res = await fetch(`/api/world/agents/${agentId}/stop`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(target),
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(body?.error ?? "Could not stop the reply. Try again.");
+    }
+    return res.json() as Promise<{ stopped: boolean; message?: AgentMessage | null }>;
   },
   withdrawRun: async (id: string) => {
     const res = await fetch(`/api/world/runs/${id}/stop`, {
@@ -2229,6 +2437,7 @@ export const worldApi = {
     verify_command?: string | null;
   }) => {
     const persistent = Boolean(body.assigned_agent_id && body.persistent);
+    const verifyCommand = body.assigned_agent_id ? body.verify_command?.trim() || undefined : undefined;
     return fetch("/api/tasks", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -2240,11 +2449,11 @@ export const worldApi = {
         assigned_agent_id: body.assigned_agent_id ?? null,
         assignee_user_id: body.assigned_agent_id ? null : (body.assignee_user_id ?? null),
         handoff_note: body.handoff_note?.trim() || undefined,
+        ...(verifyCommand ? { verify_command: verifyCommand } : {}),
         ...(persistent
           ? {
               persistent: true,
               deadline_minutes: body.deadline_minutes ?? 360,
-              verify_command: body.verify_command?.trim() || undefined,
             }
           : {}),
       }),

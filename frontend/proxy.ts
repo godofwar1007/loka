@@ -5,7 +5,7 @@ const API_ORIGINS = apiOrigins(process.env);
 const DEV = process.env.NODE_ENV !== "production";
 
 export default function proxy(req: NextRequest): Response {
-  if (req.nextUrl.pathname === "/") return NextResponse.redirect(new URL("/world", req.nextUrl));
+  if (req.nextUrl.pathname === "/") return NextResponse.redirect(new URL("/app", req.nextUrl));
   const nonce = newNonce();
   const policy = contentSecurityPolicy(nonce, { dev: DEV, api: API_ORIGINS });
   const headers = new Headers(req.headers);
