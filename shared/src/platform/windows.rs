@@ -1106,7 +1106,6 @@ fn wait_for_ready_line(stdout: std::process::ChildStdout, timeout: Duration, can
 
 struct RunningGitBash {
     child: std::process::Child,
-    _stdin: std::process::ChildStdin,
     guard: crate::platform::process::ProcessTreeGuard,
 }
 
@@ -1189,11 +1188,6 @@ impl GitBashHold {
                 return;
             }
         };
-        let Some(stdin) = child.stdin.take() else {
-            guard.terminate_force();
-            let _ = child.wait();
-            return;
-        };
         let Some(stdout) = child.stdout.take() else {
             guard.terminate_force();
             let _ = child.wait();
@@ -1209,7 +1203,7 @@ impl GitBashHold {
             }
             return;
         }
-        self.running = Some(RunningGitBash { child, _stdin: stdin, guard });
+        self.running = Some(RunningGitBash { child, guard });
     }
 }
 
