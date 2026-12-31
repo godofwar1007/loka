@@ -2,6 +2,7 @@ use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -521,6 +522,7 @@ impl<B: KeychainBackend> SecretStore for KeychainSecretStore<B> {
     }
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -531,6 +533,7 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn decode_keychain_secret(raw: &str) -> Result<String, KeychainError> {
     if raw.starts_with('{') {
         return Ok(raw.to_string());
@@ -550,6 +553,7 @@ fn decode_keychain_secret(raw: &str) -> Result<String, KeychainError> {
     Ok(raw.to_string())
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn hex_nibble(b: u8) -> Result<u8, KeychainError> {
     match b {
         b'0'..=b'9' => Ok(b - b'0'),
