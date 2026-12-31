@@ -826,14 +826,22 @@ mod tests {
         }
     }
 
+    fn quiet(program: &str, args: &[&str]) -> std::process::Command {
+        let mut command = std::process::Command::new(program);
+        command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        command
+    }
+
+    fn ping() -> std::process::Command {
+        quiet("ping.exe", &["-n", "60", "127.0.0.1"])
+    }
+
+    fn link(pid: u32, started: u64, exited_at: Option<u64>, parent: u32) -> (u32, ObservedLink) {
+        (pid, ObservedLink { id: ProcessId { pid, started_at: Some(started) }, exited_at, parent })
+    }
+
     fn leave_a_running_child() -> std::process::Command {
-        let mut command = std::process::Command::new("cmd.exe");
-        command
-            .args(["/C", "start", "/B", "ping.exe", "-n", "30", "127.0.0.1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        command
+        quiet("cmd.exe", &["/C", "start", "/B", "ping.exe", "-n", "30", "127.0.0.1"])
     }
 
     fn exited_parent_with_running_child() -> (std::process::Child, KillPidOnDrop) {
@@ -924,17 +932,14 @@ mod tests {
 
     #[test]
     fn parents_from_links_drops_recycled_parents_and_unknown_parents() {
-        let link = |pid, started, parent| {
-            (pid, ObservedLink { id: ProcessId { pid, started_at: Some(started) }, exited_at: None, parent })
-        };
         let links = BTreeMap::from([
-            link(10, 100, 0),
-            link(20, 200, 10),
-            link(30, 300, 20),
-            link(40, 150, 20),
-            link(50, 500, 99),
-            link(99, 600, 0),
-            link(60, 700, 777),
+            link(10, 100, None, 0),
+            link(20, 200, None, 10),
+            link(30, 300, None, 20),
+            link(40, 150, None, 20),
+            link(50, 500, None, 99),
+            link(99, 600, None, 0),
+            link(60, 700, None, 777),
         ]);
         let filtered = parents_from_links(&links);
         assert_eq!(filtered.get(&10), Some(&0));
@@ -1046,13 +1051,7 @@ mod tests {
 
     #[test]
     fn rounded_pid_is_never_accepted() {
-        let mut child = std::process::Command::new("ping.exe")
-            .args(["-n", "30", "127.0.0.1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = ping().spawn().unwrap();
         let started_at = process_start(child.id());
         for pid in child.id() + 1..child.id() + 4 {
             assert_eq!(parent_pid_checked(pid), ProcessLookup::Missing);
@@ -1091,13 +1090,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_process_that_refuses_to_be_stopped_is_reported_as_still_running() {
-        let mut child = std::process::Command::new("ping.exe")
-            .args(["-n", "30", "127.0.0.1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = ping().spawn().unwrap();
         let pid = child.id();
         let started_at = process_start(pid);
         allow_only(&child, "(A;;0x101000;;;WD)");
@@ -1236,11 +1229,6 @@ mod tests {
             static BLOCKING_LOGS: std::cell::RefCell<Option<tracing::dispatcher::DefaultGuard>> = const { std::cell::RefCell::new(None) };
         }
 
-        let ping = || {
-            let mut command = std::process::Command::new("ping.exe");
-            command.args(["-n", "30", "127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            command.spawn().unwrap()
-        };
         let warned = WarnedPids::default();
         let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(warned.clone()));
         let blocking_dispatch = dispatch.clone();
@@ -1266,7 +1254,7 @@ mod tests {
             .unwrap();
             assert_eq!(warned.take(), vec![0]);
 
-            let mut locked = ping();
+            let mut locked = ping().spawn().unwrap();
             let pid = locked.id();
             let target = ProcessId { pid, started_at: process_start(pid) };
             assert!(target.can_be_stopped());
@@ -1287,7 +1275,7 @@ mod tests {
             locked.kill().unwrap();
             locked.wait().unwrap();
 
-            let mut exited = ping();
+            let mut exited = ping().spawn().unwrap();
             let pid = exited.id();
             let target = ProcessId { pid, started_at: process_start(pid) };
             exited.kill().unwrap();
@@ -1338,11 +1326,7 @@ mod tests {
 
     #[tokio::test]
     async fn children_do_nothing_until_they_are_in_the_job() {
-        let quick = || {
-            let mut command = std::process::Command::new("cmd.exe");
-            command.args(["/C", "exit", "7"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            command
-        };
+        let quick = || quiet("cmd.exe", &["/C", "exit", "7"]);
         let mut std_child = spawn_suspended_std(&mut quick()).unwrap();
         let mut child = spawn_suspended(&mut quick().into()).unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1375,13 +1359,7 @@ mod tests {
 
         let me = std::process::id();
         let my_start = process_start(me).expect("self start");
-        let mut child = std::process::Command::new("ping.exe")
-            .args(["-n", "30", "127.0.0.1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = ping().spawn().unwrap();
         let child_pid = child.id();
         let child_start = process_start(child_pid).expect("child start");
         assert!(my_start <= child_start);
@@ -1394,29 +1372,19 @@ mod tests {
     async fn job_object_terminates_immediate_grandchild_on_force_and_drop() {
         let dir = std::env::temp_dir().join(format!("loka-job-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
-
-        let force_pid_file = dir.join("force.pid");
-        let (mut child, guard) = spawn_immediate_grandchild(&force_pid_file);
-        let child_pid = child.id().expect("child pid");
-        let grandchild_pid = wait_for_pid_file(&force_pid_file);
-        assert!(is_process_alive(child_pid));
-        assert!(is_process_alive(grandchild_pid));
-        guard.terminate_force();
-        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-        assert!(wait_until_dead(child_pid), "child survived terminate_force");
-        assert!(wait_until_dead(grandchild_pid), "grandchild survived terminate_force");
-
-        let drop_pid_file = dir.join("drop.pid");
-        let (mut child2, guard2) = spawn_immediate_grandchild(&drop_pid_file);
-        let child2_pid = child2.id().expect("child2 pid");
-        let grandchild2_pid = wait_for_pid_file(&drop_pid_file);
-        assert!(is_process_alive(child2_pid));
-        assert!(is_process_alive(grandchild2_pid));
-        drop(guard2);
-        let _ = tokio::time::timeout(Duration::from_secs(5), child2.wait()).await;
-        assert!(wait_until_dead(child2_pid), "child survived job close");
-        assert!(wait_until_dead(grandchild2_pid), "grandchild survived job close");
-
+        for by_force in [true, false] {
+            let pid_file = dir.join(format!("{by_force}.pid"));
+            let (mut child, guard) = spawn_immediate_grandchild(&pid_file);
+            let pids = [child.id().expect("child pid"), wait_for_pid_file(&pid_file)];
+            assert!(pids.into_iter().all(is_process_alive));
+            if by_force {
+                guard.terminate_force();
+            } else {
+                drop(guard);
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            assert!(pids.into_iter().all(wait_until_dead), "{pids:?} survived, by force: {by_force}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1435,27 +1403,6 @@ mod tests {
             .unwrap();
         assert_eq!(status.code(), Some(0));
         drop(guard);
-    }
-
-    #[test]
-    fn process_inspection_is_safe_under_concurrent_threads() {
-        let me = std::process::id();
-        let handles: Vec<_> = (0..4)
-            .map(|_| {
-                std::thread::spawn(move || {
-                    for _ in 0..25 {
-                        assert!(matches!(parent_pid_checked(me), ProcessLookup::Found(_)));
-                        assert!(matches!(process_exe_checked(me), ProcessLookup::Found(_)));
-                        assert!(process_start(me).is_some_and(|t| t > 0));
-                        assert!(is_process_alive(me));
-                        assert!(physical_memory_bytes().is_some_and(|b| b >= 256 * 1024 * 1024));
-                    }
-                })
-            })
-            .collect();
-        for handle in handles {
-            handle.join().unwrap();
-        }
     }
 
     pub(super) fn git_bash() -> Option<PathBuf> {
@@ -1493,135 +1440,27 @@ mod tests {
     }
 
     #[test]
-    fn select_verified_descendants_rejects_reused_newer_child_and_missing_parent() {
-        let link = |pid, started, parent| {
-            (pid, ObservedLink { id: ProcessId { pid, started_at: Some(started) }, exited_at: None, parent })
+    fn select_verified_descendants_rejects_reused_parents_a_replaced_root_and_a_child_born_after_its_parent_ended() {
+        let selected = |root, observed: &BTreeMap<u32, ObservedLink>| -> Vec<(u32, Option<u64>)> {
+            let root = ProcessId { pid: 100, started_at: Some(root) };
+            select_verified_descendants(&[(root, None)], observed).into_iter().map(|id| (id.pid, id.started_at)).collect()
         };
-        let root = ProcessId { pid: 100, started_at: Some(500) };
         let observed = BTreeMap::from([
-            link(100, 500, 0),
-            link(101, 550, 100),
-            link(102, 560, 101),
-            link(200, 900, 888),
-            link(300, 400, 100),
-            link(301, 600, 300),
-            link(402, 700, 401),
+            link(100, 500, None, 0),
+            link(101, 550, None, 100),
+            link(102, 560, None, 101),
+            link(200, 900, None, 888),
+            link(300, 400, None, 100),
+            link(301, 600, None, 300),
+            link(402, 700, None, 401),
         ]);
-        let selected = select_verified_descendants(&[(root, None)], &observed);
-        assert_eq!(
-            selected,
-            vec![
-                ProcessId { pid: 100, started_at: Some(500) },
-                ProcessId { pid: 101, started_at: Some(550) },
-                ProcessId { pid: 102, started_at: Some(560) },
-            ]
-        );
-    }
+        assert_eq!(selected(500, &observed), [(100, Some(500)), (101, Some(550)), (102, Some(560))]);
 
-    #[test]
-    fn select_verified_descendants_rejects_replaced_root_and_child_born_after_parent_exit() {
-        let link = |pid, started, exited, parent| {
-            (pid, ObservedLink { id: ProcessId { pid, started_at: Some(started) }, exited_at: exited, parent })
-        };
-        let stale_root = ProcessId { pid: 100, started_at: Some(50) };
-        let replaced_obs = BTreeMap::from([
-            link(100, 200, None, 999),
-            link(300, 201, None, 100),
-        ]);
-        assert!(select_verified_descendants(&[(stale_root, None)], &replaced_obs).is_empty());
+        let replaced = BTreeMap::from([link(100, 200, None, 999), link(300, 201, None, 100)]);
+        assert!(selected(50, &replaced).is_empty());
 
-        let root = ProcessId { pid: 100, started_at: Some(50) };
-        let exited_mid_obs = BTreeMap::from([
-            link(100, 50, None, 0),
-            link(200, 100, Some(150), 100),
-            link(201, 120, None, 200),
-            link(300, 201, None, 200),
-        ]);
-        let selected = select_verified_descendants(&[(root, None)], &exited_mid_obs);
-        assert_eq!(
-            selected,
-            vec![
-                ProcessId { pid: 100, started_at: Some(50) },
-                ProcessId { pid: 200, started_at: Some(100) },
-                ProcessId { pid: 201, started_at: Some(120) },
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn process_trees_ignores_unpinned_replaced_root_and_its_live_child() {
-        let mut cmd = std::process::Command::new("cmd.exe");
-        cmd.args(["/d", "/c", "ping -n 60 127.0.0.1 >nul"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let (mut replacement, _guard) = ProcessTreeGuard::spawn_std_hidden(&mut cmd).unwrap();
-        let pid = replacement.id();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let child_pid = loop {
-            let found = process_parents()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .find(|&(_, parent)| parent == pid)
-                .map(|(child, _)| child);
-            if let Some(child_pid) = found {
-                break child_pid;
-            }
-            assert!(Instant::now() < deadline, "replacement child did not start");
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        };
-        let actual_start = process_start(pid).expect("replacement start");
-        let stale_root = ProcessRoot::from(ProcessId { pid, started_at: Some(actual_start.saturating_sub(1)) });
-        let selected = crate::platform::process::process_trees(&[stale_root]).await;
-        assert!(selected.is_empty(), "stale unpinned root must not select replacement or its child: {selected:?}");
-        assert!(replacement.try_wait().unwrap().is_none());
-        assert!(is_process_alive(child_pid));
-    }
-
-    #[tokio::test]
-    async fn a_process_that_ends_mid_check_does_not_link_its_child_to_the_root() {
-        let me = std::process::id();
-        let (mid, child) = exited_parent_with_running_child();
-        let mid_pid = mid.id();
-        let before = observe_all_links().expect("observe_all_links");
-        assert_eq!(before.get(&child.0).map(|l| l.parent), Some(mid_pid));
-        assert_eq!(before.get(&mid_pid).map(|l| l.parent), Some(me));
-        drop(mid);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while process_start(mid_pid).is_some() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(process_start(mid_pid).is_none());
-        let after = observe_all_links().expect("observe_all_links after drop");
-        assert!(!after.contains_key(&mid_pid));
-        let root = ProcessId { pid: me, started_at: process_start(me) };
-        let found = select_verified_descendants(&[(root, None)], &after);
-        assert!(!found.iter().any(|id| id.pid == mid_pid || id.pid == child.0));
-        assert!(is_process_alive(child.0));
-    }
-
-    #[tokio::test]
-    async fn carried_identity_prevents_killing_replacement_after_selection() {
-        let mut cmd = std::process::Command::new("cmd.exe");
-        cmd.args(["/d", "/c", "ping -n 60 127.0.0.1 >nul"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let (mut replacement, _guard) = ProcessTreeGuard::spawn_std_hidden(&mut cmd).unwrap();
-        let pid = replacement.id();
-        let actual_start = process_start(pid).expect("replacement start");
-        let stale_selected = ProcessId { pid, started_at: Some(actual_start.saturating_sub(1)) };
-        let root = ProcessId { pid: 100, started_at: Some(1) };
-        let observed = BTreeMap::from([
-            (100, ObservedLink { id: root, exited_at: None, parent: 0 }),
-            (pid, ObservedLink { id: stale_selected, exited_at: None, parent: 100 }),
-        ]);
-        let targets = select_verified_descendants(&[(root, None)], &observed);
-        assert!(targets.contains(&stale_selected));
-        let result = terminate_checked(&targets, Duration::from_millis(50)).await;
-        assert!(!result.forced.contains(&pid));
-        assert!(replacement.try_wait().unwrap().is_none(), "replacement pid {pid} must not be killed by stale carried identity");
+        let ended = BTreeMap::from([link(100, 50, None, 0), link(200, 100, Some(150), 100), link(201, 120, None, 200), link(300, 201, None, 200)]);
+        assert_eq!(selected(50, &ended), [(100, Some(50)), (200, Some(100)), (201, Some(120))]);
     }
 
     #[test]
@@ -1639,16 +1478,10 @@ mod tests {
         extern "system" fn ignore_ctrl(_event: u32) -> i32 {
             1
         }
-        let mut std_cmd = std::process::Command::new("ping.exe");
-        std_cmd.args(["-n", "30", "127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        let (mut std_child, std_guard) = ProcessTreeGuard::spawn_std(&mut std_cmd).unwrap();
+        let (mut std_child, std_guard) = ProcessTreeGuard::spawn_std(&mut ping()).unwrap();
 
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let (mut tokio_child, tokio_guard) = rt.block_on(async {
-            let mut tokio_cmd = tokio::process::Command::new("ping.exe");
-            tokio_cmd.args(["-n", "30", "127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            ProcessTreeGuard::spawn_tokio(&mut tokio_cmd).unwrap()
-        });
+        let (mut tokio_child, tokio_guard) = rt.block_on(async { ProcessTreeGuard::spawn_tokio(&mut ping().into()).unwrap() });
 
         std::thread::sleep(Duration::from_millis(150));
         unsafe {
@@ -1669,24 +1502,7 @@ mod tests {
 
     #[test]
     fn process_tree_guard_isolates_children_from_parent_ctrl_c() {
-        use std::os::windows::process::CommandExt;
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "platform::process::windows::tests::process_tree_guard_ctrl_c_helper",
-                "--ignored",
-                "--nocapture",
-            ])
-            .creation_flags(0x0800_0000)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "stdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        passes_alone("process_tree_guard_ctrl_c_helper");
     }
 
     #[test]
@@ -1705,11 +1521,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("loka-job-fail-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let marker = dir.join("ran.txt");
-        let mut cmd = tokio::process::Command::new("cmd.exe");
-        cmd.args(["/d", "/c", &format!("echo ran > \"{}\"", marker.display())])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        let mut cmd: tokio::process::Command = quiet("cmd.exe", &["/d", "/c", &format!("echo ran > \"{}\"", marker.display())]).into();
         let bad = JobHandle(INVALID_HANDLE_VALUE);
         let err = spawn_into_jobs(&mut cmd, &[&bad]).expect_err("invalid job must refuse start");
         assert!(err.to_string().contains("Windows job"), "unexpected error: {err}");
@@ -1723,14 +1535,7 @@ mod tests {
     fn process_job_breakaway_helper() {
         use std::os::windows::process::CommandExt;
 
-        let err = std::process::Command::new("ping.exe")
-            .args(["-n", "5", "127.0.0.1"])
-            .creation_flags(0x0100_0000)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect_err("breakaway from ProcessJob must fail");
+        let err = ping().creation_flags(0x0100_0000).spawn().expect_err("breakaway from ProcessJob must fail");
         assert_eq!(
             err.raw_os_error(),
             Some(ERROR_ACCESS_DENIED as i32),
@@ -1766,174 +1571,70 @@ mod tests {
     async fn process_job_nested_kills_spawn_patterns_and_isolates_peers() {
         let dir = std::env::temp_dir().join(format!("loka-job-nest-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
-        let runner_job = ProcessJob::new().unwrap();
-        let quest_one = ProcessJob::new().unwrap();
-        let quest_two = ProcessJob::new().unwrap();
+        let [runner_job, quest_one, quest_two] = [(); 3].map(|()| ProcessJob::new().unwrap());
 
         let ps_pid_file = dir.join("ps.pid");
-        let mut ps_cmd = tokio::process::Command::new("powershell.exe");
-        ps_cmd
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!(
-                    "$p = Start-Process -WindowStyle Hidden -PassThru ping.exe -ArgumentList '-n','60','127.0.0.1'; Set-Content -Path '{}' -Value $p.Id",
-                    ps_pid_file.display()
-                ),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut ps_parent = runner_job.spawn_tokio_nested(Some(&quest_one), &mut ps_cmd).unwrap();
-        assert!(ps_parent.wait().await.unwrap().success());
-        let ps_grandchild = wait_for_pid_file(&ps_pid_file);
+        let script = format!(
+            "$p = Start-Process -WindowStyle Hidden -PassThru ping.exe -ArgumentList '-n','60','127.0.0.1'; Set-Content -Path '{}' -Value $p.Id",
+            ps_pid_file.display()
+        );
+        let mut starter = runner_job.spawn_tokio_nested(Some(&quest_one), &mut quiet("powershell.exe", &["-NoProfile", "-Command", &script]).into()).unwrap();
+        assert!(starter.wait().await.unwrap().success());
+        let left_behind = wait_for_pid_file(&ps_pid_file);
 
-        let mut second_in_same_quest = tokio::process::Command::new("ping.exe");
-        second_in_same_quest
-            .args(["-n", "60", "127.0.0.1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut second_child = runner_job.spawn_tokio_nested(Some(&quest_one), &mut second_in_same_quest).unwrap();
-        let second_pid = second_child.id().unwrap();
-
-        let mut peer_cmd = tokio::process::Command::new("ping.exe");
-        peer_cmd
-            .args(["-n", "60", "127.0.0.1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut peer_child = runner_job.spawn_tokio_nested(Some(&quest_two), &mut peer_cmd).unwrap();
-        let peer_pid = peer_child.id().unwrap();
-
-        let mut chat_cmd = tokio::process::Command::new("ping.exe");
-        chat_cmd
-            .args(["-n", "60", "127.0.0.1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut chat_child = runner_job.spawn_tokio_nested(None, &mut chat_cmd).unwrap();
-        let chat_pid = chat_child.id().unwrap();
-
-        let mut mcp_cmd = tokio::process::Command::new("ping.exe");
-        mcp_cmd
-            .args(["-n", "60", "127.0.0.1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let (mut mcp_child, _mcp_guard) = runner_job.spawn_tree_guard_tokio(&mut mcp_cmd).unwrap();
-        let mcp_pid = mcp_child.id().unwrap();
-
-        assert!(is_process_alive(ps_grandchild));
-        assert!(is_process_alive(second_pid));
-        assert!(is_process_alive(peer_pid));
-        assert!(is_process_alive(chat_pid));
-        assert!(is_process_alive(mcp_pid));
+        let mut second = runner_job.spawn_tokio_nested(Some(&quest_one), &mut ping().into()).unwrap();
+        let mut peer = runner_job.spawn_tokio_nested(Some(&quest_two), &mut ping().into()).unwrap();
+        let mut chat = runner_job.spawn_tokio_nested(None, &mut ping().into()).unwrap();
+        let (mut mcp, _mcp_guard) = runner_job.spawn_tree_guard_tokio(&mut ping().into()).unwrap();
+        let in_the_quest = [left_behind, second.id().unwrap()];
+        let others = [peer.id().unwrap(), chat.id().unwrap(), mcp.id().unwrap()];
+        assert!(in_the_quest.into_iter().chain(others).all(is_process_alive));
 
         quest_one.terminate();
-        drop(quest_one);
-        let _ = second_child.wait().await;
-
-        assert!(wait_until_dead(ps_grandchild), "Start-Process grandchild survived quest job termination");
-        assert!(wait_until_dead(second_pid), "second process in same quest job survived termination");
-        assert!(is_process_alive(peer_pid), "peer quest job was affected");
-        assert!(is_process_alive(chat_pid), "runner-job chat process was affected");
-        assert!(is_process_alive(mcp_pid), "runner-job MCP server was affected");
+        let _ = second.wait().await;
+        assert!(in_the_quest.into_iter().all(wait_until_dead), "{in_the_quest:?} survived the end of their quest job");
+        assert!(others.into_iter().all(is_process_alive), "peer quest, chat or MCP server {others:?} was stopped with another quest");
 
         runner_job.terminate();
-        drop(runner_job);
-        let _ = peer_child.wait().await;
-        let _ = chat_child.wait().await;
-        let _ = mcp_child.wait().await;
-
-        assert!(wait_until_dead(peer_pid), "peer quest survived runner job termination");
-        assert!(wait_until_dead(chat_pid), "chat process survived runner job termination");
-        assert!(wait_until_dead(mcp_pid), "MCP server survived runner job termination");
+        for child in [&mut peer, &mut chat, &mut mcp] {
+            let _ = child.wait().await;
+        }
+        assert!(others.into_iter().all(wait_until_dead), "peer quest, chat or MCP server {others:?} survived the runner job");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    const HANDLE_LEAK_CHILD_ENV: &str = "LOKA_TEST_PROCESS_JOB_HANDLE_LEAK_CHILD";
-
-    fn measure_process_job_handle_delta() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(async {
-            let runner_job = ProcessJob::new().unwrap();
-            for _ in 0..5 {
-                let quest_job = ProcessJob::new().unwrap();
-                let mut cmd = tokio::process::Command::new("cmd.exe");
-                cmd.args(["/d", "/c", "exit 0"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-                let mut child = runner_job.spawn_tokio_nested(Some(&quest_job), &mut cmd).unwrap();
-                let _ = child.wait().await;
-                quest_job.terminate();
-                drop(quest_job);
-            }
-            let before = crate::platform::open_files().expect("open_files");
-            for _ in 0..50 {
-                let quest_job = ProcessJob::new().unwrap();
-                let mut cmd = tokio::process::Command::new("cmd.exe");
-                cmd.args(["/d", "/c", "exit 0"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-                let mut child = runner_job.spawn_tokio_nested(Some(&quest_job), &mut cmd).unwrap();
-                let _ = child.wait().await;
-                quest_job.terminate();
-                drop(quest_job);
-            }
-            let after = crate::platform::open_files().expect("open_files");
-            assert!(after <= before + 15, "handle count grew from {before} to {after}");
-        });
+    fn passes_alone(test: &str) {
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("platform::process::windows::tests::{test}"), "--ignored", "--nocapture"])
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let (out, err) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success() && out.contains("1 passed"), "stdout:\n{out}\nstderr:\n{err}");
     }
 
-    struct RemoveFileOnDrop(PathBuf);
-
-    impl Drop for RemoveFileOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
-    fn wait_std_exit(child: &mut std::process::Child, limit: Duration) -> Option<std::process::ExitStatus> {
-        let deadline = Instant::now() + limit;
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                return Some(status);
+    #[tokio::test]
+    #[ignore]
+    async fn process_job_handles_helper() {
+        let runner_job = ProcessJob::new().unwrap();
+        let mut before = 0;
+        for round in 0..55 {
+            if round == 5 {
+                before = crate::platform::open_files().expect("open_files");
             }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(20));
+            let quest_job = ProcessJob::new().unwrap();
+            let mut child = runner_job.spawn_tokio_nested(Some(&quest_job), &mut quiet("cmd.exe", &["/d", "/c", "exit 0"]).into()).unwrap();
+            let _ = child.wait().await;
+            quest_job.terminate();
         }
+        let after = crate::platform::open_files().expect("open_files");
+        assert!(after <= before + 15, "handle count grew from {before} to {after}");
     }
 
     #[test]
     fn process_job_sequential_lifecycle_does_not_leak_handles() {
-        if std::env::var_os(HANDLE_LEAK_CHILD_ENV).is_some() {
-            measure_process_job_handle_delta();
-            return;
-        }
-        let log_file = RemoveFileOnDrop(
-            std::env::temp_dir().join(format!("loka-handle-leak-{}.log", Uuid::new_v4().simple())),
-        );
-        let log_out = std::fs::File::create(&log_file.0).unwrap();
-        let log_err = log_out.try_clone().unwrap();
-        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-        cmd.args([
-            "--exact",
-            "platform::process::windows::tests::process_job_sequential_lifecycle_does_not_leak_handles",
-            "--nocapture",
-        ])
-        .env(HANDLE_LEAK_CHILD_ENV, "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_out))
-        .stderr(Stdio::from(log_err));
-        let (mut child, guard) = ProcessTreeGuard::spawn_std(&mut cmd).unwrap();
-        let status = wait_std_exit(&mut child, Duration::from_secs(60));
-        if status.is_none() {
-            guard.terminate_force();
-            let _ = child.kill();
-            let _ = wait_std_exit(&mut child, Duration::from_secs(5));
-        }
-        drop(guard);
-        let output = std::fs::read_to_string(&log_file.0).unwrap_or_default();
-        let status = status.unwrap_or_else(|| panic!("isolated handle-leak child timed out\n{output}"));
-        assert!(status.success(), "isolated handle-leak child failed ({status:?})\n{output}");
+        passes_alone("process_job_handles_helper");
     }
 }

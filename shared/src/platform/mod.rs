@@ -501,6 +501,10 @@ mod tests {
                 assert!(short.contains('~') && has(&forms, short), "{short}: {forms:?}");
                 assert!(has(&forms, &bash(short)), "{forms:?}");
                 assert!(has(&missing, &format!(r"{short}\not there yet.sock")), "{missing:?}");
+                std::fs::create_dir(dir.join("loka-q-0123456789ab")).unwrap();
+                let inside = path_aliases(Path::new(&format!(r"{long}\loka-q-0123456789ab")));
+                let mixed = format!(r"{short}\loka-q-0123456789ab");
+                assert!(has(&inside, &mixed) && has(&inside, &bash(&mixed)), "{inside:?}");
                 let back = path_aliases(Path::new(short));
                 assert!(has(&back, &bash(short)), "{back:?}");
                 let deleted = path_aliases(&Path::new(short).join("deleted"));
@@ -509,37 +513,6 @@ mod tests {
             }
             None => eprintln!("skipped: this drive makes no 8.3 names"),
         }
-        std::fs::remove_dir_all(&base).unwrap();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn existing_folder_includes_short_parent_with_long_name_and_git_bash_form() {
-        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("loka short parent {}", Uuid::new_v4().simple()));
-        let parent = base.join("Long Temp Parent With Spaces");
-        let leaf = format!("loka-q-{}", &Uuid::new_v4().simple().to_string()[..12]);
-        let child = parent.join(&leaf);
-        std::fs::create_dir_all(&child).unwrap();
-        let long_parent = parent.to_str().unwrap().strip_prefix(r"\\?\").unwrap().to_string();
-        let asked = std::process::Command::new("cmd")
-            .args(["/d", "/c", "for", "%I", "in", "(.)", "do", "@echo", "%~sI"])
-            .current_dir(&long_parent)
-            .output()
-            .unwrap();
-        assert!(asked.status.success(), "{asked:?}");
-        let short_parent = String::from_utf8(asked.stdout).unwrap().trim().to_string();
-        if short_parent.contains(' ') || !short_parent.contains('~') {
-            eprintln!("skipped: this drive makes no 8.3 names");
-            std::fs::remove_dir_all(&base).unwrap();
-            return;
-        }
-        let mixed = format!(r"{short_parent}\{leaf}");
-        let mixed_bash = format!("/{}{}", mixed[..1].to_lowercase(), mixed[2..].replace('\\', "/"));
-        let long_child = std::path::PathBuf::from(format!(r"{long_parent}\{leaf}"));
-        let forms = path_aliases(&long_child);
-        let has = |wanted: &str| forms.iter().any(|form| form.to_str() == Some(wanted));
-        assert!(has(&mixed), "missing short-parent long-leaf form {mixed} in {forms:?}");
-        assert!(has(&mixed_bash), "missing Git Bash short-parent long-leaf form {mixed_bash} in {forms:?}");
         std::fs::remove_dir_all(&base).unwrap();
     }
 

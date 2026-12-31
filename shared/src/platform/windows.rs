@@ -1361,127 +1361,47 @@ mod tests {
     }
 
     #[test]
-    fn resolve_git_bash_follows_order_and_never_picks_bash_on_path() {
+    fn git_bash_is_looked_up_in_order_and_never_taken_from_the_path_or_beside_a_shim() {
         let root = std::env::temp_dir().join(format!("loka-git-bash-{}", Uuid::new_v4().simple()));
-        let wsl = root.join("wsl");
-        let path_git = root.join("path-git");
-        let pf = root.join("pf");
-        let pf_git = pf.join("Git");
-        let configured = root.join("configured").join("bin").join("bash.exe");
-        let empty = root.join("empty");
+        let file = |name: &str| {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"").unwrap();
+            path
+        };
+        let git_folder = |name: &str| {
+            file(&format!("{name}/usr/bin/cygpath.exe"));
+            file(&format!("{name}/usr/bin/bash.exe"))
+        };
+        let below = |program: PathBuf| program.parent().unwrap().to_path_buf();
 
-        std::fs::create_dir_all(&wsl).unwrap();
-        std::fs::write(wsl.join("bash.exe"), b"").unwrap();
-        std::fs::create_dir_all(path_git.join("cmd")).unwrap();
-        std::fs::create_dir_all(path_git.join("bin")).unwrap();
-        std::fs::create_dir_all(path_git.join("usr").join("bin")).unwrap();
-        std::fs::write(path_git.join("cmd").join("git.exe"), b"").unwrap();
-        std::fs::write(path_git.join("bin").join("bash.exe"), b"").unwrap();
-        std::fs::write(path_git.join("usr").join("bin").join("bash.exe"), b"").unwrap();
-        std::fs::write(path_git.join("usr").join("bin").join("cygpath.exe"), b"").unwrap();
-        std::fs::create_dir_all(pf_git.join("usr").join("bin")).unwrap();
-        std::fs::write(pf_git.join("usr").join("bin").join("bash.exe"), b"").unwrap();
-        std::fs::write(pf_git.join("usr").join("bin").join("cygpath.exe"), b"").unwrap();
-        std::fs::create_dir_all(configured.parent().unwrap()).unwrap();
-        std::fs::write(&configured, b"").unwrap();
-        std::fs::create_dir_all(&empty).unwrap();
+        let (wsl, windows_bash) = (below(file("wsl/bash.exe")), file("Windows/System32/bash.exe"));
+        let (configured, text_file) = (file("configured/bin/bash.exe"), file("not_bash.txt"));
+        let (path_git, path_bash) = (below(file("path-git/cmd/git.exe")), file("path-git/bin/bash.exe"));
+        let (mingw_git, mingw_bash) = (below(file("portable-git/mingw64/bin/git.exe")), file("portable-git/bin/bash.exe"));
+        let (shims, beside) = (below(file("tools/shims/git.exe")), below(file("tools/bin/git.exe")));
+        file("tools/bin/bash.exe");
+        file("bin/bash.exe");
+        for name in ["path-git", "portable-git"] {
+            git_folder(name);
+        }
+        let installed_bash = git_folder("pf/Git");
+        let (windows_dir, installed, nothing) = (root.join("Windows"), root.join("pf"), root.join("empty"));
 
-        let win_root = root.join("Windows");
-        let wsl_sys32 = win_root.join("System32").join("bash.exe");
-        let text_file = root.join("not_bash.txt");
-        std::fs::create_dir_all(wsl_sys32.parent().unwrap()).unwrap();
-        std::fs::write(&wsl_sys32, b"").unwrap();
-        std::fs::write(&text_file, b"hello").unwrap();
-
-        let wsl_only = std::env::join_paths([&wsl]).unwrap();
-        assert_eq!(resolve_git_bash(None, Some(&wsl_only), Some(empty.as_os_str()), Some(&win_root)), None);
-
-        let relative_path = std::env::join_paths([Path::new("."), Path::new("relative")]).unwrap();
-        assert_eq!(
-            resolve_git_bash(Some(OsStr::new(r"relative\bash.exe")), Some(&relative_path), Some(empty.as_os_str()), Some(&win_root)),
-            None
-        );
-
-        assert_eq!(
-            resolve_git_bash(None, Some(&wsl_only), Some(pf.as_os_str()), Some(&win_root)),
-            Some(pf_git.join("usr").join("bin").join("bash.exe"))
-        );
-
-        let with_git = std::env::join_paths([&wsl, &path_git.join("cmd")]).unwrap();
-        assert_eq!(
-            resolve_git_bash(None, Some(&with_git), Some(pf.as_os_str()), Some(&win_root)),
-            Some(path_git.join("bin").join("bash.exe"))
-        );
-
-        assert_eq!(
-            resolve_git_bash(Some(text_file.as_os_str()), Some(&with_git), Some(pf.as_os_str()), Some(&win_root)),
-            Some(path_git.join("bin").join("bash.exe"))
-        );
-        assert_eq!(
-            resolve_git_bash(Some(wsl_sys32.as_os_str()), Some(&with_git), Some(pf.as_os_str()), Some(&win_root)),
-            Some(path_git.join("bin").join("bash.exe"))
-        );
-
-        assert_eq!(
-            resolve_git_bash(Some(configured.as_os_str()), Some(&with_git), Some(pf.as_os_str()), Some(&win_root)),
-            Some(configured)
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn resolve_git_bash_skips_shim_and_unrelated_sibling_bash_without_executing() {
-        let root = std::env::temp_dir().join(format!("loka-h5-shim-{}", Uuid::new_v4().simple()));
-        let shims = root.join("tools").join("shims");
-        let sibling_bin = root.join("tools").join("bin");
-        let ancestor_bin = root.join("bin");
-        let pf = root.join("pf");
-        let pf_git = pf.join("Git");
-        let mingw_git = root.join("portable-git");
-        let empty = root.join("empty");
-        let win_root = root.join("Windows");
-
-        std::fs::create_dir_all(&shims).unwrap();
-        std::fs::create_dir_all(&sibling_bin).unwrap();
-        std::fs::create_dir_all(&ancestor_bin).unwrap();
-        std::fs::create_dir_all(pf_git.join("bin")).unwrap();
-        std::fs::create_dir_all(pf_git.join("usr").join("bin")).unwrap();
-        std::fs::create_dir_all(mingw_git.join("mingw64").join("bin")).unwrap();
-        std::fs::create_dir_all(mingw_git.join("bin")).unwrap();
-        std::fs::create_dir_all(mingw_git.join("usr").join("bin")).unwrap();
-        std::fs::create_dir_all(&empty).unwrap();
-
-        std::fs::write(shims.join("git.exe"), b"not-executable").unwrap();
-        std::fs::write(sibling_bin.join("git.exe"), b"not-executable").unwrap();
-        std::fs::write(sibling_bin.join("bash.exe"), b"not-executable").unwrap();
-        std::fs::write(ancestor_bin.join("bash.exe"), b"not-executable").unwrap();
-
-        std::fs::write(pf_git.join("bin").join("bash.exe"), b"").unwrap();
-        std::fs::write(pf_git.join("usr").join("bin").join("bash.exe"), b"").unwrap();
-        std::fs::write(pf_git.join("usr").join("bin").join("cygpath.exe"), b"").unwrap();
-
-        std::fs::write(mingw_git.join("mingw64").join("bin").join("git.exe"), b"").unwrap();
-        std::fs::write(mingw_git.join("bin").join("bash.exe"), b"").unwrap();
-        std::fs::write(mingw_git.join("usr").join("bin").join("bash.exe"), b"").unwrap();
-        std::fs::write(mingw_git.join("usr").join("bin").join("cygpath.exe"), b"").unwrap();
-
-        let shim_and_sibling = std::env::join_paths([&shims, &sibling_bin]).unwrap();
-        assert_eq!(
-            resolve_git_bash(None, Some(&shim_and_sibling), Some(empty.as_os_str()), Some(&win_root)),
-            None
-        );
-        assert_eq!(
-            resolve_git_bash(None, Some(&shim_and_sibling), Some(pf.as_os_str()), Some(&win_root)),
-            Some(pf_git.join("bin").join("bash.exe"))
-        );
-
-        let with_mingw = std::env::join_paths([&shims, &mingw_git.join("mingw64").join("bin")]).unwrap();
-        assert_eq!(
-            resolve_git_bash(None, Some(&with_mingw), Some(pf.as_os_str()), Some(&win_root)),
-            Some(mingw_git.join("bin").join("bash.exe"))
-        );
-
+        let found = |configured: Option<&OsStr>, path: &[&Path], program_files: &Path| {
+            resolve_git_bash(configured, Some(&std::env::join_paths(path).unwrap()), Some(program_files.as_os_str()), Some(&windows_dir))
+        };
+        let relative = [Path::new("."), Path::new("relative")];
+        assert_eq!(found(None, &[&wsl], &nothing), None);
+        assert_eq!(found(Some(OsStr::new(r"relative\bash.exe")), &relative, &nothing), None);
+        assert_eq!(found(None, &[&shims, &beside], &nothing), None);
+        assert_eq!(found(None, &[&wsl], &installed), Some(installed_bash.clone()));
+        assert_eq!(found(None, &[&shims, &beside], &installed), Some(installed_bash));
+        assert_eq!(found(None, &[&shims, &mingw_git], &installed), Some(mingw_bash));
+        for refused in [None, Some(&text_file), Some(&windows_bash)] {
+            assert_eq!(found(refused.map(|path| path.as_os_str()), &[&wsl, &path_git], &installed), Some(path_bash.clone()), "{refused:?}");
+        }
+        assert_eq!(found(Some(configured.as_os_str()), &[&wsl, &path_git], &installed), Some(configured.clone()));
         let _ = std::fs::remove_dir_all(&root);
     }
 
