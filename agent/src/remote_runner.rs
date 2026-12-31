@@ -765,10 +765,7 @@ pub async fn run() -> Result<()> {
             }
         });
     }
-    let mut git_bash = tokio::task::spawn_blocking(loka_shared::platform::GitBashHold::start).await?;
-    if let Some(warning) = git_bash.take_warning() {
-        warn!("{warning}");
-    }
+    let git_bash = loka_shared::platform::GitBashWatcher::start().await;
     let _control_guard = control::start_in_dir(control_dir.clone(), control_handle.clone())?;
     let pid = std::process::id();
     let mut worker_sockets = Vec::new();
@@ -882,13 +879,9 @@ pub(crate) async fn run_direct(
     crate::model_catalog::spawn_refresh();
     crate::tools_check::spawn_refresh();
     crate::git::workspace::ensure_loka_key();
-    let mut git_bash = tokio::task::spawn_blocking(loka_shared::platform::GitBashHold::start).await?;
-    if let Some(warning) = git_bash.take_warning() {
-        warn!("{warning}");
-    }
     info!(pid, root = %root.display(), "Unified cloud runner starting");
     watch_disk(root.clone());
-    runner_loop(transport, root, None, budget, running, outbox, stop_rx, control_handle, control_dir, git_bash, shutdown).await
+    runner_loop(transport, root, None, budget, running, outbox, stop_rx, control_handle, control_dir, Default::default(), shutdown).await
 }
 
 async fn wake_stream(api: Arc<dyn RunnerTransport>, wake: Arc<Notify>, nudge: Arc<Notify>) {
@@ -1056,94 +1049,8 @@ async fn pr_check_view(repo: &str, pr_number: i64) -> Result<Value> {
     }
     Ok(serde_json::from_slice(&output.stdout)?)
 }
-struct GitBashWatcher {
-    hold: Option<loka_shared::platform::GitBashHold>,
-    cancel: Arc<AtomicBool>,
-    restarting: Option<tokio::task::JoinHandle<loka_shared::platform::GitBashHold>>,
-}
-
-impl GitBashWatcher {
-    fn new(hold: loka_shared::platform::GitBashHold) -> Self {
-        let cancel = hold.cancel_flag();
-        Self { hold: Some(hold), cancel, restarting: None }
-    }
-
-    async fn collect_finished(&mut self) {
-        if self.restarting.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
-            if let Some(handle) = self.restarting.take() {
-                match handle.await {
-                    Ok(mut hold) => {
-                        if let Some(warning) = hold.take_warning() {
-                            warn!("{warning}");
-                        }
-                        self.hold = Some(hold);
-                    }
-                    Err(error) => warn!(error = %error, "Runner Git Bash restart task failed"),
-                }
-            }
-        }
-    }
-
-    fn ensure_running_in_background(&mut self) {
-        if self.restarting.is_some() {
-            return;
-        }
-        let Some(mut hold) = self.hold.take() else {
-            return;
-        };
-        if hold.check_running() {
-            self.hold = Some(hold);
-            return;
-        }
-        if let Some(warning) = hold.take_warning() {
-            warn!("{warning}");
-        }
-        self.restarting = Some(tokio::task::spawn_blocking(move || {
-            hold.restart_once();
-            hold
-        }));
-    }
-}
-
-impl Drop for GitBashWatcher {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn runner_loop(
-    api: Arc<dyn RunnerTransport>,
-    root: PathBuf,
-    storage: Option<Arc<RunnerStorage>>,
-    budget: crate::resources::Budget,
-    running: Arc<Mutex<BTreeMap<Uuid, String>>>,
-    outbox: Outbox,
-    stop_rx: mpsc::Receiver<()>,
-    control: Arc<control::ControlHandle>,
-    control_dir: PathBuf,
-    git_bash: loka_shared::platform::GitBashHold,
-    shutting_down: Arc<AtomicBool>,
-) -> Result<()> {
-    runner_loop_with_heartbeat(
-        api,
-        root,
-        storage,
-        budget,
-        running,
-        outbox,
-        stop_rx,
-        control,
-        control_dir,
-        git_bash,
-        shutting_down,
-        HEARTBEAT_INTERVAL,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn runner_loop_with_heartbeat(
     api: Arc<dyn RunnerTransport>,
     root: PathBuf,
     storage: Option<Arc<RunnerStorage>>,
@@ -1153,11 +1060,9 @@ async fn runner_loop_with_heartbeat(
     mut stop_rx: mpsc::Receiver<()>,
     control: Arc<control::ControlHandle>,
     control_dir: PathBuf,
-    git_bash: loka_shared::platform::GitBashHold,
+    mut git_bash: loka_shared::platform::GitBashWatcher,
     shutting_down: Arc<AtomicBool>,
-    heartbeat_interval: Duration,
 ) -> Result<()> {
-    let mut git_bash = GitBashWatcher::new(git_bash);
     let chat = Arc::new(Semaphore::new(budget.chat_slots));
     let work = Arc::new(Semaphore::new(budget.work_slots));
     let publishes = Arc::new(Semaphore::new(PUBLISH_SLOTS));
@@ -1227,7 +1132,7 @@ async fn runner_loop_with_heartbeat(
         git_bash.collect_finished().await;
         let shells_on = crate::terminal::shells_allowed(&root);
         let disk_low = !loka_shared::run_recording::has_room(&root);
-        let beat = beat_at.is_none_or(|at| at.elapsed() >= heartbeat_interval) || disk_low != reported_low || reported_shells != Some(shells_on);
+        let beat = beat_at.is_none_or(|at| at.elapsed() >= HEARTBEAT_INTERVAL) || disk_low != reported_low || reported_shells != Some(shells_on);
         if beat && beat_at.is_some() {
             git_bash.ensure_running_in_background();
         }
@@ -7687,7 +7592,7 @@ providers:
             old_stop_rx,
             old_control.clone(),
             control_dir.clone(),
-            loka_shared::platform::GitBashHold::default(),
+            Default::default(),
             Arc::new(AtomicBool::new(false)),
         ));
 
@@ -7712,7 +7617,7 @@ providers:
             new_stop_rx,
             new_control.clone(),
             control_dir.clone(),
-            loka_shared::platform::GitBashHold::default(),
+            Default::default(),
             Arc::new(AtomicBool::new(false)),
         ));
 
@@ -8202,204 +8107,6 @@ providers:
         assert!(alive_after_ok, "a server left by a normal run must stay alive after execute_job returns");
         assert!(err_done.error.is_some());
         assert!(alive_after_err, "a run that ended on its own must not kill servers in pids");
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn hung_git_bash_restart_never_blocks_runner_loop_or_runs_twice() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        struct RestoreEnv(Option<std::ffi::OsString>);
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(value) => std::env::set_var("CLAUDE_CODE_GIT_BASH_PATH", value),
-                    None => std::env::remove_var("CLAUDE_CODE_GIT_BASH_PATH"),
-                }
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!("loka-hung-git-bash-{}", Uuid::new_v4().simple()));
-        let control_dir = dir.join("workers");
-        std::fs::create_dir_all(&control_dir).unwrap();
-        let starts_log = dir.join("starts.log");
-        let source = dir.join("fake_bash.rs");
-        let fake_bash = dir.join("bash.exe");
-        let log_literal = starts_log.display().to_string().replace('\\', "\\\\");
-        std::fs::write(
-            &source,
-            format!(
-                "use std::io::Write;\nfn main() {{\n    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(\"{log_literal}\").unwrap();\n    let _ = writeln!(file, \"{{}}\", std::process::id());\n    let _ = file.flush();\n    std::thread::sleep(std::time::Duration::from_secs(60));\n}}\n"
-            ),
-        )
-        .unwrap();
-        let built = std::process::Command::new("rustc")
-            .args(["--edition", "2021", "-o"])
-            .arg(&fake_bash)
-            .arg(&source)
-            .output()
-            .unwrap();
-        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-
-        let _restore = RestoreEnv(std::env::var_os("CLAUDE_CODE_GIT_BASH_PATH"));
-        std::env::set_var("CLAUDE_CODE_GIT_BASH_PATH", &fake_bash);
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let heartbeats = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let hb_srv = heartbeats.clone();
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let hb_srv = hb_srv.clone();
-                tokio::spawn(async move {
-                    let mut raw = Vec::new();
-                    let mut chunk = [0u8; 4096];
-                    let header_end = loop {
-                        let n = socket.read(&mut chunk).await.unwrap_or(0);
-                        if n == 0 {
-                            return;
-                        }
-                        raw.extend_from_slice(&chunk[..n]);
-                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break pos + 4;
-                        }
-                    };
-                    let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
-                    let first_line = head.lines().next().unwrap_or("");
-                    if first_line.contains("/stream") {
-                        let _ = socket
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
-                            .await;
-                        for _ in 0..200 {
-                            if socket.write_all(b"event: wake\n\n").await.is_err() {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(40)).await;
-                        }
-                        return;
-                    }
-                    let lowered = head.to_ascii_lowercase();
-                    let content_length: usize = lowered
-                        .lines()
-                        .find_map(|line| line.strip_prefix("content-length:"))
-                        .and_then(|v| v.trim().parse().ok())
-                        .unwrap_or(0);
-                    while raw.len() < header_end + content_length {
-                        let n = socket.read(&mut chunk).await.unwrap_or(0);
-                        if n == 0 {
-                            break;
-                        }
-                        raw.extend_from_slice(&chunk[..n]);
-                    }
-                    if lowered.contains("\r\ncontent-encoding:") {
-                        let _ = socket
-                            .write_all(b"HTTP/1.1 415 Unsupported Media Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                            .await;
-                        return;
-                    }
-                    let body_text = String::from_utf8_lossy(&raw[header_end..]);
-                    let body = if first_line.contains("/poll") {
-                        if body_text.contains("\"heartbeat\":{") {
-                            hb_srv.fetch_add(1, Ordering::SeqCst);
-                        }
-                        r#"{"status":"online","retry":false}"#
-                    } else {
-                        "{}"
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = socket.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
-
-        let api: Arc<dyn RunnerTransport> = Arc::new(HttpRunnerTransport {
-            client: Client::builder().build().unwrap(),
-            stream_client: Client::builder().build().unwrap(),
-            base_url: format!("http://{addr}"),
-            runner_id: Uuid::new_v4(),
-            token: "tok-hung-bash".to_string(),
-        });
-        let outbox = Outbox::open(&dir, Arc::new(RecordingDeliver { completions: Arc::new(Mutex::new(Vec::new())) })).unwrap();
-        let running = Arc::new(Mutex::new(BTreeMap::new()));
-        let (stop_tx, stop_rx) = mpsc::channel(1);
-        let control = Arc::new(control::ControlHandle::new(
-            "0.6.3".to_string(),
-            "hash-hung".to_string(),
-            running.clone(),
-            outbox.clone(),
-            stop_tx.clone(),
-        ));
-        let loop_task = tokio::spawn(runner_loop_with_heartbeat(
-            api,
-            dir.clone(),
-            None,
-            crate::resources::Budget { cpus: 2, memory_mb: 2048, chat_slots: 1, work_slots: 1, warm_sessions: 1 },
-            running,
-            outbox,
-            stop_rx,
-            control,
-            control_dir,
-            loka_shared::platform::GitBashHold::default(),
-            Arc::new(AtomicBool::new(false)),
-            Duration::from_millis(120),
-        ));
-
-        let wait_start = Instant::now();
-        let mut fake_pid = None;
-        while wait_start.elapsed() < Duration::from_secs(4) {
-            if let Ok(text) = std::fs::read_to_string(&starts_log) {
-                if let Some(first) = text.lines().next().and_then(|line| line.trim().parse::<u32>().ok()) {
-                    fake_pid = Some(first);
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-        let fake_pid = fake_pid.expect("hung fake Git Bash did not start on heartbeat");
-        let beats_at_start = heartbeats.load(Ordering::SeqCst);
-
-        let beat_wait = Instant::now();
-        while beat_wait.elapsed() < Duration::from_secs(3) {
-            if heartbeats.load(Ordering::SeqCst) >= beats_at_start + 5 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-        let beats_after = heartbeats.load(Ordering::SeqCst);
-        assert!(
-            beats_after >= beats_at_start + 5,
-            "runner_loop blocked during hung Git Bash restart: before={beats_at_start}, after={beats_after}"
-        );
-        let starts: Vec<String> = std::fs::read_to_string(&starts_log)
-            .unwrap()
-            .lines()
-            .map(str::to_string)
-            .collect();
-        assert_eq!(starts.len(), 1, "expected at most one in-flight Git Bash restart, saw {starts:?}");
-
-        let _ = stop_tx.send(()).await;
-        tokio::time::timeout(Duration::from_secs(3), loop_task)
-            .await
-            .expect("runner_loop did not stop promptly while fake Git Bash was hung")
-            .unwrap()
-            .unwrap();
-        server.abort();
-
-        let kill_wait = Instant::now();
-        while kill_wait.elapsed() < Duration::from_secs(3) && loka_shared::platform::process::is_process_alive(fake_pid) {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-        assert!(
-            !loka_shared::platform::process::is_process_alive(fake_pid),
-            "hung fake Git Bash {fake_pid} survived runner_loop drop"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]

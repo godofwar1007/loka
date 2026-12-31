@@ -245,26 +245,16 @@ pub fn lean_claude_deny_rule(working_dir: &Path) -> std::io::Result<Option<Strin
 }
 
 #[derive(Default)]
-pub struct GitBashHold;
+pub struct GitBashWatcher;
 
-impl GitBashHold {
-    pub fn start() -> Self {
+impl GitBashWatcher {
+    pub async fn start() -> Self {
         Self
     }
 
-    pub fn check_running(&mut self) -> bool {
-        true
-    }
+    pub async fn collect_finished(&mut self) {}
 
-    pub fn restart_once(&mut self) {}
-
-    pub fn take_warning(&mut self) -> Option<String> {
-        None
-    }
-
-    pub fn cancel_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
-    }
+    pub fn ensure_running_in_background(&mut self) {}
 }
 
 pub fn exec(command: &mut std::process::Command) -> std::io::Error {

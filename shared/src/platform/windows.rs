@@ -1117,36 +1117,27 @@ impl Drop for RunningGitBash {
 }
 
 #[derive(Default)]
-pub struct GitBashHold {
+struct GitBashHold {
     running: Option<RunningGitBash>,
     warned: bool,
-    warning: Option<String>,
     cancel: Arc<AtomicBool>,
 }
 
 impl GitBashHold {
-    pub fn start() -> Self {
+    fn start() -> Self {
         let mut hold = Self::default();
         hold.restart_once();
         hold
     }
 
-    pub fn take_warning(&mut self) -> Option<String> {
-        self.warning.take()
-    }
-
-    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
-        self.cancel.clone()
-    }
-
-    fn warn_once(&mut self, message: impl Into<String>) {
+    fn warn_once(&mut self, message: impl std::fmt::Display) {
         if !self.warned {
-            self.warning = Some(message.into());
+            tracing::warn!(target: "loka_agent", "{message}");
             self.warned = true;
         }
     }
 
-    pub fn check_running(&mut self) -> bool {
+    fn check_running(&mut self) -> bool {
         let Some(running) = self.running.as_mut() else {
             return false;
         };
@@ -1168,7 +1159,7 @@ impl GitBashHold {
         }
     }
 
-    pub fn restart_once(&mut self) {
+    fn restart_once(&mut self) {
         if self.cancel.load(Ordering::Acquire) {
             return;
         }
@@ -1204,6 +1195,50 @@ impl GitBashHold {
             return;
         }
         self.running = Some(RunningGitBash { child, guard });
+    }
+}
+
+#[derive(Default)]
+pub struct GitBashWatcher {
+    hold: Option<GitBashHold>,
+    restarting: Option<tokio::task::JoinHandle<GitBashHold>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl GitBashWatcher {
+    fn new(hold: GitBashHold) -> Self {
+        let cancel = hold.cancel.clone();
+        Self { hold: Some(hold), restarting: None, cancel }
+    }
+
+    pub async fn start() -> Self {
+        Self::new(tokio::task::spawn_blocking(GitBashHold::start).await.unwrap_or_default())
+    }
+
+    pub async fn collect_finished(&mut self) {
+        if let Some(finished) = self.restarting.take_if(|task| task.is_finished()) {
+            self.hold = finished.await.ok();
+        }
+    }
+
+    pub fn ensure_running_in_background(&mut self) {
+        let Some(mut hold) = self.hold.take() else {
+            return;
+        };
+        if hold.check_running() {
+            self.hold = Some(hold);
+            return;
+        }
+        self.restarting = Some(tokio::task::spawn_blocking(move || {
+            hold.restart_once();
+            hold
+        }));
+    }
+}
+
+impl Drop for GitBashWatcher {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
     }
 }
 
@@ -1616,8 +1651,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn git_bash_hold_command_starts_with_clean_environment_and_neutral_folder() {
+    async fn a_hung_git_bash_is_restarted_once_beside_the_caller() {
+        let dir = std::env::temp_dir().join(format!("loka-hung-git-bash-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (source, bash) = (dir.join("hung.rs"), dir.join("bash.exe"));
+        let code = r#"fn main() { std::fs::write(std::env::current_exe().unwrap().with_file_name(std::process::id().to_string() + ".start"), "").unwrap(); std::thread::sleep(std::time::Duration::from_secs(60)); }"#;
+        std::fs::write(&source, code).unwrap();
+        assert!(std::process::Command::new("rustc").args(["--edition", "2021", "-o"]).args([&bash, &source]).status().unwrap().success());
+        let started = || -> Vec<u32> {
+            let names = std::fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.path());
+            names.filter(|path| path.extension().is_some_and(|kind| kind == "start")).map(|path| path.file_stem().unwrap().to_str().unwrap().parse().unwrap()).collect()
+        };
+        let configured = std::env::var_os("CLAUDE_CODE_GIT_BASH_PATH");
+        std::env::set_var("CLAUDE_CODE_GIT_BASH_PATH", &bash);
+        let mut watcher = GitBashWatcher::new(GitBashHold::default());
+        let waited = Instant::now();
+        let mut slowest = Duration::ZERO;
+        while waited.elapsed() < Duration::from_secs(4) {
+            let asked = Instant::now();
+            watcher.collect_finished().await;
+            watcher.ensure_running_in_background();
+            slowest = slowest.max(asked.elapsed());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        match configured {
+            Some(path) => std::env::set_var("CLAUDE_CODE_GIT_BASH_PATH", path),
+            None => std::env::remove_var("CLAUDE_CODE_GIT_BASH_PATH"),
+        }
+        let pids = started();
+        drop(watcher);
+        let stopping = Instant::now();
+        while pids.iter().any(|pid| crate::platform::process::is_process_alive(*pid)) && stopping.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(pids.len(), 1, "{pids:?}");
+        assert!(slowest < Duration::from_secs(1), "the caller waited {slowest:?} for a hung Git Bash");
+        assert!(!crate::platform::process::is_process_alive(pids[0]), "a hung Git Bash outlived its watcher");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn git_bash_hold_command_starts_with_clean_environment_and_neutral_folder() {
         let work_dir = git_bash_work_dir();
         let cmd = git_bash_command(Path::new(r"C:\Program Files\Git\bin\bash.exe"), &work_dir, GIT_BASH_HOLD_SCRIPT);
         assert_eq!(cmd.get_current_dir(), Some(work_dir.as_path()));
@@ -1653,5 +1727,6 @@ mod tests {
             drop(hold);
             assert!(!crate::platform::process::is_process_alive(second_pid));
         }
+        a_hung_git_bash_is_restarted_once_beside_the_caller().await;
     }
 }
