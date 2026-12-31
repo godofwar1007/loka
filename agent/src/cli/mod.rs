@@ -3754,92 +3754,30 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn concurrent_mark_private_temp_owner_succeeds_for_same_quest_and_still_rejects_mismatch() {
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
         let base = std::env::temp_dir().join(format!("loka-mark-race-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&base).unwrap();
-        let _cleanup = Cleanup(base.clone());
-        let root_a = base.join("runner-a");
-        let root_b = base.join("runner-b");
-        std::fs::create_dir_all(&root_a).unwrap();
-        std::fs::create_dir_all(&root_b).unwrap();
-
+        let (root_a, root_b) = (base.join("runner-a"), base.join("runner-b"));
+        for root in [&root_a, &root_b] {
+            std::fs::create_dir_all(root).unwrap();
+        }
         for round in 0..10 {
             let id = uuid::Uuid::new_v4();
             let dir = base.join(super::quest_temp_name(id));
             super::ensure_private_dir(&dir).unwrap();
-            let gate = std::sync::Arc::new((std::sync::Mutex::new((0usize, 0u8)), std::sync::Condvar::new()));
-            let (tx, rx) = std::sync::mpsc::channel();
-            let mut handles = Vec::with_capacity(16);
-            for _ in 0..16 {
-                let worker_gate = gate.clone();
-                let dir = dir.clone();
-                let root = root_a.clone();
-                let tx = tx.clone();
-                match std::thread::Builder::new().spawn(move || {
-                    let (lock, cvar) = &*worker_gate;
-                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    state.0 += 1;
-                    cvar.notify_all();
-                    let (state, _) = cvar
-                        .wait_timeout_while(state, Duration::from_secs(10), |s| s.1 == 0)
-                        .unwrap_or_else(|e| e.into_inner());
-                    if state.1 != 1 {
-                        return;
-                    }
-                    drop(state);
-                    let _ = tx.send(super::mark_private_temp_owner(&dir, id, &root));
-                }) {
-                    Ok(handle) => handles.push(handle),
-                    Err(error) => {
-                        let (lock, cvar) = &*gate;
-                        lock.lock().unwrap_or_else(|e| e.into_inner()).1 = 2;
-                        cvar.notify_all();
-                        panic!("round {round}: failed to spawn worker: {error}");
-                    }
-                }
-            }
-            drop(tx);
-            {
-                let (lock, cvar) = &*gate;
-                let (mut state, _) = cvar
-                    .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(10), |s| s.0 < 16)
-                    .unwrap();
-                if state.0 < 16 {
-                    state.1 = 2;
-                    cvar.notify_all();
-                    panic!("round {round}: only {}/16 workers reached start gate", state.0);
-                }
-                state.1 = 1;
-                cvar.notify_all();
-            }
-            let deadline = std::time::Instant::now() + Duration::from_secs(15);
-            for done in 0..16 {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                let res = rx
-                    .recv_timeout(left)
-                    .unwrap_or_else(|e| panic!("round {round}: worker {done}/16 did not finish in time: {e}"));
-                res.unwrap_or_else(|e| panic!("round {round}: concurrent mark failed: {e}"));
-            }
-            for handle in handles {
-                handle.join().unwrap();
-            }
+            let start = std::sync::Barrier::new(16);
+            let mark = || {
+                start.wait();
+                super::mark_private_temp_owner(&dir, id, &root_a)
+            };
+            let marked: Vec<_> = std::thread::scope(|scope| {
+                let workers = [(); 16].map(|()| scope.spawn(mark));
+                workers.into_iter().map(|worker| worker.join().unwrap()).collect()
+            });
+            assert!(marked.iter().all(Result::is_ok), "round {round}: {marked:?}");
             assert_eq!(super::private_temp_owner(&dir), Some((id, root_a.clone())));
-            let leftovers: Vec<_> = std::fs::read_dir(&dir)
-                .unwrap()
-                .filter_map(Result::ok)
-                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
-                .collect();
-            assert!(leftovers.is_empty(), "round {round}: leftover temp marker files: {leftovers:?}");
-            let other_id = uuid::Uuid::new_v4();
-            let wrong_id = super::mark_private_temp_owner(&dir, other_id, &root_a).unwrap_err();
-            assert_eq!(wrong_id.kind(), std::io::ErrorKind::AlreadyExists);
-            let wrong_root = super::mark_private_temp_owner(&dir, id, &root_b).unwrap_err();
-            assert_eq!(wrong_root.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "round {round}: only the marker may stay");
+            for (id, root) in [(uuid::Uuid::from_u128(id.as_u128() ^ 1), &root_a), (id, &root_b)] {
+                assert_eq!(super::mark_private_temp_owner(&dir, id, root).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+            }
         }
 
         let corrupt_id = uuid::Uuid::new_v4();
@@ -3848,6 +3786,7 @@ mod tests {
         std::fs::write(corrupt_dir.join(super::PRIVATE_TEMP_OWNER), "not-a-uuid\n").unwrap();
         let corrupt_err = super::mark_private_temp_owner(&corrupt_dir, corrupt_id, &root_a).unwrap_err();
         assert_eq!(corrupt_err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

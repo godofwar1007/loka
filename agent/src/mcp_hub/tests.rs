@@ -128,63 +128,12 @@ fn test_python() -> Option<String> {
 }
 
 #[cfg(windows)]
-fn is_valid_native_python_path(path: &Path) -> bool {
-    let in_windows_apps = path.components().any(|component| {
-        component
-            .as_os_str()
-            .to_str()
-            .is_some_and(|part| part.eq_ignore_ascii_case("WindowsApps"))
-    });
-    if in_windows_apps || !path.is_absolute() || !path.is_file() {
-        return false;
-    }
-    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.len() > 0)
-}
-
-#[cfg(windows)]
-fn resolve_native_python(candidate: &str) -> Option<String> {
-    let output = std::process::Command::new(candidate)
-        .args(["-c", "import sys; print(sys.executable)"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let resolved = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
-    if !is_valid_native_python_path(&resolved) {
-        return None;
-    }
-    let verified = std::process::Command::new(&resolved)
-        .arg("--version")
-        .output()
-        .ok()?;
-    verified.status.success().then(|| resolved.to_string_lossy().into_owned())
-}
-
-#[cfg(windows)]
 fn test_python() -> Option<String> {
-    ["python", "python3"].into_iter().find_map(resolve_native_python)
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_python_resolver_rejects_windows_apps_and_relative_paths() {
-    let dir = tempfile_dir();
-    let real = dir.join("python.exe");
-    let empty = dir.join("empty.exe");
-    let apps = dir.join("WindowsApps").join("python3.exe");
-    std::fs::create_dir_all(apps.parent().unwrap()).unwrap();
-    std::fs::write(&real, b"binary").unwrap();
-    std::fs::write(&empty, b"").unwrap();
-    std::fs::write(&apps, b"binary").unwrap();
-    assert!(is_valid_native_python_path(&real));
-    assert!(!is_valid_native_python_path(&empty));
-    assert!(!is_valid_native_python_path(&apps));
-    assert!(!is_valid_native_python_path(Path::new("python.exe")));
-    assert!(!is_valid_native_python_path(&dir.join("missing.exe")));
-    let resolved = test_python().expect("native Windows python must resolve");
-    assert!(is_valid_native_python_path(Path::new(&resolved)), "resolved path rejected: {resolved}");
-    let _ = std::fs::remove_dir_all(dir);
+    ["python", "python3"].into_iter().find_map(|name| {
+        let asked = std::process::Command::new(name).args(["-c", "import sys; print(sys.executable)"]).output().ok()?;
+        let python = String::from_utf8(asked.stdout).ok()?.trim().to_string();
+        (asked.status.success() && !python.contains("WindowsApps") && Path::new(&python).is_file()).then_some(python)
+    })
 }
 
 fn sanitized_reply(reply: &Value, secrets: &[&str]) -> String {

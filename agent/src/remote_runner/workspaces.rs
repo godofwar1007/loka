@@ -1360,270 +1360,159 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[tokio::test]
-    async fn b1_junction_malformed_marker_and_foreign_owner_stay_untouched_and_unmarked() {
-        let root = std::env::temp_dir().join(format!("loka-b1-runner-{}", Uuid::new_v4()));
-        let foreign_root = std::env::temp_dir().join(format!("loka-b1-foreign-{}", Uuid::new_v4()));
-        let sibling_temp = std::env::temp_dir().join(format!("loka-b1-sibling-temp-{}", Uuid::new_v4()));
-        let sibling_checkout = std::env::temp_dir().join(format!("loka-b1-sibling-co-{}", Uuid::new_v4()));
-        let sibling_session = std::env::temp_dir().join(format!("loka-b1-sibling-sess-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(root.join("workspaces").join("tasks")).unwrap();
-        std::fs::create_dir_all(&foreign_root).unwrap();
-        for sib in [&sibling_temp, &sibling_checkout, &sibling_session] {
-            std::fs::create_dir_all(sib.join("node_modules")).unwrap();
-            std::fs::write(sib.join("node_modules").join("sentinel.txt"), b"keep").unwrap();
+    struct Folders {
+        base: PathBuf,
+        kept: Vec<PathBuf>,
+        links: Vec<PathBuf>,
+    }
+
+    #[cfg(windows)]
+    impl Folders {
+        fn new() -> Self {
+            let base = std::env::temp_dir().join(format!("loka-linked-{}", Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&base).unwrap();
+            Self { base, kept: Vec::new(), links: Vec::new() }
         }
 
-        let linked_quest_id = Uuid::new_v4();
-        std::fs::create_dir_all(root.join("workspaces").join("tasks").join(linked_quest_id.to_string())).unwrap();
-        let linked_temp = crate::cli::private_temp_root().join(crate::cli::quest_temp_name(linked_quest_id));
-        crate::cli::link_folder(&sibling_temp, &linked_temp);
-
-        let linked_checkout_id = Uuid::new_v4();
-        let linked_checkout = root.join("workspaces").join("tasks").join(linked_checkout_id.to_string());
-        crate::cli::link_folder(&sibling_checkout, &linked_checkout);
-
-        let linked_session_id = Uuid::new_v4();
-        let linked_session = crate::cli::private_temp_root().join(crate::cli::session_temp_name(linked_session_id));
-        crate::cli::link_folder(&sibling_session, &linked_session);
-
-        let malformed_id = Uuid::new_v4();
-        std::fs::create_dir_all(root.join("workspaces").join("tasks").join(malformed_id.to_string())).unwrap();
-        let malformed_temp = crate::cli::private_temp_root().join(crate::cli::quest_temp_name(malformed_id));
-        std::fs::create_dir_all(malformed_temp.join("node_modules")).unwrap();
-        std::fs::write(malformed_temp.join("node_modules").join("sentinel.txt"), b"keep").unwrap();
-        std::fs::write(malformed_temp.join(".loka-owner"), "not-a-uuid\n").unwrap();
-
-        let foreign_id = Uuid::new_v4();
-        std::fs::create_dir_all(root.join("workspaces").join("tasks").join(foreign_id.to_string())).unwrap();
-        let foreign_temp = crate::cli::private_temp_root().join(crate::cli::quest_temp_name(foreign_id));
-        std::fs::create_dir_all(foreign_temp.join("node_modules")).unwrap();
-        std::fs::write(foreign_temp.join("node_modules").join("sentinel.txt"), b"keep").unwrap();
-        crate::cli::mark_private_temp_owner(&foreign_temp, foreign_id, &foreign_root).unwrap();
-
-        let prefix_collision_id = Uuid::new_v4();
-        let different_full_id = Uuid::from_u128(prefix_collision_id.as_u128() ^ 1);
-        assert_eq!(crate::cli::quest_temp_name(prefix_collision_id), crate::cli::quest_temp_name(different_full_id));
-        std::fs::create_dir_all(root.join("workspaces").join("tasks").join(prefix_collision_id.to_string())).unwrap();
-        let collision_temp = crate::cli::private_temp_root().join(crate::cli::quest_temp_name(prefix_collision_id));
-        std::fs::create_dir_all(collision_temp.join("node_modules")).unwrap();
-        std::fs::write(collision_temp.join("node_modules").join("sentinel.txt"), b"keep").unwrap();
-        crate::cli::mark_private_temp_owner(&collision_temp, different_full_id, &root).unwrap();
-
-        struct Cleanup {
-            links: Vec<PathBuf>,
-            dirs: Vec<PathBuf>,
+        fn temp(id: Uuid) -> PathBuf {
+            crate::cli::private_temp_root().join(crate::cli::quest_temp_name(id))
         }
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                for path in &self.links {
-                    let _ = std::fs::remove_dir(path);
-                }
-                for path in &self.dirs {
-                    let _ = std::fs::remove_dir_all(path);
-                }
+
+        fn keep(&mut self, dir: PathBuf) -> PathBuf {
+            std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+            std::fs::write(dir.join("node_modules").join("sentinel.txt"), b"keep").unwrap();
+            self.kept.push(dir.clone());
+            dir
+        }
+
+        fn link(&mut self, target: &Path, link: PathBuf) -> PathBuf {
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            crate::cli::link_folder(target, &link);
+            self.links.push(link.clone());
+            link
+        }
+
+        fn assert_untouched(&self) {
+            for dir in &self.kept {
+                assert!(dir.join("node_modules").join("sentinel.txt").is_file(), "{} was cleared", dir.display());
             }
         }
-        let _cleanup = Cleanup {
-            links: vec![linked_temp.clone(), linked_checkout.clone(), linked_session.clone()],
-            dirs: vec![
-                malformed_temp.clone(),
-                foreign_temp.clone(),
-                collision_temp.clone(),
-                sibling_temp.clone(),
-                sibling_checkout.clone(),
-                sibling_session.clone(),
-                root.clone(),
-                foreign_root.clone(),
-            ],
-        };
+    }
 
-        let found = find_quest_folders(&root);
-        assert!(found.unowned.iter().all(|p| p != &linked_temp && p != &malformed_temp && p != &foreign_temp));
-        assert!(found.quests.iter().all(|q| q.id != linked_checkout_id));
-        assert!(found.quests.iter().all(|q| q.temps.iter().all(|p| p != &linked_temp && p != &malformed_temp && p != &foreign_temp)));
-        assert!(
-            found.quests.iter().find(|q| q.id == prefix_collision_id).is_some_and(|q| q.temps.is_empty()),
-            "prefix collision quest must not claim another quest's temp folder"
-        );
-        assert!(own_session_temps(&root).iter().all(|(id, _)| *id != linked_session_id));
-
-        let _active_different = activate(&root, Uuid::new_v4(), &format!("tasks/{different_full_id}/world"));
-        let (api, _) = mock_api_knowing(linked_quest_id, vec![linked_quest_id, linked_checkout_id, malformed_id, foreign_id, prefix_collision_id]).await;
-        clear_with(&api, &root, Sweep::Caches, 0.0, NO_PROCESSES()).await.unwrap();
-        clear_with(&api, &root, Sweep::Pressure, 0.0, NO_PROCESSES()).await.unwrap();
-        assert_eq!(remove_quest_temp(&root, linked_quest_id).await, None);
-        assert_eq!(remove_quest_temp(&root, malformed_id).await, None);
-        assert_eq!(remove_quest_temp(&root, foreign_id).await, None);
-        assert_eq!(remove_quest_temp(&root, prefix_collision_id).await, None);
-        assert_eq!(remove_verified_temp_dir(linked_session.clone(), linked_session_id, &root).await, None);
-
-        assert!(sibling_temp.join("node_modules").join("sentinel.txt").is_file());
-        assert!(!sibling_temp.join(".loka-owner").exists(), "junction sibling must stay unmarked");
-        assert!(sibling_checkout.join("node_modules").join("sentinel.txt").is_file());
-        assert!(!sibling_checkout.join(".loka-owner").exists());
-        assert!(sibling_session.join("node_modules").join("sentinel.txt").is_file());
-        assert!(malformed_temp.join("node_modules").join("sentinel.txt").is_file());
-        assert_eq!(std::fs::read_to_string(malformed_temp.join(".loka-owner")).unwrap(), "not-a-uuid\n");
-        assert!(foreign_temp.join("node_modules").join("sentinel.txt").is_file());
-        assert!(collision_temp.join("node_modules").join("sentinel.txt").is_file());
-        assert_eq!(crate::cli::private_temp_owner(&collision_temp), Some((different_full_id, root.clone())));
+    #[cfg(windows)]
+    impl Drop for Folders {
+        fn drop(&mut self) {
+            for link in &self.links {
+                let _ = std::fs::remove_dir(link);
+            }
+            for dir in self.links.iter().chain(&self.kept).chain([&self.base]) {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
     }
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn b1_mark_owner_match_intermediate_junctions_and_mid_flight_change_stay_untouched() {
-        let base = std::env::temp_dir().join(format!("loka-b1-extra-{}", Uuid::new_v4().simple()));
-        let root_a = base.join("runner-a");
-        let root_b = base.join("runner-b");
-        let sibling_ws = base.join("sibling-ws");
-        let sibling_tasks = base.join("sibling-tasks");
-        let sibling_sub = base.join("sibling-sub");
-        let sibling_temp_home = base.join("sibling-temp-home");
-        let sibling_swap = base.join("sibling-swap");
-        for dir in [&root_a, &root_b, &sibling_ws, &sibling_tasks, &sibling_sub, &sibling_temp_home, &sibling_swap] {
+    async fn linked_malformed_and_foreign_quest_folders_stay_untouched_and_unmarked() {
+        let mut folders = Folders::new();
+        let (root, foreign_root) = (folders.base.join("runner"), folders.base.join("foreign-runner"));
+        let tasks = root.join("workspaces").join("tasks");
+        let [linked, linked_checkout, linked_session, malformed, foreign, collision] = [(); 6].map(|()| Uuid::new_v4());
+        let same_prefix = Uuid::from_u128(collision.as_u128() ^ 1);
+        assert_eq!(Folders::temp(collision), Folders::temp(same_prefix));
+        for dir in [linked, malformed, foreign, collision].map(|id| tasks.join(id.to_string())).iter().chain([&foreign_root]) {
             std::fs::create_dir_all(dir).unwrap();
         }
-
-        let id_a = Uuid::new_v4();
-        let id_collision = Uuid::from_u128(id_a.as_u128() ^ 1);
-        let temp_a = crate::cli::private_temp_root().join(crate::cli::quest_temp_name(id_a));
-        std::fs::create_dir_all(temp_a.join("node_modules")).unwrap();
-        std::fs::write(temp_a.join("node_modules").join("sentinel.txt"), b"keep-a").unwrap();
-
-        let root_ws_link = base.join("runner-ws-link");
-        std::fs::create_dir_all(&root_ws_link).unwrap();
-        let ws_task_id = Uuid::new_v4();
-        std::fs::create_dir_all(sibling_ws.join("tasks").join(ws_task_id.to_string()).join("node_modules")).unwrap();
-        std::fs::write(sibling_ws.join("tasks").join(ws_task_id.to_string()).join("node_modules").join("sentinel.txt"), b"keep-ws").unwrap();
-        let ws_junction = root_ws_link.join("workspaces");
-        crate::cli::link_folder(&sibling_ws, &ws_junction);
-
-        let root_tasks_link = base.join("runner-tasks-link");
-        std::fs::create_dir_all(root_tasks_link.join("workspaces")).unwrap();
-        let tasks_task_id = Uuid::new_v4();
-        std::fs::create_dir_all(sibling_tasks.join(tasks_task_id.to_string()).join("node_modules")).unwrap();
-        std::fs::write(sibling_tasks.join(tasks_task_id.to_string()).join("node_modules").join("sentinel.txt"), b"keep-tasks").unwrap();
-        let tasks_junction = root_tasks_link.join("workspaces").join("tasks");
-        crate::cli::link_folder(&sibling_tasks, &tasks_junction);
-
-        let sub_task_id = Uuid::new_v4();
-        std::fs::create_dir_all(root_a.join("workspaces").join("tasks").join(sub_task_id.to_string())).unwrap();
-        std::fs::create_dir_all(sibling_sub.join("node_modules")).unwrap();
-        std::fs::write(sibling_sub.join("node_modules").join("sentinel.txt"), b"keep-sub").unwrap();
-        let sub_junction = root_a.join("workspaces").join("tasks").join(sub_task_id.to_string()).join("sub");
-        crate::cli::link_folder(&sibling_sub, &sub_junction);
-
-        let linked_temp_id = Uuid::new_v4();
-        let sibling_quest_temp = sibling_temp_home.join(crate::cli::quest_temp_name(linked_temp_id));
-        std::fs::create_dir_all(sibling_quest_temp.join("node_modules")).unwrap();
-        std::fs::write(sibling_quest_temp.join("node_modules").join("sentinel.txt"), b"keep-temp-home").unwrap();
-        crate::cli::mark_private_temp_owner(&sibling_quest_temp, linked_temp_id, &root_a).unwrap();
-        let linked_temp_home = base.join("linked-temp-home");
-        crate::cli::link_folder(&sibling_temp_home, &linked_temp_home);
-
-        let swap_marker_id = Uuid::new_v4();
-        let swap_marker_other = Uuid::from_u128(swap_marker_id.as_u128() ^ 1);
-        let swap_marker_dir = crate::cli::private_temp_root().join(crate::cli::quest_temp_name(swap_marker_id));
-        std::fs::create_dir_all(&swap_marker_dir).unwrap();
-        std::fs::write(swap_marker_dir.join("sentinel.txt"), b"keep-marker-swap").unwrap();
-        crate::cli::mark_private_temp_owner(&swap_marker_dir, swap_marker_id, &root_a).unwrap();
-
-        let swap_link_id = Uuid::new_v4();
-        let swap_link_dir = crate::cli::private_temp_root().join(crate::cli::quest_temp_name(swap_link_id));
-        let swap_link_moved = base.join("moved-aside");
-        std::fs::create_dir_all(&swap_link_dir).unwrap();
-        std::fs::write(swap_link_dir.join("sentinel.txt"), b"keep-real").unwrap();
-        crate::cli::mark_private_temp_owner(&swap_link_dir, swap_link_id, &root_a).unwrap();
-        std::fs::write(sibling_swap.join("keep.txt"), b"keep-sibling-swap").unwrap();
-
-        struct Cleanup {
-            links: Vec<PathBuf>,
-            dirs: Vec<PathBuf>,
+        let session_temp = crate::cli::private_temp_root().join(crate::cli::session_temp_name(linked_session));
+        let targets = ["temp", "checkout", "session"].map(|name| folders.keep(folders.base.join(name)));
+        for (target, link) in targets.iter().zip([Folders::temp(linked), tasks.join(linked_checkout.to_string()), session_temp.clone()]) {
+            folders.link(target, link);
         }
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                for path in &self.links {
-                    let _ = std::fs::remove_dir(path);
-                }
-                for path in &self.dirs {
-                    let _ = std::fs::remove_dir_all(path);
-                }
+        let temps = [malformed, foreign, collision].map(|id| folders.keep(Folders::temp(id)));
+        std::fs::write(temps[0].join(".loka-owner"), "not-a-uuid\n").unwrap();
+        crate::cli::mark_private_temp_owner(&temps[1], foreign, &foreign_root).unwrap();
+        crate::cli::mark_private_temp_owner(&temps[2], same_prefix, &root).unwrap();
+
+        let found = find_quest_folders(&root);
+        let refused = [Folders::temp(linked), temps[0].clone(), temps[1].clone()];
+        assert!(found.unowned.iter().all(|dir| !refused.contains(dir)));
+        assert!(found.quests.iter().all(|quest| quest.id != linked_checkout && quest.temps.iter().all(|dir| !refused.contains(dir))));
+        assert!(
+            found.quests.iter().find(|quest| quest.id == collision).is_some_and(|quest| quest.temps.is_empty()),
+            "a quest must not claim the temp folder of another quest with the same prefix"
+        );
+        assert!(own_session_temps(&root).iter().all(|(id, _)| *id != linked_session));
+
+        let _active = activate(&root, Uuid::new_v4(), &format!("tasks/{same_prefix}/world"));
+        let (api, _) = mock_api_knowing(linked, vec![linked, linked_checkout, malformed, foreign, collision]).await;
+        for sweep in [Sweep::Caches, Sweep::Pressure] {
+            clear_with(&api, &root, sweep, 0.0, NO_PROCESSES()).await.unwrap();
+        }
+        for id in [linked, malformed, foreign, collision] {
+            assert_eq!(remove_quest_temp(&root, id).await, None);
+        }
+        assert_eq!(remove_verified_temp_dir(session_temp, linked_session, &root).await, None);
+
+        folders.assert_untouched();
+        assert!(targets.iter().all(|target| !target.join(".loka-owner").exists()), "the target of a link must stay unmarked");
+        assert_eq!(std::fs::read_to_string(temps[0].join(".loka-owner")).unwrap(), "not-a-uuid\n");
+        assert_eq!(crate::cli::private_temp_owner(&temps[2]), Some((same_prefix, root.clone())));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn links_on_the_way_and_changes_during_a_removal_leave_every_folder_alone() {
+        let mut folders = Folders::new();
+        let [root, linked_workspaces, linked_tasks] = ["runner", "linked-workspaces", "linked-tasks"].map(|name| folders.base.join(name));
+        let [in_workspaces, in_tasks, in_quest, in_temp_home, remarked, swapped] = [(); 6].map(|()| Uuid::new_v4());
+        std::fs::create_dir_all(&root).unwrap();
+
+        let workspaces = folders.base.join("workspaces");
+        folders.keep(workspaces.join("tasks").join(in_workspaces.to_string()));
+        folders.link(&workspaces, linked_workspaces.join("workspaces"));
+        let tasks = folders.base.join("tasks");
+        folders.keep(tasks.join(in_tasks.to_string()));
+        folders.link(&tasks, linked_tasks.join("workspaces").join("tasks"));
+        let sub = folders.keep(folders.base.join("sub"));
+        folders.link(&sub, root.join("workspaces").join("tasks").join(in_quest.to_string()).join("sub"));
+        for (runner, id) in [(&linked_workspaces, in_workspaces), (&linked_tasks, in_tasks)] {
+            assert!(find_quest_folders(runner).quests.is_empty());
+            let (api, _) = mock_api_knowing(id, vec![id]).await;
+            for sweep in [Sweep::Caches, Sweep::Everything] {
+                clear_with(&api, runner, sweep, 0.0, NO_PROCESSES()).await.unwrap();
             }
         }
-        let _cleanup = Cleanup {
-            links: vec![
-                ws_junction.clone(),
-                tasks_junction.clone(),
-                sub_junction.clone(),
-                linked_temp_home.clone(),
-                swap_link_dir.clone(),
-            ],
-            dirs: vec![temp_a.clone(), swap_marker_dir.clone(), swap_link_dir.clone(), base.clone()],
-        };
+        let (api, _) = mock_api_knowing(in_quest, vec![]).await;
+        clear_with(&api, &root, Sweep::Caches, 0.0, NO_PROCESSES()).await.unwrap();
 
-        crate::cli::mark_private_temp_owner(&temp_a, id_a, &root_a).unwrap();
-        crate::cli::mark_private_temp_owner(&temp_a, id_a, &root_a).unwrap();
-        let err_id = crate::cli::mark_private_temp_owner(&temp_a, id_collision, &root_a).unwrap_err();
-        assert_eq!(err_id.kind(), std::io::ErrorKind::AlreadyExists);
-        let err_owner = crate::cli::mark_private_temp_owner(&temp_a, id_a, &root_b).unwrap_err();
-        assert_eq!(err_owner.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(crate::cli::private_temp_owner(&temp_a), Some((id_a, root_a.clone())));
+        let temp_home = folders.base.join("temp-home");
+        let name = crate::cli::quest_temp_name(in_temp_home);
+        let marked = folders.keep(temp_home.join(&name));
+        crate::cli::mark_private_temp_owner(&marked, in_temp_home, &root).unwrap();
+        let through_a_link = folders.link(&temp_home, folders.base.join("linked-temp-home")).join(&name);
+        assert_eq!(crate::cli::inspect_private_temp_owner(&through_a_link), crate::cli::PrivateTempOwner::Invalid);
+        assert!(crate::cli::mark_private_temp_owner(&through_a_link, in_temp_home, &root).is_err());
+        assert_eq!(remove_verified_temp_dir(through_a_link, in_temp_home, &root).await, None);
 
-        assert!(find_quest_folders(&root_ws_link).quests.is_empty());
-        assert!(find_quest_folders(&root_tasks_link).quests.is_empty());
-        let (api_ws, _) = mock_api_knowing(ws_task_id, vec![ws_task_id]).await;
-        clear_with(&api_ws, &root_ws_link, Sweep::Caches, 0.0, NO_PROCESSES()).await.unwrap();
-        clear_with(&api_ws, &root_ws_link, Sweep::Everything, 0.0, NO_PROCESSES()).await.unwrap();
-        let (api_tasks, _) = mock_api_knowing(tasks_task_id, vec![tasks_task_id]).await;
-        clear_with(&api_tasks, &root_tasks_link, Sweep::Caches, 0.0, NO_PROCESSES()).await.unwrap();
-        clear_with(&api_tasks, &root_tasks_link, Sweep::Everything, 0.0, NO_PROCESSES()).await.unwrap();
-        let (api_sub, _) = mock_api_knowing(sub_task_id, vec![]).await;
-        clear_with(&api_sub, &root_a, Sweep::Caches, 0.0, NO_PROCESSES()).await.unwrap();
+        let dir = folders.keep(Folders::temp(remarked));
+        crate::cli::mark_private_temp_owner(&dir, remarked, &root).unwrap();
+        let marker = format!("{}\n{}\n", Uuid::from_u128(remarked.as_u128() ^ 1), root.display());
+        let removed = quest_storage::remove_verified_temp_dir_with(dir.clone(), remarked, &root, move || async move {
+            std::fs::write(dir.join(crate::cli::PRIVATE_TEMP_OWNER), marker).unwrap();
+        });
+        assert_eq!(removed.await, None);
 
-        let linked_temp_via_home = linked_temp_home.join(crate::cli::quest_temp_name(linked_temp_id));
-        assert_eq!(crate::cli::inspect_private_temp_owner(&linked_temp_via_home), crate::cli::PrivateTempOwner::Invalid);
-        assert!(crate::cli::mark_private_temp_owner(&linked_temp_via_home, linked_temp_id, &root_a).is_err());
-        assert_eq!(remove_verified_temp_dir(linked_temp_via_home, linked_temp_id, &root_a).await, None);
-
-        let swap_marker_for_hook = swap_marker_dir.clone();
-        let root_a_for_hook = root_a.clone();
-        let res_marker = quest_storage::remove_verified_temp_dir_with(
-            swap_marker_dir.clone(),
-            swap_marker_id,
-            &root_a,
-            move || async move {
-                std::fs::write(
-                    swap_marker_for_hook.join(crate::cli::PRIVATE_TEMP_OWNER),
-                    format!("{swap_marker_other}\n{}\n", root_a_for_hook.display()),
-                )
-                .unwrap();
-            },
-        )
-        .await;
-        assert_eq!(res_marker, None);
-
-        let swap_link_for_hook = swap_link_dir.clone();
-        let swap_moved_for_hook = swap_link_moved.clone();
-        let sibling_swap_for_hook = sibling_swap.clone();
-        let res_link = quest_storage::remove_verified_temp_dir_with(
-            swap_link_dir.clone(),
-            swap_link_id,
-            &root_a,
-            move || async move {
-                std::fs::rename(&swap_link_for_hook, &swap_moved_for_hook).unwrap();
-                crate::cli::link_folder(&sibling_swap_for_hook, &swap_link_for_hook);
-            },
-        )
-        .await;
-        assert_eq!(res_link, None);
-
-        assert!(sibling_ws.join("tasks").join(ws_task_id.to_string()).join("node_modules").join("sentinel.txt").is_file());
-        assert!(sibling_tasks.join(tasks_task_id.to_string()).join("node_modules").join("sentinel.txt").is_file());
-        assert!(sibling_sub.join("node_modules").join("sentinel.txt").is_file());
-        assert!(sibling_quest_temp.join("node_modules").join("sentinel.txt").is_file());
-        assert!(swap_marker_dir.join("sentinel.txt").is_file());
-        assert!(sibling_swap.join("keep.txt").is_file());
+        let dir = Folders::temp(swapped);
+        std::fs::create_dir_all(&dir).unwrap();
+        folders.links.push(dir.clone());
+        crate::cli::mark_private_temp_owner(&dir, swapped, &root).unwrap();
+        let (target, moved) = (folders.keep(folders.base.join("swap-target")), folders.base.join("moved-aside"));
+        let removed = quest_storage::remove_verified_temp_dir_with(dir.clone(), swapped, &root, move || async move {
+            std::fs::rename(&dir, &moved).unwrap();
+            crate::cli::link_folder(&target, &dir);
+        });
+        assert_eq!(removed.await, None);
+        folders.assert_untouched();
     }
 
     #[tokio::test]
