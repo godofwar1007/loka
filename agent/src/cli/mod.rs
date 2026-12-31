@@ -522,7 +522,7 @@ pub(crate) fn inspect_private_temp_owner(dir: &Path) -> PrivateTempOwner {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return PrivateTempOwner::Missing,
         Err(_) => return PrivateTempOwner::Invalid,
     };
-    if !meta.is_file() || meta.file_type().is_symlink() {
+    if loka_shared::platform::STRICT_ROOT_VERIFICATION && (!meta.is_file() || meta.file_type().is_symlink()) {
         return PrivateTempOwner::Invalid;
     }
     let Ok(text) = std::fs::read_to_string(&marker) else {
