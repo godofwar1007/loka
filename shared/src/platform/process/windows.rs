@@ -1591,12 +1591,11 @@ mod tests {
         assert!(in_the_quest.into_iter().chain(others).all(is_process_alive));
 
         quest_one.terminate();
-        let _ = second.wait().await;
         assert!(in_the_quest.into_iter().all(wait_until_dead), "{in_the_quest:?} survived the end of their quest job");
         assert!(others.into_iter().all(is_process_alive), "peer quest, chat or MCP server {others:?} was stopped with another quest");
 
         runner_job.terminate();
-        for child in [&mut peer, &mut chat, &mut mcp] {
+        for child in [&mut second, &mut peer, &mut chat, &mut mcp] {
             let _ = child.wait().await;
         }
         assert!(others.into_iter().all(wait_until_dead), "peer quest, chat or MCP server {others:?} survived the runner job");

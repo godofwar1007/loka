@@ -3759,21 +3759,28 @@ mod tests {
         for root in [&root_a, &root_b] {
             std::fs::create_dir_all(root).unwrap();
         }
-        for round in 0..10 {
+        for round in 0..200 {
             let id = uuid::Uuid::new_v4();
             let dir = base.join(super::quest_temp_name(id));
             super::ensure_private_dir(&dir).unwrap();
-            let start = std::sync::Barrier::new(16);
+            let start = std::sync::Barrier::new(18);
             let mark = || {
                 start.wait();
                 super::mark_private_temp_owner(&dir, id, &root_a)
             };
-            let marked: Vec<_> = std::thread::scope(|scope| {
+            let watch = || {
+                start.wait();
+                let end = std::time::Instant::now() + Duration::from_secs(10);
+                while !dir.join(super::PRIVATE_TEMP_OWNER).exists() && std::time::Instant::now() < end {}
+                super::private_temp_owner(&dir)
+            };
+            let (marked, seen) = std::thread::scope(|scope| {
+                let watchers = [(); 2].map(|()| scope.spawn(watch));
                 let workers = [(); 16].map(|()| scope.spawn(mark));
-                workers.into_iter().map(|worker| worker.join().unwrap()).collect()
+                (workers.map(|worker| worker.join().unwrap()), watchers.map(|watcher| watcher.join().unwrap()))
             });
             assert!(marked.iter().all(Result::is_ok), "round {round}: {marked:?}");
-            assert_eq!(super::private_temp_owner(&dir), Some((id, root_a.clone())));
+            assert_eq!(seen, [(); 2].map(|()| Some((id, root_a.clone()))), "round {round}: a half written marker was visible");
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "round {round}: only the marker may stay");
             for (id, root) in [(uuid::Uuid::from_u128(id.as_u128() ^ 1), &root_a), (id, &root_b)] {
                 assert_eq!(super::mark_private_temp_owner(&dir, id, root).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
