@@ -1322,6 +1322,7 @@ mod windows {
         let (mut launcher, _user_guard) = ProcessTreeGuard::spawn_std_hidden(&mut launcher).unwrap();
         let [user] = wait_pids(&user_pid, || "the program of the user did not start".into());
         assert!(wait_for(|| launcher.try_wait().unwrap().is_some()) && user.runs(), "the program of the user is an orphan and runs");
+        drop(launcher);
 
         let lease = api.give(job);
         let mut runner = cli_runner(&place, &api, id, &[]);
