@@ -1033,8 +1033,8 @@ mod tests {
     fn claude_rule_path_formats_windows_drive_paths_and_rejects_unrepresentable_ones() {
         assert_eq!(claude_rule_path(r"C:\dev\x").as_deref(), Some("//c/dev/x"));
         assert_eq!(claude_rule_path(r"c:\dev\x\").as_deref(), Some("//c/dev/x"));
-        assert_eq!(claude_rule_path(r"D:\Users\Parth\Skill.md").as_deref(), Some("//d/Users/Parth/Skill.md"));
-        assert_eq!(claude_rule_path("D:/Users/Parth/Skill.md").as_deref(), Some("//d/Users/Parth/Skill.md"));
+        assert_eq!(claude_rule_path(r"D:\Users\Example\Skill.md").as_deref(), Some("//d/Users/Example/Skill.md"));
+        assert_eq!(claude_rule_path("D:/Users/Example/Skill.md").as_deref(), Some("//d/Users/Example/Skill.md"));
         assert_eq!(claude_rule_path(r"\\?\C:\dev\x").as_deref(), Some("//c/dev/x"));
         assert_eq!(claude_rule_path(r"\\?\C:\dev\x\").as_deref(), Some("//c/dev/x"));
         assert_eq!(claude_rule_path(r"C:\").as_deref(), Some("//c"));

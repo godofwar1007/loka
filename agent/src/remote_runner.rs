@@ -8536,12 +8536,12 @@ providers:
     fn every_quest_cli_starts_inside_its_quest_windows_job_helper() {
         std::env::set_var("WORLD_TASK_SANDBOX", "off");
         std::env::set_var("WORLD_ENABLE_OPENCODE", "1");
-        if let Some(temp) = std::env::var_os("K4_PRIVATE_TEMP_ROOT") {
+        if let Some(temp) = std::env::var_os("EVERY_CLI_TEMP_ROOT") {
             std::env::set_var("LOKA_PRIVATE_TEMP_ROOT", temp);
         }
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         runtime.block_on(async {
-            let root = std::env::temp_dir().join(format!("loka-k4-{}", Uuid::new_v4().simple()));
+            let root = std::env::temp_dir().join(format!("loka-every-cli-{}", Uuid::new_v4().simple()));
             std::fs::create_dir_all(root.join("workspaces")).unwrap();
             std::fs::create_dir_all(root.join("skills")).unwrap();
             std::fs::create_dir_all(root.join("uploads")).unwrap();
@@ -8717,7 +8717,7 @@ providers:
     fn every_quest_cli_starts_inside_its_quest_windows_job() {
         use std::os::windows::process::CommandExt;
 
-        let dir = std::env::temp_dir().join(format!("loka-k4-bin-{}", Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!("loka-every-cli-bin-{}", Uuid::new_v4().simple()));
         let bin_dir = dir.join("bin");
         let temp_dir = dir.join("temp");
         std::fs::create_dir_all(&bin_dir).unwrap();
@@ -8748,7 +8748,7 @@ providers:
                 "--nocapture",
             ])
             .env("PATH", joined_path)
-            .env("K4_PRIVATE_TEMP_ROOT", &temp_dir)
+            .env("EVERY_CLI_TEMP_ROOT", &temp_dir)
             .creation_flags(0x0800_0000)
             .stdin(std::process::Stdio::null())
             .output()
