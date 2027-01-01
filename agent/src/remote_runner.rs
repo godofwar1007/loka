@@ -3189,7 +3189,7 @@ async fn execute_job_inner(
         && warm::supports_model(&job.cli, opts.model)
         && (!job.metered || warm::reports_usage(&job.cli))
         && warm.enabled();
-    let cli = async {
+    let cli = Box::pin(async {
         if warm_turn {
             let (result, timing) = match warm.turn(&job.cli, job.session_id, job.previous_run_id, job.run_id, &opts).await {
                 Err(e) if crate::acp::is_unoffered(&e) => return cli::run(&job.cli, opts).await,
@@ -3216,7 +3216,7 @@ async fn execute_job_inner(
         } else {
             cli::run_compacting(&job.cli, opts, compact_first).await
         }
-    };
+    });
     let cli = async {
         if compaction_turn { cli::timed_compaction(cli).await } else { cli.await }
     };
