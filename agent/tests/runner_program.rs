@@ -1,7 +1,7 @@
 use loka_shared::platform::ipc::{connect_within, SyncIpcStream};
-use loka_shared::platform::process::is_process_alive;
 #[cfg(unix)]
-use loka_shared::platform::process::{identify_processes, terminate_checked_blocking};
+use loka_shared::platform::process::terminate_checked_blocking;
+use loka_shared::platform::process::{is_process_alive, process_start, ProcessId};
 #[cfg(windows)]
 use loka_shared::platform::process::ProcessTreeGuard;
 use loka_shared::platform::HOME_VAR;
@@ -504,13 +504,19 @@ fn nothing_is_left_behind(root: impl Fn(&Place) -> PathBuf) {
             .env("WORLD_RUNNER_ROOT", root(&place))
             .env("WORLD_RUNNER_REPOSITORIES", json!({ "test/world": repo }).to_string());
     });
-    let mut left = Vec::new();
-    for (quest, temp) in quests.iter().zip(&temps) {
+    let mut servers = [None, None];
+    let started = wait_for(|| {
+        for (server, temp) in servers.iter_mut().zip(&temps).filter(|(server, _)| server.is_none()) {
+            *server = std::fs::read_to_string(temp.join("server.pid")).ok().and_then(|pid| pid.parse().ok()).map(Leftover::of);
+        }
+        servers.iter().all(Option::is_some)
+    });
+    assert!(started, "a server did not start\n{}", runner.text());
+    let left = servers.map(Option::unwrap);
+    for quest in &quests {
         let lease = quest["lease_id"].as_str().unwrap();
         let result = api.wait(lease, &runner);
         assert_eq!((result["output"].as_str(), result["exit_code"].as_i64()), (Some("the shell ended with 0"), Some(0)), "{result}\n{}", runner.text());
-        let server: u32 = std::fs::read_to_string(temp.join("server.pid")).unwrap().parse().unwrap();
-        left.push(Leftover(server));
     }
     let until = Instant::now() + Duration::from_secs(20);
     while left.iter().any(Leftover::runs) && Instant::now() < until {
@@ -576,18 +582,24 @@ fn t3_code_servers_are_only_asked_for_where_their_secrets_stay_private() {
     assert_eq!(api.asked.t3_calls.load(Ordering::SeqCst), cfg!(unix), "{}", runner.text());
 }
 
-struct Leftover(u32);
+struct Leftover(ProcessId);
 
 impl Leftover {
+    fn of(pid: u32) -> Self {
+        let started_at = process_start(pid);
+        assert!(started_at.is_some() || !is_process_alive(pid), "the start time of process {pid} cannot be read");
+        Self(ProcessId { pid, started_at })
+    }
+
     fn runs(&self) -> bool {
-        is_process_alive(self.0)
+        is_process_alive(self.0.pid) && self.0.still_matches()
     }
 }
 
 #[cfg(unix)]
 impl Drop for Leftover {
     fn drop(&mut self) {
-        terminate_checked_blocking(&identify_processes([self.0]), Duration::ZERO);
+        terminate_checked_blocking(&[self.0], Duration::ZERO);
     }
 }
 
@@ -1002,7 +1014,7 @@ if ($ids -contains RUNNER) { exit 9 }
         let text = |file: &Path| std::fs::read_to_string(file).unwrap_or_default();
         let logs = format!("{}\n{}\n{host_errors}", text(&log_file), text(&err_file));
         assert!(wait_for(|| api.result_of(&lease).is_some()), "no completion after {events} (host status={status:?}):\n{logs}");
-        let programs = read_pids(&marker).into_iter().map(Leftover).collect();
+        let programs = read_pids(&marker).into_iter().map(Leftover::of).collect();
         CtrlRound { status, result: api.result_of(&lease).unwrap(), programs, logs, _guard }
     }
 
@@ -1092,7 +1104,7 @@ if ($ids -contains RUNNER) { exit 9 }
             panic!("{} never held {N} pids:\n{}", path.display(), context());
         }
         let pids = read_pids(path);
-        std::array::from_fn(|at| Leftover(pids[at]))
+        std::array::from_fn(|at| Leftover::of(pids[at]))
     }
 
     fn wait_pid(path: &Path, runner: &Runner) -> Leftover {
@@ -1340,13 +1352,13 @@ if ($ids -contains RUNNER) { exit 9 }
         let reply = std::fs::read_to_string(&reply_file).expect("shim reply written");
         assert!(reply.contains("ping"), "shared MCP server did not answer tools/list: {reply}");
 
-        assert!(wait_for(|| !quest_srv.runs()), "quest server {} survived quest end", quest_srv.0);
+        assert!(wait_for(|| !quest_srv.runs()), "quest server {} survived quest end", quest_srv.0.pid);
         std::thread::sleep(Duration::from_millis(800));
-        assert!(mcp_srv.runs(), "shared MCP server {} died when quest ended:\n{}", mcp_srv.0, runner.text());
+        assert!(mcp_srv.runs(), "shared MCP server {} died when quest ended:\n{}", mcp_srv.0.pid, runner.text());
 
         runner.kill_and_reap();
         wait_within(Duration::from_secs(5), || !mcp_srv.runs());
-        assert!(!mcp_srv.runs(), "shared MCP server {} survived hard runner kill after 5s", mcp_srv.0);
+        assert!(!mcp_srv.runs(), "shared MCP server {} survived hard runner kill after 5s", mcp_srv.0.pid);
     }
 
     fn run_bounded_host(command: &mut Command, err_path: &Path, limit: Duration) -> (ExitStatus, String, ProcessTreeGuard) {
