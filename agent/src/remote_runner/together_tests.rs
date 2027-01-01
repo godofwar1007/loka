@@ -35,10 +35,6 @@ fn plays_its_part() {
             on_a_runtime(prove_it());
             0
         }
-        "speed" => {
-            on_a_runtime(time_it());
-            0
-        }
         "quest" => next("shell"),
         "shell" => next("tool"),
         "tool" => {
@@ -74,26 +70,19 @@ fn serve_a_small_mcp_server() {
     }
 }
 
-fn alone(part: &str) -> String {
+fn alone(part: &str) {
     let mut command = std::process::Command::new(this_program());
     command.args(["--exact", NAME, "--nocapture"]).env(PART, part);
     let (ended, end) = std::sync::mpsc::channel();
     std::thread::spawn(move || ended.send(command.output()));
     let output = end.recv_timeout(PATIENCE * 10).expect("this part did not end in time").unwrap();
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let text = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success() && text.contains(DONE), "{text}\n{}", String::from_utf8_lossy(&output.stderr));
-    text
 }
 
 #[test]
 fn each_quest_reaches_only_its_own_tools_and_a_stranger_reaches_none() {
     alone("proof");
-}
-
-#[test]
-#[ignore = "prints how long one tool call takes, run it alone"]
-fn how_long_one_tool_call_takes() {
-    println!("{}", alone("speed"));
 }
 
 struct Program {
@@ -243,39 +232,4 @@ async fn prove_it() {
     let refused = stranger.ask(1, "tools/call", json!({ "name": "who", "arguments": {} })).await;
     assert!(refused.get("error").is_some() && refused.get("result").is_none(), "{refused}");
     stranger.end().await;
-}
-
-async fn time_it() {
-    let api = an_api_that_repeats_who_asked().await;
-    let socket = listen_for_mcp_at(api.clone(), new_socket("speed")).await.unwrap();
-    let quest = Quest::open("speed");
-    let mut program = quest.start(&["mcp".into(), "runner".into()], &socket);
-    let mut times = Vec::new();
-    for id in 0..220 {
-        let asked = Instant::now();
-        program.ask(id, "tools/list", json!({})).await;
-        times.push(asked.elapsed());
-    }
-    let mut times = times.split_off(20);
-    times.sort();
-    println!("one tool call through the relay: median {:?}, 95% {:?}, slowest {:?}", times[100], times[190], times[199]);
-    let mut direct = Vec::new();
-    for id in 0..200 {
-        let request = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/list", "params": {} });
-        let asked = Instant::now();
-        assert!(matches!(api.mcp(quest.lease, &quest.token, &request).await, Ok(McpReply::Body(_))));
-        direct.push(asked.elapsed());
-    }
-    direct.sort();
-    println!("of that, the call to the API: median {:?}, 95% {:?}", direct[100], direct[190]);
-    let mut lookups: Vec<Duration> = (0..200)
-        .map(|_| {
-            let asked = Instant::now();
-            let _ = cli::parent_pid_checked(std::process::id());
-            asked.elapsed()
-        })
-        .collect();
-    lookups.sort();
-    println!("one parent lookup: median {:?}, slowest {:?}", lookups[100], lookups[199]);
-    program.end().await;
 }
