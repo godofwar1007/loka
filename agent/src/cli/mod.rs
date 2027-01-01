@@ -754,6 +754,14 @@ pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     builder.create(dir)
 }
 
+pub(crate) async fn create_private_dir_async(dir: &Path) -> std::io::Result<()> {
+    let mut builder = tokio::fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir).await
+}
+
 fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     loka_shared::platform::create_dir_with_private_acl(dir)?;
     let mut builder = std::fs::DirBuilder::new();
