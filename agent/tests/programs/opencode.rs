@@ -1,17 +1,8 @@
+mod own_output;
+
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
-
-#[cfg(windows)]
-fn keep_own_output() {
-    use std::os::windows::io::AsRawHandle;
-    extern "system" {
-        fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
-    }
-    for handle in [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()] {
-        unsafe { SetHandleInformation(handle, 1, 0) };
-    }
-}
 
 #[cfg(windows)]
 fn ignore_console_ctrl() {
@@ -25,9 +16,6 @@ fn ignore_console_ctrl() {
 }
 
 #[cfg(unix)]
-fn keep_own_output() {}
-
-#[cfg(unix)]
 fn ignore_console_ctrl() {}
 
 fn main() {
@@ -39,7 +27,7 @@ fn main() {
     if std::env::args().nth(1).as_deref() != Some("run") {
         return;
     }
-    keep_own_output();
+    own_output::keep_own_output();
     let mut prompt = String::new();
     std::io::stdin().read_to_string(&mut prompt).unwrap();
     let field = |name: &str| prompt.lines().find_map(|line| line.strip_prefix(name)).map(str::to_string);

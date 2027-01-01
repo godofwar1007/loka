@@ -1,24 +1,8 @@
+mod own_output;
+
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
-
-#[cfg(windows)]
-fn keep_own_output() {
-    use std::os::windows::io::AsRawHandle;
-    extern "system" {
-        fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
-    }
-    for handle in [
-        std::io::stdin().as_raw_handle(),
-        std::io::stdout().as_raw_handle(),
-        std::io::stderr().as_raw_handle(),
-    ] {
-        unsafe { SetHandleInformation(handle, 1, 0) };
-    }
-}
-
-#[cfg(unix)]
-fn keep_own_output() {}
 
 fn field(line: &str, key: &str) -> Option<String> {
     let start = line.find(key)? + key.len();
@@ -100,7 +84,7 @@ fn main() {
     let mode = field(&first, "mode=").unwrap_or_else(|| "ordinary".to_string());
     let pid_file = field(&first, "pid_file=");
     let inbox_log = field(&first, "inbox_log=");
-    keep_own_output();
+    own_output::keep_own_output();
 
     let mut helper_cmd = Command::new(std::env::current_exe().unwrap());
     helper_cmd
