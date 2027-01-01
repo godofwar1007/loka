@@ -19,6 +19,7 @@ Loka is one person, one Mac, everything local. The app bundles its own Postgres,
 ## Requirements
 
 - macOS 13 or later.
+- On Windows, Loka runs from source only and without a sandbox: see [Loka on Windows](docs/windows.md).
 - At least one agent CLI installed and signed in: `claude` (Claude Code), `codex`, `cursor-agent`, `omp` or `opencode`. Loka uses the logins you already have.
 - [`gh`](https://cli.github.com) signed in (`gh auth login`) if you want agents to push branches and open pull requests.
 
