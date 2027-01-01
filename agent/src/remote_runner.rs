@@ -2045,6 +2045,7 @@ fn rules_stop_first<T>(result: Result<T>, stopped_for_rules: bool) -> Result<T> 
     }
 }
 
+const WINDOWS_FORCED_EXIT_CODE: i32 = 1;
 const KEEPER_STOP_WAIT: Duration = Duration::from_secs(5);
 
 fn runs_an_agent(kind: &str) -> bool {
@@ -2661,7 +2662,12 @@ where
     let rules_stopped = keeper.rules_stopped.load(Ordering::SeqCst);
     if cfg!(windows) && !told && (rules_stopped || keeper.stopping.load(Ordering::SeqCst)) {
         match tokio::time::timeout(KEEPER_STOP_WAIT, &mut keeper.stop_rx).await {
-            Ok(Ok(reason)) if !run_stopped && result.is_err() => result = Err(reason),
+            Ok(Ok(reason))
+                if !run_stopped
+                    && result.as_ref().map_or(true, |outcome| outcome.result.exit_code == WINDOWS_FORCED_EXIT_CODE) =>
+            {
+                result = Err(reason)
+            }
             Ok(Ok(_)) => {}
             _ => warn!("The lease keeper did not confirm that the run's programs stopped, stopping them again"),
         }
@@ -8008,11 +8014,19 @@ providers:
     #[tokio::test]
     async fn a_stopped_run_waits_for_its_keeper_and_stops_what_is_left() {
         let failed = || Some(Err(cli::cli_exit_error(1, "the CLI exited with code 1".into())));
+        let exited = |exit_code| {
+            let mut outcome = dummy_outcome();
+            outcome.result.exit_code = exit_code;
+            Some(Ok(outcome))
+        };
         for (rules, confirms, timeout_secs, ended, expected) in [
             (false, true, 60, failed(), "the keeper's reason"),
             (true, true, 60, failed(), crate::cmd_hub::RULES_STOPPED),
             (false, false, 60, failed(), "the CLI exited with code 1"),
-            (false, true, 60, Some(Ok(dummy_outcome())), ""),
+            (false, true, 60, exited(1), "the keeper's reason"),
+            (true, true, 60, exited(1), crate::cmd_hub::RULES_STOPPED),
+            (false, true, 60, exited(0), ""),
+            (false, true, 60, exited(2), ""),
             (false, false, 1, None, "runner job timed out"),
         ] {
             let (result, cli_alive, late_alive) = drive_beside_a_stopping_keeper(rules, confirms, timeout_secs, ended).await;
