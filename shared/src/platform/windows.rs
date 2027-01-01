@@ -1009,7 +1009,7 @@ fn find_git_bash() -> Option<PathBuf> {
     )
 }
 
-const GIT_BASH_RUN_SCRIPT: &str = r#"script=$LOKA_SCRIPT; unset LOKA_SCRIPT; eval -- "$script""#;
+const GIT_BASH_RUN_SCRIPT: &str = "eval \"unset LOKA_SCRIPT\n$LOKA_SCRIPT\"";
 
 pub fn shell_command(script: &str) -> Option<tokio::process::Command> {
     let mut command = tokio::process::Command::new(find_git_bash()?);

@@ -7775,6 +7775,11 @@ providers:
         let without_a_space = run(r"printf${IFS}'<%s>'${IFS}'a\b*'").await;
         assert_eq!((without_a_space.passed, without_a_space.output.as_str()), (true, r"<a\b*>"), "{without_a_space:?}");
 
+        for unset in [r#"test -n "$script""#, r#"test -n "$LOKA_SCRIPT""#] {
+            let result = run(unset).await;
+            assert_eq!((result.passed, result.exit_code), (false, Some(1)), "{unset}: {result:?}");
+        }
+
         let failed = run("echo out; echo wrong >&2; exit 3").await;
         assert_eq!((failed.passed, failed.exit_code), (false, Some(3)), "{failed:?}");
         assert_eq!(failed.output, "out\nwrong");
