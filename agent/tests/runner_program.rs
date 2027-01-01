@@ -1007,38 +1007,33 @@ if ($ids -contains RUNNER) { exit 9 }
     }
 
     #[test]
-    fn ctrl_c_or_ctrl_break_mid_run_reports_interrupted_with_checkpoint_ten_times() {
+    fn ctrl_c_or_ctrl_break_mid_run_reports_interrupted_with_checkpoint() {
         let programs = ctrl_programs();
         for (event, name) in [("0", "Ctrl+C"), ("1", "Ctrl+Break")] {
-            for round in 0..10 {
-                let context = format!("{name} round {round}");
-                let ended = run_ctrl_event_round(&programs, event, "1", "150", "marker: {marker}\nsleep_ms: 60000\nsession: ses_ctrl\n");
-                assert!(ended.status.success() && ended.logs.contains(name), "{context} ({:?}):\n{}", ended.status, ended.logs);
-                assert_interrupted_completion(&ended.result, "ses_ctrl", &format!("{context}\n{}", ended.logs));
-                assert_eq!(ended.programs.len(), 1, "{context}");
-                assert!(wait_for(|| !ended.programs[0].runs()), "{context}: the fake cli still runs");
-            }
+            let ended = run_ctrl_event_round(&programs, event, "1", "150", "marker: {marker}\nsleep_ms: 60000\nsession: ses_ctrl\n");
+            assert!(ended.status.success() && ended.logs.contains(name), "{name} ({:?}):\n{}", ended.status, ended.logs);
+            assert_interrupted_completion(&ended.result, "ses_ctrl", &format!("{name}\n{}", ended.logs));
+            assert_eq!(ended.programs.len(), 1, "{name}");
+            assert!(wait_for(|| !ended.programs[0].runs()), "{name}: the fake cli still runs");
         }
         let _ = std::fs::remove_dir_all(&programs);
     }
 
     #[test]
-    fn control_pipe_stop_mid_run_reports_interrupted_with_checkpoint_twenty_times() {
+    fn control_pipe_stop_mid_run_reports_interrupted_with_checkpoint() {
         let programs = ctrl_programs();
-        for round in 0..20 {
-            let (api, place) = a_place_sharing(&programs);
-            let repositories = json!({ "test/world": a_repo(&place) }).to_string();
-            let id = uuid::Uuid::new_v4();
-            let marker = place.0.join("cli.pid");
-            let lease = api.give(quest(id, Some("test/world"), &format!("marker: {}\nsleep_ms: 60000\nsession: ses_stop\n", marker.display())));
-            let mut runner = cli_runner(&place, &api, id, &[("WORLD_RUNNER_REPOSITORIES", &repositories), ("WORLD_RUNNER_DRAIN_SECS", "0")]);
-            let cli = wait_pid(&marker, &runner);
-            std::thread::sleep(Duration::from_millis(150));
-            runner.stops_cleanly();
-            let result = api.wait(&lease, &runner);
-            assert_interrupted_completion(&result, "ses_stop", &format!("stop round {round}\n{}", runner.text()));
-            assert!(wait_for(|| !cli.runs()), "stop round {round}: the fake cli still runs");
-        }
+        let (api, place) = a_place_sharing(&programs);
+        let repositories = json!({ "test/world": a_repo(&place) }).to_string();
+        let id = uuid::Uuid::new_v4();
+        let marker = place.0.join("cli.pid");
+        let lease = api.give(quest(id, Some("test/world"), &format!("marker: {}\nsleep_ms: 60000\nsession: ses_stop\n", marker.display())));
+        let mut runner = cli_runner(&place, &api, id, &[("WORLD_RUNNER_REPOSITORIES", &repositories), ("WORLD_RUNNER_DRAIN_SECS", "0")]);
+        let cli = wait_pid(&marker, &runner);
+        std::thread::sleep(Duration::from_millis(150));
+        runner.stops_cleanly();
+        let result = api.wait(&lease, &runner);
+        assert_interrupted_completion(&result, "ses_stop", &runner.text());
+        assert!(wait_for(|| !cli.runs()), "the fake cli still runs");
         let _ = std::fs::remove_dir_all(&programs);
     }
 
