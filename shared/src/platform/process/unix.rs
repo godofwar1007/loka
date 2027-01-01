@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use super::{ProcessId, ProcessList, ProcessLookup, ProcessRoot, Termination};
 
 #[cfg(target_os = "macos")]
-pub fn parent_pid_checked(pid: u32) -> ProcessLookup<u32> {
+fn bsd_info(pid: u32) -> ProcessLookup<libc::proc_bsdinfo> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     let read = unsafe {
@@ -20,12 +20,21 @@ pub fn parent_pid_checked(pid: u32) -> ProcessLookup<u32> {
         )
     };
     if read == size {
-        return ProcessLookup::Found(info.pbi_ppid);
+        return ProcessLookup::Found(info);
     }
     if std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
         ProcessLookup::Denied
     } else {
         ProcessLookup::Missing
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn parent_pid_checked(pid: u32) -> ProcessLookup<u32> {
+    match bsd_info(pid) {
+        ProcessLookup::Found(info) => ProcessLookup::Found(info.pbi_ppid),
+        ProcessLookup::Denied => ProcessLookup::Denied,
+        ProcessLookup::Missing => ProcessLookup::Missing,
     }
 }
 
@@ -86,18 +95,8 @@ pub fn process_exe_checked(_pid: u32) -> ProcessLookup<PathBuf> {
 
 #[cfg(target_os = "macos")]
 pub fn process_start(pid: u32) -> Option<u64> {
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    let read = unsafe {
-        libc::proc_pidinfo(
-            pid as libc::c_int,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            (&mut info as *mut libc::proc_bsdinfo).cast(),
-            size,
-        )
-    };
-    (read == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+    let ProcessLookup::Found(info) = bsd_info(pid) else { return None };
+    Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
 }
 
 #[cfg(target_os = "linux")]
