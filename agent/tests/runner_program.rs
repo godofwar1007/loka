@@ -10,11 +10,15 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 static RUNNER_ACCESS: RwLock<()> = RwLock::new(());
+const REAL_CLIS: [&str; 7] = ["claude", "codex", "cursor-agent", "omp", "grok", "opencode", "gh"];
+const DEVELOPER_SETTINGS: [&str; 19] = [
+    "WORLD_", "LOKA_", "CLAUDE", "ANTHROPIC_", "CODEX_", "OPENAI_", "CURSOR_", "OMP_", "PI_", "GROK_", "XAI_", "OPENCODE", "GH_", "GITHUB_", "XDG_", "NVM_", "PNPM_", "VOLTA_", "BUN_",
+];
 
 struct Place(PathBuf, #[allow(dead_code)] Option<RwLockReadGuard<'static, ()>>);
 
@@ -45,11 +49,14 @@ impl Place {
         let mut command = Command::new(program);
         for (name, _) in std::env::vars_os() {
             let name = name.to_string_lossy();
-            if name.starts_with("WORLD_") || name.starts_with("LOKA_") || name == "PORT" {
+            if name == "PORT" || DEVELOPER_SETTINGS.iter().any(|start| name.starts_with(start)) {
                 command.env_remove(name.as_ref());
             }
         }
-        command.env(HOME_VAR, self.0.join("home")).env("GIT_CONFIG_GLOBAL", self.0.join("home").join("gitconfig"));
+        command.env("PATH", path_without_real_clis(None)).env("GIT_CONFIG_GLOBAL", self.0.join("home").join("gitconfig"));
+        for name in [HOME_VAR, "APPDATA", "LOCALAPPDATA"] {
+            command.env(name, self.0.join("home"));
+        }
         for name in ["TMPDIR", "TEMP", "TMP"] {
             command.env(name, self.0.join("temp"));
         }
@@ -428,6 +435,22 @@ fn compile_test_program(source_name: &str, program: &Path) -> PathBuf {
     program.to_path_buf()
 }
 
+fn path_without_real_clis(first: Option<PathBuf>) -> std::ffi::OsString {
+    static REFUSING: OnceLock<PathBuf> = OnceLock::new();
+    let refusing = REFUSING.get_or_init(|| {
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("refusing-clis");
+        let build = folder.join(uuid::Uuid::new_v4().simple().to_string());
+        let program = compile_test_program("refuses.rs", &build.join(format!("refuses{}", std::env::consts::EXE_SUFFIX)));
+        for name in REAL_CLIS {
+            let link = folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            assert!(std::fs::hard_link(&program, &link).is_ok() || link.is_file(), "{}", link.display());
+        }
+        std::fs::remove_dir_all(build).unwrap();
+        folder
+    });
+    std::env::join_paths(first.into_iter().chain([refusing.clone()]).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap()
+}
+
 fn fake_opencode(folder: &Path) {
     let program = folder.join(format!("opencode{}", std::env::consts::EXE_SUFFIX));
     compile_test_program("opencode.rs", &program);
@@ -470,8 +493,7 @@ fn a_repo(place: &Place) -> PathBuf {
 }
 
 fn with_the_fake_cli(place: &Place, command: &mut Command) {
-    let paths = std::env::join_paths(std::iter::once(place.0.join("bin")).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
-    command.env("PATH", paths).env("WORLD_ENABLE_OPENCODE", "1").env("LOKA_PRIVATE_TEMP_ROOT", place.0.join("temp")).env("WORLD_TASK_SANDBOX", "off");
+    command.env("PATH", path_without_real_clis(Some(place.0.join("bin")))).env("WORLD_ENABLE_OPENCODE", "1").env("LOKA_PRIVATE_TEMP_ROOT", place.0.join("temp")).env("WORLD_TASK_SANDBOX", "off");
 }
 
 fn quest(runner: uuid::Uuid, repo: Option<&str>, prompt: &str) -> Value {
