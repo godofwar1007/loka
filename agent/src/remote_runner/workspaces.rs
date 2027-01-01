@@ -250,13 +250,23 @@ async fn is_dirty(dir: &Path) -> bool {
         return false;
     };
     while let Ok(Some(child)) = children.next_entry().await {
-        if let Ok(status) = git_output(&child.path(), &["status", "--porcelain"]).await {
-            if !status.trim().is_empty() {
-                return true;
-            }
+        let path = child.path();
+        let unsaved = match git_output(&path, &["status", "--porcelain"]).await {
+            Ok(status) => !status.trim().is_empty(),
+            Err(_) => tokio::task::spawn_blocking(move || holds_a_file(&path)).await.unwrap_or(true),
+        };
+        if unsaved {
+            return true;
         }
     }
     false
+}
+
+fn holds_a_file(path: &Path) -> bool {
+    let Ok(mut entries) = std::fs::read_dir(path) else {
+        return true;
+    };
+    entries.any(|entry| entry.map_or(true, |entry| !entry.file_type().is_ok_and(|kind| kind.is_dir()) || holds_a_file(&entry.path())))
 }
 
 pub(super) async fn remove_entries(entries: Vec<Entry>, mode: Sweep, free: f64) -> Removed {
@@ -724,6 +734,30 @@ mod tests {
         assert_eq!(removed.count, 1);
         assert!(dirty_dir.exists(), "unsaved work of a failed quest is kept");
         assert!(!clean_dir.exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_quests_git_cannot_read_keep_their_files_in_a_low_disk_sweep() {
+        let base = std::env::temp_dir().join(format!("loka-no-repo-{}", Uuid::new_v4()));
+        let quest = |status: &str, file: Option<&str>| {
+            let id = Uuid::new_v4();
+            let dir = base.join("workspaces").join("tasks").join(id.to_string());
+            std::fs::create_dir_all(dir.join("world").join("notes")).unwrap();
+            if let Some(file) = file {
+                std::fs::write(dir.join("world").join(file), "").unwrap();
+            }
+            entry(&base, id, dir, status, 1)
+        };
+        let no_repo = quest("failed", Some("notes/result.md"));
+        let broken_repo = quest("failed", Some(".git"));
+        let empty = quest("failed", None);
+        let done = quest("done", Some("notes/result.md"));
+        let entries = [&no_repo, &broken_repo, &empty, &done].map(Clone::clone).to_vec();
+        remove_entries(entries, Sweep::Pressure, 0.0).await;
+        assert_eq!([&no_repo, &broken_repo, &empty, &done].map(|entry| entry.dir.exists()), [true, true, false, false]);
+        let removed = remove_entries(vec![no_repo.clone()], Sweep::Routine, f64::MAX).await;
+        assert!(removed.count == 1 && !no_repo.dir.exists(), "the usual cleanup after seven days still removes it");
         std::fs::remove_dir_all(&base).unwrap();
     }
 

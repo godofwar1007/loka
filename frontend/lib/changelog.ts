@@ -15,6 +15,7 @@ export const CHANGELOG: ChangelogEntry[] = [
       "The chat no longer repeats itself while an agent works: one line says what it is doing, and how long it thought stays on the finished reply.",
       "**See how a reply ended at a glance**: the dot pattern beside a reply changes shape and color when it finishes, is stopped, hits a limit, loses its connection or needs you to sign in, with what to do next in plain words.",
       "Open the reasoning to see which steps are done, running, stopped or failed, and how many files it mentions.",
+      "When the disk is almost full, the files of a failed task without a repository are kept, like unsaved changes in a repository.",
     ],
   },
   {
