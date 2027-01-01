@@ -765,20 +765,9 @@ fn spawn_suspended_std(cmd: &mut std::process::Command) -> std::io::Result<std::
 
 impl ProcessTreeGuard {
     pub fn spawn_tokio(cmd: &mut tokio::process::Command) -> std::io::Result<(tokio::process::Child, Self)> {
-        let mut child = spawn_suspended(cmd, 0)?;
-        let proc_handle = child
-            .raw_handle()
-            .ok_or_else(|| std::io::Error::other("spawned child has no raw handle"))? as HANDLE;
-        match attach_and_resume(proc_handle) {
-            Ok(guard) => Ok((child, guard)),
-            Err(err) => {
-                unsafe {
-                    TerminateProcess(proc_handle, 1);
-                }
-                let _ = child.start_kill();
-                Err(err)
-            }
-        }
+        let job = create_kill_on_close_job()?;
+        let child = spawn_into_jobs(cmd, &[&job], 0)?;
+        Ok((child, Self { job }))
     }
 
     fn spawn_std_with_flags(
