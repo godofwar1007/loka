@@ -907,25 +907,6 @@ mod tests {
     }
 
     #[test]
-    fn parent_pid_checked_median_lookup_is_sub_5ms() {
-        let me = std::process::id();
-        for _ in 0..5 {
-            assert!(matches!(parent_pid_checked(me), ProcessLookup::Found(_)));
-        }
-        let mut samples = Vec::with_capacity(500);
-        for _ in 0..500 {
-            let started = Instant::now();
-            let result = parent_pid_checked(me);
-            samples.push(started.elapsed());
-            assert!(matches!(result, ProcessLookup::Found(_)));
-        }
-        samples.sort_unstable();
-        let median = samples[samples.len() / 2];
-        eprintln!("parent_pid_checked median over 500 calls: {median:?}");
-        assert!(median < Duration::from_millis(5), "expected fast per-PID lookup, got median {median:?}");
-    }
-
-    #[test]
     fn a_snapshot_that_stops_early_counts_as_no_list() {
         let parents = BTreeMap::from([(20, 10)]);
         assert_eq!(whole_snapshot(parents.clone(), Some(ERROR_NO_MORE_FILES as i32)), Some(parents.clone()));

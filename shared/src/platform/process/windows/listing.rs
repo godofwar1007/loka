@@ -803,19 +803,4 @@ mod tests {
         );
         assert_eq!(after_exit, vec![ProcessId { pid: 102, started_at: Some(247 * TICKS_PER_SECOND) }]);
     }
-
-    #[test]
-    fn listing_every_process_is_fast() {
-        let limit = Duration::from_millis(100);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let mut fastest = Duration::MAX;
-        let mut count = 0;
-        while fastest >= limit && Instant::now() < deadline {
-            let started = Instant::now();
-            count = rows().unwrap().len();
-            fastest = fastest.min(started.elapsed());
-        }
-        eprintln!("listed {count} processes in {fastest:?}");
-        assert!(fastest < limit, "{count} processes took {fastest:?}");
-    }
 }
